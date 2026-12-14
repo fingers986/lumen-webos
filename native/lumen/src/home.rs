@@ -894,7 +894,12 @@ impl Home {
         if row == 0 {
             return slide - shift;
         }
-        slide + self.rows_at.get(row).map_or(-shift + self.drop.at(now) * GRID_DROP, |at| at.at(now))
+        let grid = self.drop.at(now).clamp(0.0, 1.0);
+        // Park the first grid row below the screen while on wallpaper.
+        // Spend this extra travel during the existing grid transition;
+        // neither the Dock position nor spacing inside the grid changes.
+        let park = (DESIGN_H - FIRST_GRID_TOP) * (1.0 - grid);
+        slide + self.rows_at.get(row).map_or(-shift + self.drop.at(now) * GRID_DROP, |at| at.at(now)) + park
     }
 
     fn rows_slide(&self, shift: f32, now: u32) -> f32 {
@@ -3226,6 +3231,23 @@ mod tests {
         home.focus = at;
         home.settle(0);
         home
+    }
+
+    #[test]
+    fn wallpaper_parks_the_grid_below_the_screen_without_changing_grid_spacing() {
+        let mut home = hover_home(false, 0);
+        assert_eq!(home.row_offset(0, 0), 0.0);
+        assert!(row_top(1) + home.row_offset(1, 0) >= DESIGN_H);
+        assert_eq!(home.row_offset(1, 0), home.row_offset(2, 0));
+
+        // This additional offset follows the existing view transition.
+        home.drop.go(1.0, 300.0, &EASE, 0);
+        assert!((0.0..DESIGN_H - FIRST_GRID_TOP).contains(&home.row_offset(1, 150)));
+        home.focus = 6;
+        home.settle(300);
+        assert!(row_top(1) + home.row_offset(1, 300) < DESIGN_H);
+        assert_eq!(home.row_offset(1, 300), home.row_offset(2, 300));
+        assert_eq!(home.row_offset(1, 300), home.row_target());
     }
 
     #[test]
