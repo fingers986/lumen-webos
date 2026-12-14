@@ -355,17 +355,31 @@ fn tilt_from_sines(sx: f32, sy: f32) -> Option<[f32; 4]> {
 
 // Keep the projected tile rotated about its own moving centre. With either
 // axis alone, the centre traces an arc around a separate point, radius 3 px.
-fn tile_orbit([_, _, sx, sy]: [f32; 4], travel_arc: bool) -> (f32, f32) {
+fn tile_travel_arc([_, _, sx, sy]: [f32; 4]) -> (f32, f32) {
     let limit = HOME_TILT_DEGREES.to_radians();
     let turn_x = (-sy.asin() / limit).clamp(-1.0, 1.0) * HOME_TILT_ORBIT_SWEEP;
     let turn_y = (sx.asin() / limit).clamp(-1.0, 1.0) * HOME_TILT_ORBIT_SWEEP;
     let (sin_x, cos_x) = turn_x.sin_cos();
     let (sin_y, cos_y) = turn_y.sin_cos();
-    // Keep the perpendicular bend for moving between tiles only. A held
-    // direction or a pointer exactly on an axis shouldn't drift off that axis.
-    let x = sin_x + if travel_arc { 1.0 - cos_y } else { 0.0 };
-    let y = sin_y + if travel_arc { 1.0 - cos_x } else { 0.0 };
+    let x = sin_x + 1.0 - cos_y;
+    let y = sin_y + 1.0 - cos_x;
     (x * HOME_TILT_ORBIT_RADIUS, y * HOME_TILT_ORBIT_RADIUS)
+}
+
+// Pitch and yaw encode offsets on the tile's normalized rectangle. Undo that
+// aspect ratio for the screen direction; limit the distance radially instead
+// of giving the two axes separate pixel budgets at diagonals.
+fn tile_hover_orbit([_, _, sx, sy]: [f32; 4], w: f32, h: f32) -> (f32, f32) {
+    let limit = HOME_TILT_DEGREES.to_radians();
+    let x = (-sy.asin() / limit).clamp(-1.0, 1.0);
+    let y = (sx.asin() / limit).clamp(-1.0, 1.0);
+    let (dx, dy) = (x * w, y * h);
+    let direction_length = dx.hypot(dy);
+    if direction_length < 0.0001 {
+        return (0.0, 0.0);
+    }
+    let distance = HOME_TILT_ORBIT_RADIUS * x.hypot(y).min(1.0);
+    (dx * distance / direction_length, dy * distance / direction_length)
 }
 
 struct DirectionalTilt {
@@ -2446,7 +2460,9 @@ impl Home {
         let in_flight = !self.pointer_tilt.as_ref().is_some_and(|p| p.tile == at)
             && self.directional_tilt.iter().chain(self.departing_tilts.iter())
                 .any(|p| p.tile == at && p.edge_key.is_none() && p.active(now));
-        let (dx, dy) = tilt.map_or((0.0, 0.0), |pose| tile_orbit(pose, in_flight));
+        let (dx, dy) = tilt.map_or((0.0, 0.0), |pose| {
+            if in_flight { tile_travel_arc(pose) } else { tile_hover_orbit(pose, w, h) }
+        });
         let (x, y) = (x + dx, y + dy);
         let lifted = if row > 0 { SHADOW_GRID } else { SHADOW_BAR };
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(carry)), if row > 0 { d.look.grid_shadow } else { 1.0 });
@@ -3894,10 +3910,10 @@ mod tests {
         assert_eq!(HOME_TILT_ORBIT_RADIUS, 3.0);
         for n in [-1.0_f32, -0.5, 0.5, 1.0] {
             let sine = (n * HOME_TILT_DEGREES).to_radians().sin();
-            let (x, y) = tile_orbit(tilt_from_sines(0.0, sine).unwrap(), true);
+            let (x, y) = tile_travel_arc(tilt_from_sines(0.0, sine).unwrap());
             assert!((x.hypot(y - HOME_TILT_ORBIT_RADIUS) - HOME_TILT_ORBIT_RADIUS).abs() < 0.001);
             assert_eq!(x.signum(), -n.signum());
-            let (x, y) = tile_orbit(tilt_from_sines(sine, 0.0).unwrap(), true);
+            let (x, y) = tile_travel_arc(tilt_from_sines(sine, 0.0).unwrap());
             assert!(((x - HOME_TILT_ORBIT_RADIUS).hypot(y) - HOME_TILT_ORBIT_RADIUS).abs() < 0.001);
             assert_eq!(y.signum(), n.signum());
         }
@@ -3940,10 +3956,31 @@ mod tests {
             assert_eq!(cursor[cross], 0.0);
             assert_eq!(held[cross], 0.0);
             for pose in [cursor, held] {
-                let (dx, dy) = tile_orbit(pose, false);
+                let (dx, dy) = tile_hover_orbit(pose, 240.0, 144.0);
                 assert_eq!(if horizontal { dy } else { dx }, 0.0);
             }
         }
+    }
+
+    #[test]
+    fn hover_centre_stays_on_one_circle_opposite_the_pointer_at_every_edge_angle() {
+        let (w, h) = (240.0_f32, 144.0_f32);
+        for spoke in 0..24 {
+            let t = spoke as f32 * std::f32::consts::TAU / 24.0;
+            let (sin, cos) = t.sin_cos();
+            let extent = (cos / w).abs().max((sin / h).abs());
+            let (x, y) = (cos / (extent * w), sin / (extent * h));
+            let pose = |scale: f32| {
+                let tilt = HOME_TILT_DEGREES.to_radians() * scale;
+                [1.0, 1.0, (-y * tilt).sin(), (x * tilt).sin()]
+            };
+            let (dx, dy) = tile_hover_orbit(pose(1.0), w, h);
+            assert!((dx.hypot(dy) - 3.0).abs() < 0.0001, "spoke {spoke}");
+            assert!((dx + 3.0 * cos).abs() < 0.0001 && (dy + 3.0 * sin).abs() < 0.0001);
+            let (dx, dy) = tile_hover_orbit(pose(0.25), w, h);
+            assert!(dx.hypot(dy) < 3.0 && dx.hypot(dy) > 0.0);
+        }
+        assert_eq!(tile_hover_orbit([1.0, 1.0, 0.0, 0.0], w, h), (0.0, 0.0));
     }
 
     #[test]
