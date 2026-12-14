@@ -32,7 +32,13 @@ const GRID_BOTTOM_ROOM: f32 = 30.0;
 const BAR_X: f32 = 85.0;
 const BAR_ABOVE_TILES: f32 = 40.0;
 const BAR_W: f32 = 1750.0;
-const BAR_H: f32 = 224.0;
+const BAR_BASE_H: f32 = 224.0;
+// Keep the old focused tile's centre and the Dock's bottom edge. The
+// extra height gives the resting tile the same new centre, so hover and
+// D-pad can scale the Dock tile without translating it toward the title.
+const BAR_TILE_RAISE: f32 = LIFT_RISE * LIFT_BAR;
+const BAR_TOP: f32 = BAR_TILES_TOP - BAR_ABOVE_TILES - BAR_TILE_RAISE;
+const BAR_H: f32 = BAR_BASE_H + BAR_TILE_RAISE;
 const BAR_RADIUS: f32 = 74.0;
 const GRID_DROP: f32 = 40.0;
 const LIFT_BAR: f32 = 1.12;
@@ -58,7 +64,7 @@ const PERIOD_GAP: f32 = 7.0;
 const SLEEP_MS: f32 = 800.0;
 const WAKE_MS: f32 = 600.0;
 const SLEEP_CURVE: [f32; 4] = [0.45, 0.0, 0.2, 1.0];
-const SLEEP_DROP: f32 = DESIGN_H + 80.0 - (BAR_TILES_TOP - BAR_ABOVE_TILES);
+const SLEEP_DROP: f32 = DESIGN_H + 80.0 - BAR_TOP;
 const DATE_BASELINE: f32 = 175.0;
 const WEATHER_BASELINE: f32 = 211.0;
 const WEATHER_ICON_TOP: f32 = 185.0;
@@ -494,6 +500,10 @@ pub fn row_top(row: usize) -> f32 {
     } else {
         FIRST_GRID_TOP + (row - 1) as f32 * GRID_ROW_STEP
     }
+}
+
+fn tile_row_top(row: usize) -> f32 {
+    row_top(row) - if row == 0 { BAR_TILE_RAISE } else { 0.0 }
 }
 
 fn grid_shift_bounds(row: usize) -> (f32, f32) {
@@ -1208,7 +1218,7 @@ impl Home {
         let anchor = (!from_folder).then(|| {
             let (row, col) = self.place_of(self.focus);
             let shift = self.shift_for(row, self.shift.to_value());
-            let top = row_top(row) - shift + if row > 0 { GRID_DROP } else { 0.0 } - MOVING_RISE;
+            let top = tile_row_top(row) - shift + if row > 0 { GRID_DROP } else { 0.0 } - MOVING_RISE;
             (tile_centre(col), top - TILE_H * (LIFT_MOVING - 1.0) / 2.0, top + TILE_H * (1.0 + (LIFT_MOVING - 1.0) / 2.0))
         });
         self.menu = Menu { pointer_app: None, from_folder, folders: false, confirm: false, index: 0, anchor };
@@ -2059,11 +2069,11 @@ impl Home {
         let (row, col) = self.place_of(at);
         let f = self.tile_focus(at, now);
         let left = tile_left(col) + self.pull_x(row, now);
-        let top = row_top(row) + self.row_offset(row, now);
+        let top = tile_row_top(row) + self.row_offset(row, now);
         let lifting = self.moving.as_ref().is_some_and(|id| *id == self.tiles[at].app.id);
         let lift = f;
         let scale = if lifting { LIFT_MOVING } else { 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * lift };
-        let rise = if lifting { MOVING_RISE } else { LIFT_RISE * lift * scale };
+        let rise = if lifting { MOVING_RISE } else if row == 0 { 0.0 } else { LIFT_RISE * lift * scale };
         let (w, h) = (TILE_W * scale, TILE_H * scale);
         let (x, y, w, h) = self.tiles[at].motion.shape((left + TILE_W / 2.0 - w / 2.0, top + TILE_H / 2.0 - rise - h / 2.0, w, h), now);
         (x, y, w, h, f.clamp(0.0, 1.0))
@@ -2091,7 +2101,7 @@ impl Home {
         let lifting = self.moving.as_ref().is_some_and(|id| *id == tile.app.id);
         let tilt = if !lifting && matches!(self.zone, Zone::Rows | Zone::Top) { self.tile_tilt_uniform(at, now) } else { None };
         if f <= 0.0 && !lifting && tilt.is_none() && tile.motion.resting(now) {
-            let top = row_top(row) + self.row_offset(row, now);
+            let top = tile_row_top(row) + self.row_offset(row, now);
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
             return d.picture(resting, tile_left(col) + self.pull_x(row, now) - TILE_MARGIN, top - TILE_MARGIN, rw, rh, 1.0);
         }
@@ -2437,7 +2447,7 @@ impl Home {
     fn folder_tile_centre(&self, name: &str, now: u32) -> (f32, f32) {
         let at = self.tiles.iter().position(|t| t.app.inside.is_some() && t.app.title == name).unwrap_or(self.focus);
         let (row, col) = self.place_of(at);
-        (tile_centre(col), row_top(row) + self.row_offset(row, now) + TILE_H / 2.0)
+        (tile_centre(col), tile_row_top(row) + self.row_offset(row, now) + TILE_H / 2.0)
     }
 
     fn draw_folder(&mut self, d: &mut Draw, now: u32) {
@@ -2585,7 +2595,7 @@ impl Home {
         let mut pictures: Vec<Option<(Tex, Tex)>> = Vec::with_capacity(self.tiles.len());
         for at in 0..self.tiles.len() {
             let row = self.place_of(at).0;
-            let top = row_top(row) + self.row_offset(row, now);
+            let top = tile_row_top(row) + self.row_offset(row, now);
             // The next row's shadow must not peek in if its tile is outside the grid view.
             let seen = idle < 1.0 && top < DESIGN_H && top + TILE_H + 80.0 >= 0.0;
             pictures.push(if seen {
@@ -2652,7 +2662,7 @@ impl Home {
             }
             if row == 0 && self.sharp.tex != 0 {
                 if let Some((lens, gloss)) = bar {
-                    self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES - shift + self.rows_slide(shift, now), veiled, faded_in, now);
+                    self.draw_bar(d, lens, gloss, BAR_TOP + self.row_offset(0, now), veiled, faded_in, now);
                     unsafe { glEnable(GL_BLEND) }
                 }
             }
@@ -2689,7 +2699,7 @@ impl Home {
     }
 
     fn dock_bar_y(&self, now: u32) -> f32 {
-        BAR_TILES_TOP - BAR_ABOVE_TILES + self.sleep.at(now) * SLEEP_DROP
+        BAR_TOP + self.sleep.at(now) * SLEEP_DROP
     }
 
     pub(crate) fn dock_backdrop_at(&self, x: f32, y: f32, now: u32) -> bool {
@@ -3235,11 +3245,40 @@ mod tests {
     }
 
     #[test]
+    fn dock_expands_upward_and_zoom_keeps_its_clearance_without_shifting_the_tile_centre() {
+        let old_bar_bottom = BAR_TILES_TOP - BAR_ABOVE_TILES + BAR_BASE_H;
+        let old_focused_bottom = BAR_TILES_TOP + TILE_H * (1.0 + LIFT_BAR) / 2.0 - LIFT_RISE * LIFT_BAR;
+        for overlay in [false, true] {
+            let mut home = hover_home(overlay, 0);
+            let bottom = home.dock_bar_y(0) + BAR_H;
+            assert!((bottom - old_bar_bottom).abs() < 0.001);
+            assert!((home.dock_bar_y(0) + BAR_ABOVE_TILES - tile_row_top(0)).abs() < 0.001);
+            let anchor = tile_left(0) + TILE_W / 2.0;
+            let base_y = tile_row_top(0) + TILE_H / 2.0;
+            for scale in [0.0, 0.5, 1.0] {
+                home.tiles[0].motion.lift.set(scale);
+                let (x, y, w, h, _) = home.tile_box(0, 0);
+                assert!((y + h / 2.0 - base_y).abs() < 0.001);
+                assert!((x + w / 2.0 - anchor).abs() < 0.001);
+                if scale == 1.0 {
+                    assert!(((bottom - (y + h)) - (old_bar_bottom - old_focused_bottom)).abs() < 0.001);
+                }
+            }
+        }
+
+        let grid = hover_home(false, 6);
+        let (row, _) = grid.place_of(6);
+        assert_eq!(tile_row_top(row), row_top(row));
+        let (_, y, _, h, _) = grid.tile_box(6, 0);
+        assert!((y + h / 2.0 - (row_top(row) + grid.row_offset(row, 0) + TILE_H / 2.0 - LIFT_RISE * LIFT_GRID)).abs() < 0.001);
+    }
+
+    #[test]
     fn wallpaper_matches_the_open_grid_dock_gap_and_hides_the_first_app_row() {
         let mut home = hover_home(false, 0);
-        let dock_gap = |home: &Home, now| row_top(1) + home.row_offset(1, now) - row_top(0) - home.row_offset(0, now);
+        let dock_gap = |home: &Home, now| tile_row_top(1) + home.row_offset(1, now) - tile_row_top(0) - home.row_offset(0, now);
         let closed_gap = dock_gap(&home, 0);
-        assert_eq!(closed_gap, FIRST_GRID_TOP - BAR_TILES_TOP + GRID_DROP);
+        assert!((closed_gap - (FIRST_GRID_TOP - tile_row_top(0) + GRID_DROP)).abs() < 0.001);
         assert_eq!(home.row_offset(0, 0), 0.0);
         assert!(row_top(1) + home.row_offset(1, 0) >= DESIGN_H);
         assert_eq!(home.row_offset(1, 0), home.row_offset(2, 0));
@@ -3250,7 +3289,7 @@ mod tests {
         home.focus = 6;
         home.settle(300);
         assert!(row_top(1) + home.row_offset(1, 300) < DESIGN_H);
-        assert_eq!(dock_gap(&home, 300), closed_gap);
+        assert!((dock_gap(&home, 300) - closed_gap).abs() < 0.001);
         assert_eq!(home.row_offset(1, 300), home.row_offset(2, 300));
         assert_eq!(home.row_offset(1, 300), home.row_target());
     }
