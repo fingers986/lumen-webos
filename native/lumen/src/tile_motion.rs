@@ -11,22 +11,21 @@ pub enum Axis {
 pub struct TileMotion {
     pub lift: Spring,
     stretch: Spring,
-    press: Spring,
     axis: Axis,
     toward: f32,
 }
 
 impl TileMotion {
     pub fn still(lift: f32) -> TileMotion {
-        TileMotion { lift: Spring::still(lift), stretch: Spring::still(0.0), press: Spring::still(0.0), axis: Axis::Across, toward: 1.0 }
+        TileMotion { lift: Spring::still(lift), stretch: Spring::still(0.0), axis: Axis::Across, toward: 1.0 }
     }
 
     pub fn busy(&self, now: u32) -> bool {
-        self.lift.busy(now) || self.stretch.busy(now) || self.press.busy(now)
+        self.lift.busy(now) || self.stretch.busy(now)
     }
 
     pub fn resting(&self, now: u32) -> bool {
-        !self.stretch.busy(now) && !self.press.busy(now)
+        !self.stretch.busy(now)
     }
 
     pub fn lift_to(&mut self, want: f32, look: &Look, reduce_motion: bool, now: u32) {
@@ -54,18 +53,14 @@ impl TileMotion {
         self.stretch.kick(-look.row_stretch * 0.8, look.row_stretch_ms, 0.35, now);
     }
 
-    pub fn pressed(&mut self, look: &Look, now: u32) {
-        self.press.kick(look.row_press_depth, look.row_press_ms, look.row_press_bounce, now);
-    }
-
     pub fn shape(&self, (x, y, w, h): (f32, f32, f32, f32), now: u32) -> (f32, f32, f32, f32) {
-        let (st, p) = (self.stretch.at(now), self.press.at(now));
+        let st = self.stretch.at(now);
         let (along, side) = (1.0 + st, 1.0 - st * 0.55);
         let (sx, sy) = match self.axis {
             Axis::Across => (along, side),
             Axis::Down => (side, along),
         };
-        let (nw, nh) = (w * sx * (1.0 + p * 0.45), h * sy * (1.0 - p));
+        let (nw, nh) = (w * sx, h * sy);
         let anchored = |at: f32, size: f32, new: f32| if self.toward > 0.0 { at + size - new } else { at };
         let centred = |at: f32, size: f32, new: f32| at + (size - new) / 2.0;
         match self.axis {
@@ -105,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn snapping_focus_cancels_arrival_motion_but_keeps_the_ok_press() {
+    fn snapping_focus_cancels_arrival_motion() {
         let look = Look::defaults();
         let mut tile = TileMotion::still(0.0);
         tile.lift_to(1.0, &look, false, 0);
@@ -114,17 +109,5 @@ mod tests {
         assert_eq!(tile.lift.at(25), 1.0);
         assert_eq!(tile.shape(BOX, 25), BOX);
         assert!(!tile.busy(25));
-        tile.pressed(&look, 25);
-        tile.snap_focus(1.0);
-        assert!(tile.shape(BOX, 75).3 < BOX.3);
-    }
-
-    #[test]
-    fn pressing_ok_squashes_the_tile_flat_for_a_moment() {
-        let look = Look::defaults();
-        let mut tile = TileMotion::still(1.0);
-        tile.pressed(&look, 0);
-        let (_, _, w, h) = tile.shape(BOX, 50);
-        assert!(h < BOX.3 - 3.0 && w > BOX.2);
     }
 }

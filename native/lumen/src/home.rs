@@ -936,13 +936,13 @@ impl Home {
     }
 
     fn update_top_focus(&mut self, look: &crate::look::Look, now: u32) {
-        let fixed = self.static_tile_focus && self.lab.is_none();
+        // Shortcuts share their focus lift across input types; app tiles do not.
         for (at, pill) in self.top.iter_mut().enumerate() {
             let want = if self.engaged && self.zone == Zone::Top && at == self.top_index { 1.0 } else { 0.0 };
-            if fixed {
+            if self.reduce_motion {
                 pill.set(want);
             } else if pill.target() != want {
-                let ms = if self.reduce_motion { 1.0 } else if want > 0.0 { look.row_lift_ms } else { look.row_lift_ms * 0.7 };
+                let ms = if want > 0.0 { look.row_lift_ms } else { look.row_lift_ms * 0.7 };
                 pill.to(want, ms, if want > 0.0 { look.row_lift_bounce } else { 0.0 }, now);
             }
         }
@@ -1073,7 +1073,7 @@ impl Home {
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         let was_in_rows = self.in_rows().then_some(self.focus);
         let action = self.react(key);
-        if let Some(from) = was_in_rows.filter(|_| !self.reduce_motion && (!self.static_tile_focus || key == Key::Ok)) {
+        if let Some(from) = was_in_rows.filter(|_| key.is_direction() && !self.reduce_motion && !self.static_tile_focus) {
             self.tile_moved(from, key, &d.look, now);
         }
         if self.lower() != was_lower || self.shift.to_value() != was_shift || self.focus_changed {
@@ -1089,12 +1089,6 @@ impl Home {
     }
 
     fn tile_moved(&mut self, from: usize, key: Key, look: &crate::look::Look, now: u32) {
-        if key == Key::Ok {
-            if let Some(tile) = self.tiles.get_mut(from) {
-                tile.motion.pressed(look, now);
-            }
-            return;
-        }
         let (axis, toward) = match key {
             Key::Left => (Axis::Across, -1.0),
             Key::Right => (Axis::Across, 1.0),
@@ -1378,11 +1372,6 @@ impl Home {
         self.focus_at_pointer(Some(target));
         let zone = self.zone;
         let action = self.react(Key::Ok);
-        if let PointerRegion::Tile(at) = target {
-            if !self.reduce_motion {
-                self.tile_moved(at, Key::Ok, &d.look, now);
-            }
-        }
         if self.zone != zone {
             self.pointer_areas.clear();
             self.pointer_tilt = None;
@@ -2034,7 +2023,7 @@ impl Home {
     }
 
     fn top_shape(&self, at: usize, focus: f32, alpha: f32) -> Shape {
-        let r = PILL / 2.0 * (1.0 + (PILL_LIFT - 1.0) * self.focus_geometry(focus));
+        let r = PILL / 2.0 * (1.0 + (PILL_LIFT - 1.0) * focus);
         Shape { cx: pill_left(at) + PILL / 2.0, cy: PILL_TOP + PILL / 2.0, hw: r, hh: r, focus, alpha, ..Shape::default() }
     }
 
@@ -2711,6 +2700,26 @@ mod tests {
     }
 
     #[test]
+    fn opening_an_app_keeps_the_tile_at_its_current_focus_size() {
+        for pointer in [false, true] {
+            let mut home = Home::new();
+            home.tiles = vec![Tile { app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
+            home.bar_count = 1;
+            home.engaged = true;
+            home.static_tile_focus = true;
+            if pointer {
+                home.focus_at_pointer(Some(PointerRegion::Tile(0)));
+            }
+            home.settle(0);
+
+            let before = home.tile_box(0, 50);
+            assert_eq!(home.react(Key::Ok), Some(Action::Open("a".into())));
+            assert_eq!(home.tile_box(0, 120), before);
+            assert!(home.tiles[0].motion.resting(120));
+        }
+    }
+
+    #[test]
     fn hold_ok_lifts_an_app_and_the_arrows_ask_to_move_it() {
         let mut home = Home::new();
         home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
@@ -2835,22 +2844,42 @@ mod tests {
     }
 
     #[test]
-    fn switches_home_buttons_without_lift_or_a_focus_transition_on_dpad() {
-        let mut home = Home::new();
-        home.engaged = true;
-        home.zone = Zone::Top;
-        home.static_tile_focus = true;
+    fn home_shortcuts_lift_the_same_way_on_dpad_and_hover_without_an_ok_animation() {
+        fn focused_home() -> Home {
+            let mut home = Home::new();
+            home.engaged = true;
+            home.zone = Zone::Top;
+            home.static_tile_focus = true;
+            home.settle(0);
+            home
+        }
+
         let look = crate::look::Look::defaults();
-        home.update_top_focus(&look, 0);
-        assert_eq!(home.pill_focus(0, 0), 1.0);
-        home.react(Key::Right);
-        home.update_top_focus(&look, 20);
-        assert_eq!(home.pill_focus(0, 20), 0.0);
-        assert_eq!(home.pill_focus(1, 20), 1.0);
-        assert!(!home.top.iter().any(|s| s.busy(20)));
-        assert_eq!(home.top_shape(1, 1.0, 1.0).hw, PILL / 2.0);
-        home.static_tile_focus = false;
-        assert!(home.top_shape(1, 1.0, 1.0).hw > PILL / 2.0);
+        let mut dpad = focused_home();
+        let mut hover = focused_home();
+        assert_eq!(dpad.react(Key::Right), None);
+        assert!(hover.focus_at_pointer(Some(PointerRegion::Top(1))));
+        assert!(dpad.static_tile_focus);
+        assert!(!hover.static_tile_focus);
+        dpad.update_top_focus(&look, 20);
+        hover.update_top_focus(&look, 20);
+
+        for now in [20, 80, 160, 1_000] {
+            for at in 0..TOP_ITEMS.len() {
+                let f = dpad.pill_focus(at, now);
+                assert_eq!(f, hover.pill_focus(at, now));
+                assert_eq!(dpad.top_shape(at, f, 1.0).hw, hover.top_shape(at, f, 1.0).hw);
+            }
+        }
+        let mid = dpad.pill_focus(1, 80);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(dpad.top_shape(0, dpad.pill_focus(0, 1_000), 1.0).hw, PILL / 2.0);
+        let lifted = dpad.top_shape(1, dpad.pill_focus(1, 1_000), 1.0).hw;
+        assert!((lifted - PILL / 2.0 * PILL_LIFT).abs() < 0.01);
+        assert_eq!(dpad.react(Key::Ok), Some(Action::Top("settings")));
+        dpad.update_top_focus(&look, 1_000);
+        assert!(!dpad.top.iter().any(|s| s.busy(1_000)));
+        assert_eq!(dpad.pill_focus(1, 1_020), hover.pill_focus(1, 1_020));
     }
 
     #[test]
