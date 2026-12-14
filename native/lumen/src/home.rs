@@ -41,6 +41,7 @@ const LIFT_RISE: f32 = 7.5;
 const LIFT_MOVING: f32 = 1.06;
 const MOVING_RISE: f32 = 10.0;
 const WOBBLE_MS: f32 = 260.0;
+const FREE_TILT_RETURN_MS: f32 = 160.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_BAR: [f32; 3] = [12.0, 22.0, 0.38];
 const SHADOW_GRID: [f32; 3] = [26.0, 40.0, 0.46];
@@ -325,10 +326,61 @@ impl FadingWallpaper {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TileHover {
+    Navigation,
+    OverTile,
+    OutsideTile,
+}
+
+struct TiltReturn {
+    tile: usize,
+    tilt: [f32; 4],
+    shrink: Option<(Spring, f32)>,
+    fallback: Anim,
+}
+
+impl TiltReturn {
+    fn new(tile: usize, tilt: [f32; 4], lift: Option<Spring>, now: u32) -> Self {
+        let shrink = lift.and_then(|s| {
+            let start = s.at(now);
+            (s.target() == 0.0 && start >= 0.08).then_some((s, start))
+        });
+        let mut fallback = Anim::still(1.0);
+        fallback.go(0.0, FREE_TILT_RETURN_MS, &EASE_VEIL, now);
+        Self { tile, tilt, shrink, fallback }
+    }
+
+    fn amount(&self, now: u32) -> f32 {
+        if let Some((spring, initial)) = self.shrink {
+            // Remain tilted until half the extra size is gone. Use the exact
+            // same spring as the tile so the return cannot lag its shrink.
+            let p = (2.0 * spring.at(now) / initial).clamp(0.0, 1.0);
+            return p * p * (3.0 - 2.0 * p);
+        }
+        self.fallback.at(now)
+    }
+
+    fn at(&self, now: u32) -> Option<[f32; 4]> {
+        let n = self.amount(now);
+        if n >= 1.0 {
+            return Some(self.tilt);
+        }
+        if n < 0.0001 {
+            return None;
+        }
+        let [_, _, sx, sy] = self.tilt;
+        let (sx, sy) = (sx * n, sy * n);
+        Some([(1.0 - sx * sx).sqrt(), (1.0 - sy * sy).sqrt(), sx, sy])
+    }
+}
+
 pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
     pointer_tilt: Option<(usize, [f32; 4])>,
+    returning_tilts: Vec<TiltReturn>,
+    tile_hover: TileHover,
     pointer_areas: Vec<PointerArea>,
     cols: usize,
     bar_count: usize,
@@ -589,6 +641,8 @@ impl Home {
             tiles: Vec::new(),
             icon_backgrounds: HashMap::new(),
             pointer_tilt: None,
+            returning_tilts: Vec::new(),
+            tile_hover: TileHover::Navigation,
             pointer_areas: Vec::new(),
             cols: COLS,
             bar_count: 0,
@@ -754,7 +808,7 @@ impl Home {
         let old_place = if self.tiles.is_empty() { (0, 0) } else { self.place_of(self.focus) };
         d.let_go(|key| key.starts_with("tile:") || key.starts_with("icon:"));
         self.icon_backgrounds.clear();
-        self.pointer_tilt = None;
+        self.clear_pointer_tilt();
         self.pointer_areas.clear();
         self.cols = cols;
         self.bar_count = bar_count;
@@ -787,6 +841,10 @@ impl Home {
 
     fn focused_tile(&self) -> bool {
         self.engaged && !self.in_live && matches!(self.zone, Zone::Rows | Zone::Menu) && !(self.zone == Zone::Menu && self.menu.from_folder)
+    }
+
+    fn shows_tile_focus(&self) -> bool {
+        self.focused_tile() && (self.zone != Zone::Rows || self.tile_hover != TileHover::OutsideTile)
     }
 
     fn live_focused(&self) -> bool {
@@ -859,7 +917,7 @@ impl Home {
         if self.idle_wallpaper_active() == show {
             return false;
         }
-        self.pointer_tilt = None;
+        self.clear_pointer_tilt();
         self.pointer_areas.clear();
         let to = if show { 1.0 } else { 0.0 };
         if self.reduce_motion {
@@ -903,7 +961,7 @@ impl Home {
     fn settle(&mut self, _now: u32) {
         let lower = self.lower();
         let slid = if lower { 1.0 } else { 0.0 };
-        let shown = self.focused_tile();
+        let shown = self.shows_tile_focus();
         for (at, tile) in self.tiles.iter_mut().enumerate() {
             tile.motion = TileMotion::still(if shown && at == self.focus { 1.0 } else { 0.0 });
         }
@@ -947,7 +1005,7 @@ impl Home {
     }
 
     fn update_tile_focus(&mut self, look: &crate::look::Look, now: u32) {
-        let shown = self.focused_tile();
+        let shown = self.shows_tile_focus();
         let reduce_motion = self.reduce_motion;
         for (at, tile) in self.tiles.iter_mut().enumerate() {
             let focus = if shown && at == self.focus { 1.0 } else { 0.0 };
@@ -957,7 +1015,7 @@ impl Home {
 
     fn animate_focus(&mut self, d: &Draw, now: u32) {
         let look = &d.look;
-        let shown = self.focused_tile();
+        let shown = self.shows_tile_focus();
         let focus_ms = self.ms(look.focus_ms);
         self.update_tile_focus(look, now);
         self.update_top_focus(look, now);
@@ -1027,7 +1085,9 @@ impl Home {
         if before == next {
             return false;
         }
-        self.pointer_tilt = None;
+        // Wheel scroll does not move D-pad focus. Let any visible tilt
+        // release instead of snapping while the viewport starts moving.
+        self.update_pointer_tilt(None, None, now);
         self.animate_viewport(look, next, self.viewport_lower(), before, now);
         true
     }
@@ -1086,6 +1146,9 @@ impl Home {
     }
 
     pub fn can_hold(&self) -> bool {
+        if self.tile_hover == TileHover::OutsideTile {
+            return false;
+        }
         if !self.engaged || self.zone == Zone::Folder {
             return true;
         }
@@ -1168,7 +1231,7 @@ impl Home {
         }
         if was_reordering || had_pointer_menu {
             self.pointer_areas.clear();
-            self.pointer_tilt = None;
+            self.clear_pointer_tilt();
         }
     }
 
@@ -1180,12 +1243,10 @@ impl Home {
         if self.moving.is_some() && self.zone == Zone::Rows && source != KeySource::Dpad {
             return None;
         }
-        if key.is_direction() || key == Key::Back {
-            self.clear_pointer_tilt();
-        }
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         let was_in_rows = self.in_rows().then_some(self.focus);
-        let action = self.react(key);
+        let reveal_only = self.resume_tile_navigation(&key);
+        let action = if reveal_only { None } else { self.react(key) };
         if source == KeySource::Dpad && key.is_direction() && self.zone == Zone::Folder {
             self.follow_folder_focus(self.ms(d.look.scroll_ms), now);
         }
@@ -1199,7 +1260,24 @@ impl Home {
         }
         self.focus_changed = false;
         self.animate_to_state(d, was_lower, was_shift, now);
+        if key.is_direction() || matches!(key, Key::Back | Key::Ok | Key::Digit(_)) {
+            self.update_pointer_tilt(None, None, now);
+            // D-pad never picks up a tilt from a previous hover of the tile
+            // that has just gained navigation focus.
+            let focused = self.shows_tile_focus().then_some(self.focus);
+            self.returning_tilts.retain(|r| Some(r.tile) != focused);
+        }
         action
+    }
+
+    pub(crate) fn pointer_left_tile(&self) -> bool {
+        self.tile_hover == TileHover::OutsideTile
+    }
+
+    fn resume_tile_navigation(&mut self, key: &Key) -> bool {
+        let reveal_only = self.tile_hover == TileHover::OutsideTile && *key == Key::Ok;
+        self.tile_hover = TileHover::Navigation;
+        reveal_only
     }
 
     fn in_rows(&self) -> bool {
@@ -1499,9 +1577,47 @@ impl Home {
             self.animate_focus(d, now);
         }
         let tilt = self.tilt_at_hit(x, y, hit);
-        let tilted = tilt != self.pointer_tilt;
-        self.pointer_tilt = tilt;
+        let hovered = hit.and_then(|(target, _)| Self::app_pointer_index(target.region));
+        let tilted = self.update_pointer_tilt(hovered, tilt, now);
         focus_changed || tilted
+    }
+
+    pub(crate) fn pointer_left(&mut self, d: &Draw, now: u32) -> bool {
+        let changed = self.focus_at_pointer(None);
+        if changed {
+            self.animate_focus(d, now);
+        }
+        let release = self.update_pointer_tilt(None, None, now);
+        changed || release
+    }
+
+    fn app_pointer_index(region: PointerRegion) -> Option<usize> {
+        match region {
+            PointerRegion::Tile(at) | PointerRegion::Dock(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    fn update_pointer_tilt(&mut self, hovered: Option<usize>, next: Option<(usize, [f32; 4])>, now: u32) -> bool {
+        if self.reduce_motion || self.lab.is_some() {
+            return self.clear_pointer_tilt();
+        }
+        self.returning_tilts.retain(|r| Some(r.tile) != hovered && r.at(now).is_some());
+        let previous = std::mem::replace(&mut self.pointer_tilt, next);
+        if let Some((at, tilt)) = previous.filter(|(at, _)| Some(*at) != hovered) {
+            let lift = self.tiles.get(at).map(|tile| tile.motion.lift);
+            self.returning_tilts.retain(|r| r.tile != at);
+            self.returning_tilts.push(TiltReturn::new(at, tilt, lift, now));
+        }
+        previous != next
+    }
+
+    fn tile_tilt_uniform(&self, at: usize, now: u32) -> Option<[f32; 4]> {
+        if self.reduce_motion {
+            return None;
+        }
+        self.pointer_tilt.filter(|(id, _)| *id == at).map(|(_, tilt)| tilt)
+            .or_else(|| self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now)))
     }
 
     pub(crate) fn pointer_ok(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> Option<Action> {
@@ -1514,7 +1630,7 @@ impl Home {
         let action = self.react(Key::Ok);
         if self.zone != zone {
             self.pointer_areas.clear();
-            self.pointer_tilt = None;
+            self.clear_pointer_tilt();
         }
         self.focus_changed = false;
         self.animate_focus(d, now);
@@ -1550,7 +1666,7 @@ impl Home {
             self.menu.anchor = Some((x + w / 2.0, y, y + h));
         }
         self.pointer_areas.clear();
-        self.pointer_tilt = None;
+        self.clear_pointer_tilt();
         self.animate_focus(d, now);
         self.animate_panel(now);
         true
@@ -1575,19 +1691,27 @@ impl Home {
             _ => return false,
         }
         self.pointer_areas.clear();
-        self.pointer_tilt = None;
+        self.clear_pointer_tilt();
         self.animate_focus(d, now);
         self.animate_panel(now);
         true
     }
 
     pub fn clear_pointer_tilt(&mut self) -> bool {
-        self.pointer_tilt.take().is_some()
+        let changed = self.pointer_tilt.take().is_some() || !self.returning_tilts.is_empty();
+        self.returning_tilts.clear();
+        changed
     }
 
     fn focus_at_pointer(&mut self, target: Option<PointerRegion>) -> bool {
         let before = (self.engaged, self.zone, self.focus, self.top_index, self.in_live,
-            self.live_at, self.folder_index, self.menu.index);
+            self.live_at, self.folder_index, self.menu.index, self.tile_hover);
+        self.tile_hover = match target {
+            Some(region) if Self::app_pointer_index(region).is_some() => TileHover::OverTile,
+            Some(_) => TileHover::Navigation,
+            None if self.tile_hover == TileHover::OverTile && self.resting_zone() && self.focused_tile() => TileHover::OutsideTile,
+            None => self.tile_hover,
+        };
         if target.is_some() {
             self.engaged = true;
         }
@@ -1615,14 +1739,14 @@ impl Home {
                 }
                 self.menu.index = at;
             }
-            None if !self.dock && self.resting_zone() && !self.viewport_lower() => {
+            None if !self.dock && self.resting_zone() && !self.viewport_lower() && !self.focused_tile() => {
                 self.engaged = false;
                 self.zone = Zone::Rows;
             }
             None => {}
         }
         before != (self.engaged, self.zone, self.focus, self.top_index, self.in_live,
-            self.live_at, self.folder_index, self.menu.index)
+            self.live_at, self.folder_index, self.menu.index, self.tile_hover)
     }
 
     fn resting_zone(&self) -> bool {
@@ -1630,6 +1754,7 @@ impl Home {
     }
 
     pub fn go_to_bar(&mut self, d: &Draw, now: u32) {
+        self.tile_hover = TileHover::Navigation;
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.engaged = true;
         self.zone = Zone::Rows;
@@ -1640,6 +1765,7 @@ impl Home {
     }
 
     pub fn go_to_grid(&mut self, d: &Draw, now: u32) {
+        self.tile_hover = TileHover::Navigation;
         if self.tiles.len() <= self.bar_count {
             return;
         }
@@ -1653,6 +1779,7 @@ impl Home {
     }
 
     pub fn go_home(&mut self, d: &Draw, now: u32) {
+        self.tile_hover = TileHover::Navigation;
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.zone = Zone::Rows;
         self.moving = None;
@@ -1664,6 +1791,7 @@ impl Home {
     }
 
     pub fn open_as_dock(&mut self, d: &mut Draw, tint: Tex, app: Option<&str>, now: u32) {
+        self.tile_hover = TileHover::Navigation;
         self.dock = true;
         self.glass = tint;
         self.veil = tint;
@@ -1690,6 +1818,7 @@ impl Home {
     }
 
     pub fn dock_select(&mut self, d: &Draw, at: usize, now: u32) -> bool {
+        self.tile_hover = TileHover::Navigation;
         if at >= self.bar_count {
             return false;
         }
@@ -1700,6 +1829,7 @@ impl Home {
     }
 
     pub fn from_dock(&mut self, d: &Draw, col: usize, exit: DockExit, now: u32) -> Option<Action> {
+        self.tile_hover = TileHover::Navigation;
         self.zone = Zone::Rows;
         self.moving = None;
         self.folder = None;
@@ -1725,6 +1855,7 @@ impl Home {
             || self.folder_scroll.busy(now)
             || self.rows_at.iter().any(|a| a.busy(now))
             || self.tiles.iter().any(|t| t.motion.busy(now))
+            || self.returning_tilts.iter().any(|r| r.at(now).is_some())
             || self.row_pull.busy(now)
             || self.live.iter().any(|l| l.tile.focus.busy(now))
             || self.live_offset.busy(now)
@@ -1783,6 +1914,7 @@ impl Home {
     }
 
     pub fn hidden(&mut self, d: &mut Draw) {
+        self.tile_hover = TileHover::Navigation;
         self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.menu_backdrop);
         d.let_go(|key| !key.starts_with("icon:"));
@@ -1951,7 +2083,8 @@ impl Home {
         self.record_tile_pointer(at, row, [x, y, w, h]);
         let tile = &self.tiles[at];
         let lifting = self.moving.as_ref().is_some_and(|id| *id == tile.app.id);
-        if f <= 0.0 && !lifting && tile.motion.resting(now) {
+        let tilt = if !lifting && matches!(self.zone, Zone::Rows | Zone::Top) { self.tile_tilt_uniform(at, now) } else { None };
+        if f <= 0.0 && !lifting && tilt.is_none() && tile.motion.resting(now) {
             let top = row_top(row) + self.row_offset(row, now);
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
             return d.picture(resting, tile_left(col) + self.pull_x(row, now) - TILE_MARGIN, top - TILE_MARGIN, rw, rh, 1.0);
@@ -1960,10 +2093,8 @@ impl Home {
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(if lifting { 1.0 } else { 0.0 })), if row > 0 { d.look.grid_shadow } else { 1.0 });
         let margin = shadow[0] + shadow[1] + 4.0;
         Self::tile_uniforms(d, tile, icon, (x, y, w, h), TILE_RADIUS * w / TILE_W, shadow, f);
-        if !self.reduce_motion && !lifting && self.zone == Zone::Rows {
-            if let Some((_, [cx, cy, sx, sy])) = self.pointer_tilt.filter(|(index, _)| *index == at) {
-                d.p.tile.set4(c"u_tilt", cx, cy, sx, sy);
-            }
+        if let Some([cx, cy, sx, sy]) = tilt {
+            d.p.tile.set4(c"u_tilt", cx, cy, sx, sy);
         }
         let angle = if lifting { self.wobble(now) } else { 0.0 };
         d.p.tile.set1(c"u_turn", angle);
@@ -3086,6 +3217,101 @@ mod tests {
         assert!(home.viewport_lower());
     }
 
+    fn hover_home(dock: bool, at: usize) -> Home {
+        let mut home = Home::new();
+        home.tiles = (0..12).map(|id| Tile { app: app(&id.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.bar_count = 6;
+        home.dock = dock;
+        home.engaged = true;
+        home.focus = at;
+        home.settle(0);
+        home
+    }
+
+    #[test]
+    fn hover_exit_shrinks_dock_and_grid_without_forgetting_the_navigation_cell() {
+        let look = crate::look::Look::defaults();
+        let angle = crate::pointer::tile_tilt(210.0, 15.0, [0.0, 0.0, TILE_W, TILE_H]);
+        for (dock, at) in [(false, 0), (false, 6), (true, 0)] {
+            let mut home = hover_home(dock, at);
+            let shift = home.shift.target();
+            let region = if dock { PointerRegion::Dock(at) } else { PointerRegion::Tile(at) };
+            assert!(home.focus_at_pointer(Some(region)));
+            home.update_pointer_tilt(Some(at), Some((at, angle)), 0);
+            assert!(home.focus_at_pointer(None));
+            home.update_tile_focus(&look, 100);
+            assert!(home.update_pointer_tilt(None, None, 100));
+            assert!(home.pointer_left_tile());
+            assert_eq!(home.tile_tilt_uniform(at, 100), Some(angle));
+            assert!(!home.can_hold());
+            assert_eq!(home.tiles[at].motion.lift.target(), 0.0);
+            assert_eq!(home.focus, at);
+            assert_eq!(home.shift.target(), shift);
+            assert!(!home.focus_at_pointer(None), "another empty hit must not restart the release");
+
+            // The original dock/lower viewport is preserved; an arrow starts
+            // from the actual tile the cursor last occupied.
+            assert!(!home.resume_tile_navigation(&Key::Right));
+            assert_eq!(home.react(Key::Right), None);
+            assert_eq!(home.focus, at + 1);
+            assert!(home.shows_tile_focus());
+            assert_eq!(home.shift.target(), shift);
+        }
+    }
+
+    #[test]
+    fn returning_tilt_holds_until_half_the_shrink_then_eases_without_overshoot() {
+        let look = crate::look::Look::defaults();
+        let angle = crate::pointer::tile_tilt(220.0, 15.0, [0.0, 0.0, TILE_W, TILE_H]);
+        let mut home = hover_home(false, 0);
+        home.focus_at_pointer(Some(PointerRegion::Tile(0)));
+        home.update_pointer_tilt(Some(0), Some((0, angle)), 0);
+        home.focus_at_pointer(None);
+        home.update_tile_focus(&look, 100);
+        home.update_pointer_tilt(None, None, 100);
+        let mut last = angle[3];
+        let mut saw_hold = false;
+        let mut saw_release = false;
+        for now in 101..450 {
+            let size = home.tiles[0].motion.lift.at(now);
+            let y = home.tile_tilt_uniform(0, now).map_or(0.0, |t| t[3]);
+            if size > 0.5 && size < 0.9 {
+                saw_hold = true;
+                assert_eq!(y, angle[3]);
+            }
+            if size < 0.5 && y > 0.0 {
+                saw_release = true;
+                assert!(y < angle[3]);
+            }
+            assert!(y >= 0.0 && y <= last + 1e-6);
+            last = y;
+        }
+        assert!(saw_hold && saw_release);
+        assert!(home.tile_tilt_uniform(0, 450).is_none());
+        assert!(!home.moving(1000));
+    }
+
+    #[test]
+    fn entering_another_tile_tilts_it_immediately_without_cutting_the_old_return() {
+        let look = crate::look::Look::defaults();
+        let a = crate::pointer::tile_tilt(220.0, 15.0, [0.0, 0.0, TILE_W, TILE_H]);
+        let b = crate::pointer::tile_tilt(15.0, 100.0, [0.0, 0.0, TILE_W, TILE_H]);
+        let mut home = hover_home(false, 6);
+        home.focus_at_pointer(Some(PointerRegion::Tile(6)));
+        home.update_pointer_tilt(Some(6), Some((6, a)), 0);
+        home.focus_at_pointer(Some(PointerRegion::Tile(7)));
+        home.update_tile_focus(&look, 100);
+        assert!(home.update_pointer_tilt(Some(7), Some((7, b)), 100));
+        assert_eq!(home.tile_tilt_uniform(6, 100), Some(a));
+        assert_eq!(home.tile_tilt_uniform(7, 100), Some(b));
+        assert_eq!(home.tile_tilt_uniform(7, 400), Some(b));
+        assert!(home.tile_tilt_uniform(6, 400).is_none());
+        home.focus_at_pointer(None);
+        let last = home.focus;
+        assert!(home.resume_tile_navigation(&Key::Ok), "first OK only brings the remembered tile back");
+        assert_eq!(home.focus, last);
+    }
+
     #[test]
     fn tilt_stays_continuous_past_the_resting_edge_of_a_lifted_tile() {
         for (dock, at) in [(false, 0), (false, 6), (true, 0)] {
@@ -3110,7 +3336,7 @@ mod tests {
             assert!(after.1[3] > before.1[3] && before.1[3] > 0.0);
             assert!((after.1[3] - before.1[3]).abs() < 0.002);
             assert!(tilt(painted_edge - 0.5).is_some(), "the lifted edge still tilts");
-            assert!(tilt(painted_edge + 1.0).is_none(), "outside the tile resets tilt");
+            assert!(tilt(painted_edge + 1.0).is_none(), "outside the tile stops sampling cursor tilt");
         }
     }
 

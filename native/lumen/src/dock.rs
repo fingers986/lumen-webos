@@ -73,6 +73,9 @@ impl App {
             Key::Back => self.close_side(),
             Key::Down => self.leave_dock(DockExit::Down),
             Key::Up => self.leave_dock(DockExit::Up),
+            Key::Ok if self.home.pointer_left_tile() => {
+                self.home.key(&self.draw, key, now);
+            }
             Key::Ok => self.dock_ok(),
             Key::Digit(n) => {
                 if n >= 1 && self.home.dock_select(&self.draw, n - 1, now) {
