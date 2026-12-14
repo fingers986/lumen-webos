@@ -1,25 +1,60 @@
 use crate::root;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const ON_TV: bool = cfg!(feature = "webos");
-static SOUND_ACCESS_PENDING: AtomicBool = AtomicBool::new(false);
-
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Controls {
-    pub picture: String,
-    pub sound: String,
-    pub sound_mode_available: bool,
-    pub backlight: i32,
-    pub eye_comfort: bool,
-    pub sleep: String,
+    pub picture: Option<String>,
+    pub sound: Option<String>,
+    pub sound_mode_available: Option<bool>,
+    pub backlight: Option<i32>,
+    pub eye_comfort: Option<bool>,
+    pub sleep: Option<String>,
 }
-
-static LAST: Mutex<Option<Controls>> = Mutex::new(None);
 
 fn before_any_read() -> Controls {
-    Controls { picture: "normal".into(), sound: "standard".into(), sound_mode_available: !ON_TV, backlight: 100, eye_comfort: false, sleep: "off".into() }
+    if ON_TV {
+        Controls::default()
+    } else {
+        // Keep the existing desktop preview values without treating them as TV readback.
+        Controls { picture: Some("normal".into()), sound: Some("standard".into()), sound_mode_available: Some(true),
+            backlight: Some(100), eye_comfort: Some(false), sleep: Some("off".into()) }
+    }
 }
+
+struct ReadState {
+    values: Option<Controls>,
+    generation: u64,
+    sound_access_pending: bool,
+    sound_read_pending: bool,
+    sound_epoch: u64,
+    backlight_read: u64,
+}
+
+impl ReadState {
+    const fn new() -> Self {
+        Self { values: None, generation: 0, sound_access_pending: false, sound_read_pending: false, sound_epoch: 0, backlight_read: 0 }
+    }
+
+    fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.values = Some(Controls::default());
+        self.sound_access_pending = false;
+        self.sound_read_pending = false;
+        self.sound_epoch = 0;
+        self.backlight_read = 0;
+        self.generation
+    }
+
+    fn current(&mut self, generation: u64) -> Option<&mut Controls> {
+        if self.generation != generation {
+            return None;
+        }
+        Some(self.values.get_or_insert_with(before_any_read))
+    }
+}
+
+static LAST: Mutex<ReadState> = Mutex::new(ReadState::new());
 
 pub fn picture_label(mode: &str) -> &str {
     match mode {
@@ -56,31 +91,107 @@ pub fn sound_label(mode: &str) -> &str {
 }
 
 pub fn values() -> Controls {
-    LAST.lock().ok().and_then(|last| last.clone()).unwrap_or_else(before_any_read)
+    LAST.lock().ok().and_then(|last| last.values.clone()).unwrap_or_else(before_any_read)
+}
+
+pub fn generation() -> u64 {
+    LAST.lock().map_or(0, |last| last.generation)
 }
 
 pub fn patch(change: impl FnOnce(&mut Controls)) {
     if let Ok(mut last) = LAST.lock() {
-        let mut now = last.clone().unwrap_or_else(before_any_read);
-        change(&mut now);
-        *last = Some(now);
+        change(last.values.get_or_insert_with(before_any_read));
     }
     crate::wake();
+}
+
+pub fn patch_for(generation: u64, change: impl FnOnce(&mut Controls)) -> bool {
+    let changed = if let Ok(mut last) = LAST.lock() {
+        if let Some(values) = last.current(generation) {
+            change(values);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        crate::wake();
+    }
+    changed
 }
 
 fn backlight_level(text: &str) -> Option<i32> {
     text.parse::<i32>().ok().filter(|level| (0..=100).contains(level))
 }
 
+fn sleep_readback(text: &str) -> Option<String> {
+    if text == "off" || text == "0" {
+        Some("off".into())
+    } else if text.parse::<u32>().is_ok() {
+        Some(text.into())
+    } else {
+        None
+    }
+}
+
 pub fn read_sound_mode_access() {
-    if !ON_TV || SOUND_ACCESS_PENDING.swap(true, Ordering::AcqRel) {
+    if !ON_TV {
         return;
     }
-    root::sound_mode_access(|result| {
-        SOUND_ACCESS_PENDING.store(false, Ordering::Release);
-        let available = result.unwrap_or(false);
-        if values().sound_mode_available != available {
-            patch(|c| c.sound_mode_available = available);
+    let generation = {
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.sound_access_pending {
+            return;
+        }
+        last.sound_access_pending = true;
+        last.generation
+    };
+    root::sound_mode_access(move |result| {
+        let request = {
+            let Ok(mut last) = LAST.lock() else { return };
+            if last.generation != generation {
+                return;
+            }
+            last.sound_access_pending = false;
+            let Ok(available) = result else { return };
+            let (access_changed, needs_value) = {
+                let values = last.values.get_or_insert_with(before_any_read);
+                let changed = values.sound_mode_available != Some(available);
+                values.sound_mode_available = Some(available);
+                if changed || !available {
+                    values.sound = None;
+                }
+                (changed, available && values.sound.is_none())
+            };
+            if access_changed {
+                last.sound_epoch = last.sound_epoch.wrapping_add(1);
+                last.sound_read_pending = false;
+            }
+            if needs_value && !last.sound_read_pending {
+                last.sound_read_pending = true;
+                Some(last.sound_epoch)
+            } else {
+                None
+            }
+        };
+        crate::wake();
+        if let Some(epoch) = request {
+            root::get_setting("soundMode", move |mode| {
+                let Ok(mut last) = LAST.lock() else { return };
+                if last.generation != generation || last.sound_epoch != epoch {
+                    return;
+                }
+                last.sound_read_pending = false;
+                if let Some(mode) = mode.ok().filter(|mode| !mode.is_empty()) {
+                    if let Some(values) = last.current(generation).filter(|v| v.sound_mode_available == Some(true)) {
+                        values.sound = Some(mode);
+                        drop(last);
+                        crate::wake();
+                    }
+                }
+            });
         }
     });
 }
@@ -89,38 +200,66 @@ pub fn read_all() {
     if !ON_TV {
         return;
     }
-    patch(|c| c.sound_mode_available = false);
+    let generation = {
+        let Ok(mut last) = LAST.lock() else { return };
+        last.begin()
+    };
     read_sound_mode_access();
-    root::get_setting("pictureMode", |v| {
-        if let Some(mode) = v.ok().filter(|m| !m.is_empty()) {
-            patch(|c| c.picture = mode);
+    root::get_setting("pictureMode", move |mode| {
+        if let Some(mode) = mode.ok().filter(|mode| !mode.is_empty()) {
+            patch_for(generation, |c| c.picture = Some(mode));
         }
     });
-    root::get_setting("soundMode", |v| {
-        if let Some(mode) = v.ok().filter(|m| !m.is_empty()) {
-            patch(|c| c.sound = mode);
+    root::get_setting("sleepTimer", move |minutes| {
+        if let Some(minutes) = minutes.ok().as_deref().and_then(sleep_readback) {
+            patch_for(generation, |c| c.sleep = Some(minutes));
         }
     });
-    root::get_setting("sleepTimer", |v| {
-        if let Some(minutes) = v.ok().filter(|m| !m.is_empty()) {
-            patch(|c| c.sleep = minutes);
-        }
+    root::get_setting("eyeComfortMode", move |mode| {
+        let on = match mode.as_deref() {
+            Ok("on" | "true") => true,
+            Ok("off" | "false") => false,
+            _ => return,
+        };
+        patch_for(generation, |c| c.eye_comfort = Some(on));
     });
-    root::get_setting("eyeComfortMode", |v| {
-        if let Ok(mode) = v {
-            patch(|c| c.eye_comfort = mode == "on");
-        }
-    });
-    read_backlight();
+    read_backlight_for(generation);
 }
 
-pub fn read_backlight() {
+pub fn invalidate_backlight(generation: u64) {
     if !ON_TV {
         return;
     }
-    root::get_setting("backlight", |v| {
-        if let Some(level) = v.ok().as_deref().and_then(backlight_level) {
-            patch(|c| c.backlight = level);
+    let Ok(mut last) = LAST.lock() else { return };
+    if let Some(values) = last.current(generation) {
+        values.backlight = None;
+        last.backlight_read = last.backlight_read.wrapping_add(1);
+        drop(last);
+        crate::wake();
+    }
+}
+
+pub fn read_backlight_for(generation: u64) {
+    if !ON_TV {
+        return;
+    }
+    let request = {
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.generation != generation {
+            return;
+        }
+        last.backlight_read = last.backlight_read.wrapping_add(1);
+        last.backlight_read
+    };
+    root::get_setting("backlight", move |value| {
+        let Some(level) = value.ok().as_deref().and_then(backlight_level) else { return };
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.backlight_read == request {
+            if let Some(values) = last.current(generation) {
+                values.backlight = Some(level);
+                drop(last);
+                crate::wake();
+            }
         }
     });
 }
@@ -142,13 +281,24 @@ pub fn set_sound_mode(mode: &str, then: impl FnOnce(Result<(), String>) + Send +
         return then(Ok(()));
     }
     let mode = mode.to_string();
+    let generation = generation();
     // Check again before writing: the output can change while the choices are open.
     root::sound_mode_access(move |access| match access {
         Ok(true) => set("soundMode", &mode, then),
-        _ => {
-            patch(|c| c.sound_mode_available = false);
+        Ok(false) => {
+            if let Ok(mut last) = LAST.lock() {
+                if let Some(values) = last.current(generation) {
+                    values.sound_mode_available = Some(false);
+                    values.sound = None;
+                    last.sound_epoch = last.sound_epoch.wrapping_add(1);
+                    last.sound_read_pending = false;
+                    drop(last);
+                    crate::wake();
+                }
+            }
             then(Err("Sound Mode is unavailable for the current sound output".into()));
         }
+        Err(why) => then(Err(why)),
     });
 }
 
@@ -180,6 +330,23 @@ pub fn screen_off(then: impl FnOnce(Result<(), String>) + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_new_open_has_no_tv_defaults_and_rejects_replies_from_the_old_open() {
+        let mut last = ReadState::new();
+        let old = last.begin();
+        last.current(old).unwrap().picture = Some("cinema".into());
+        last.current(old).unwrap().backlight = Some(80);
+        last.current(old).unwrap().sound_mode_available = Some(true);
+        last.current(old).unwrap().sound = Some("music".into());
+        last.current(old).unwrap().eye_comfort = Some(true);
+        last.current(old).unwrap().sleep = Some("30".into());
+        let now = last.begin();
+        assert!(last.current(old).is_none());
+        assert_eq!(*last.current(now).unwrap(), Controls::default());
+        assert_eq!(sleep_readback("0").as_deref(), Some("off"));
+        assert!(sleep_readback("").is_none());
+    }
 
     #[test]
     fn the_sleep_timer_reads_in_minutes_then_hours_and_off_when_unset() {

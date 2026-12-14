@@ -157,6 +157,12 @@ fn luna_command(uri: &str, payload: serde_json::Value) -> String {
     format!("luna-send -n 1 {} {}", shell_quote(uri), shell_quote(&payload.to_string()))
 }
 
+fn lg_quick_settings_command() -> String {
+    // LG exposes this menu through System UI Manager, not Application Manager.
+    let command = luna_command("luna://com.webos.service.systemUIManager/launch", json!({"appId": "com.webos.app.quicksettings"}));
+    format!("{command} </dev/null")
+}
+
 fn sound_mode_access_command() -> String {
     luna_command("luna://com.webos.settingsservice/getSystemSettingDesc", json!({"category": "sound", "keys": ["soundMode"]}))
 }
@@ -503,6 +509,12 @@ pub fn set_setting(key: &str, value: &str, then: impl FnOnce(Result<(), String>)
     });
 }
 
+pub fn open_lg_quick_settings(then: impl FnOnce(Result<(), String>) + Send + 'static) {
+    run(Some(lg_quick_settings_command()), 6000, move |out| {
+        then(out.and_then(|text| crate::bus::answered(&text).map(|_| ())));
+    });
+}
+
 pub fn screen_off(then: impl FnOnce(Result<(), String>) + Send + 'static) {
     run(Some(screen_off_command()), 6000, move |out| then(out.map(|_| ())));
 }
@@ -670,6 +682,14 @@ mod tests {
         assert_eq!(setting_in_reply("backlight", reply), Ok("80".to_string()));
         assert_eq!(setting_in_reply("eyeComfortMode", reply), Ok(String::new()));
         assert!(setting_in_reply("backlight", r#"{"returnValue":false}"#).is_err());
+    }
+
+    #[test]
+    fn lg_quick_settings_uses_the_system_ui_launcher() {
+        assert_eq!(
+            lg_quick_settings_command(),
+            r#"luna-send -n 1 'luna://com.webos.service.systemUIManager/launch' '{"appId":"com.webos.app.quicksettings"}' </dev/null"#
+        );
     }
 
     #[test]
