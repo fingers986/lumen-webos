@@ -57,6 +57,7 @@ extern "C" {
     pub fn glScissor(x: GLint, y: GLint, w: GLsizei, h: GLsizei);
     pub fn glClearColor(r: GLfloat, g: GLfloat, b: GLfloat, a: GLfloat);
     pub fn glCompileShader(shader: GLuint);
+    pub fn glCopyTexSubImage2D(target: GLenum, level: GLint, xoff: GLint, yoff: GLint, x: GLint, y: GLint, w: GLsizei, h: GLsizei);
     pub fn glCreateProgram() -> GLuint;
     pub fn glDeleteProgram(program: GLuint);
     pub fn glCreateShader(kind: GLenum) -> GLuint;

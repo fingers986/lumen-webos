@@ -260,6 +260,10 @@ uniform vec4 u_shape;
 uniform vec4 u_light;
 uniform vec2 u_side;
 uniform vec2 u_depth;
+uniform vec4 u_glass_uv;
+vec3 glass_sample(vec2 uv) {
+  return texture2D(u_glass, uv * u_glass_uv.xy + u_glass_uv.zw).rgb;
+}
 void main() {
   vec2 hs = u_box.zw * 0.5;
   vec2 p = v_px - (u_box.xy + hs);
@@ -270,14 +274,14 @@ void main() {
   if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow * u_alpha); return; }
   vec2 n = rr_normal(p, hs, r);
   vec3 seen;
-  if (u_bend.x == 0.0 && u_shape.y == 0.0) seen = texture2D(u_glass, v_uv).rgb;
+  if (u_bend.x == 0.0 && u_shape.y == 0.0) seen = glass_sample(v_uv);
   else {
     float bezel = min(u_bend.z, u_depth.x * min(hs.x, hs.y));
     float side = abs(n.x);
     float e = clamp(1.0 + d / (bezel * mix(1.0, u_side.x, side)), 0.0, 1.0);
     float lift = 1.0 - pow(max(1.0 - pow(e, u_shape.x), 0.0), 1.0 / u_shape.x);
     vec2 off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.z - p * u_shape.y) / vec2(1920.0, 1080.0);
-    seen = vec3(texture2D(u_glass, v_uv + off * (1.0 + u_bend.y)).r, texture2D(u_glass, v_uv + off).g, texture2D(u_glass, v_uv + off * (1.0 - u_bend.y)).b);
+    seen = vec3(glass_sample(v_uv + off * (1.0 + u_bend.y)).r, glass_sample(v_uv + off).g, glass_sample(v_uv + off * (1.0 - u_bend.y)).b);
   }
   float grey = dot(seen, vec3(0.299, 0.587, 0.114));
   seen = clamp(mix(vec3(grey), seen, u_tone.x) * u_tone.y, 0.0, 1.0);

@@ -280,6 +280,7 @@ pub struct Home {
     panel_pill: usize,
     moving: Option<String>,
     menu: Menu,
+    menu_backdrop: Tex,
     folder: Option<(String, Vec<Tile>)>,
     folder_index: usize,
     folder_motion: FolderMotion,
@@ -534,6 +535,7 @@ impl Home {
             panel_pill: 0,
             moving: None,
             menu: Menu { from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
+            menu_backdrop: Tex::default(),
             folder: None,
             folder_index: 0,
             folder_motion: FolderMotion::shut(),
@@ -659,7 +661,7 @@ impl Home {
     }
 
     pub fn backdrop_bytes(&self) -> usize {
-        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes()
+        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes() + self.menu_backdrop.bytes()
     }
 
     pub fn look_changed(&mut self, d: &mut Draw) {
@@ -1453,6 +1455,7 @@ impl Home {
     }
 
     pub fn hidden(&mut self, d: &mut Draw) {
+        d.gfx.free(&mut self.menu_backdrop);
         d.let_go(|key| !key.starts_with("icon:"));
     }
 
@@ -1940,17 +1943,33 @@ impl Home {
 
     fn draw_menu(&mut self, d: &mut Draw, alpha: f32) {
         if self.zone != Zone::Menu || alpha <= 0.0 {
+            d.gfx.free(&mut self.menu_backdrop);
             return;
         }
         let items = self.current_menu();
+        if items.is_empty() {
+            return;
+        }
         let (left, top) = menu_place(self.menu.anchor, items.len());
+        // Sample the composed Home, including its dimming and any open folder,
+        // once before any of the buttons are drawn. Pad for lens refraction.
+        let pad = 24.0 + 0.5 * d.bend().abs() * (1.0 + d.look.fringe.abs())
+            + (MENU_W * MENU_LIFT * 0.5) * d.magnify().abs();
+        let uv = d.gfx.capture_screen(&mut self.menu_backdrop, [
+            left - pad, top - pad, MENU_W + 2.0 * pad, items.len() as f32 * MENU_ITEM_STEP + 2.0 * pad,
+        ]);
         for (i, item) in items.iter().enumerate() {
             let focused = i == self.menu.index;
             let scale = if focused { MENU_LIFT } else { 1.0 };
             let (w, h) = (MENU_W * scale, MENU_ITEM_H * scale);
             let (cx, cy) = (left + MENU_W / 2.0, top + i as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0);
             let f = if focused { 1.0 } else { 0.0 };
-            d.glass(&Glass { x: cx - w / 2.0, y: cy - h / 2.0, w, h, radius: h / 2.0, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha });
+            let glass = Glass { x: cx - w / 2.0, y: cy - h / 2.0, w, h, radius: h / 2.0, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha };
+            if let Some(uv) = uv {
+                d.glass_over(&glass, self.menu_backdrop, uv);
+            } else {
+                d.glass(&glass);
+            }
             let glyph = match item {
                 MenuItem::Uninstall => TRASH,
                 MenuItem::Remove => MINUS,

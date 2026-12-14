@@ -366,9 +366,19 @@ impl Draw {
     }
 
     pub fn glass_bent(&self, g: &Glass, depth: f32, bend: f32) {
+        self.draw_glass(g, depth, bend, self.glass_backdrop, [1.0, 1.0, 0.0, 0.0]);
+    }
+
+    pub fn glass_over(&self, g: &Glass, sampled: Tex, uv: [f32; 4]) {
+        self.p.glass.activate();
+        self.draw_glass(g, 0.5, 1.0, sampled, uv);
+    }
+
+    fn draw_glass(&self, g: &Glass, depth: f32, bend: f32, backdrop: Tex, [sx, sy, dx, dy]: [f32; 4]) {
         let p = &self.p.glass;
         p.set2(c"u_depth", depth, bend);
-        p.bind(0, c"u_glass", self.glass_backdrop.tex);
+        p.bind(0, c"u_glass", backdrop.tex);
+        p.set4(c"u_glass_uv", sx, sy, dx, dy);
         p.set4(c"u_box", g.x, g.y, g.w, g.h);
         let blur = if self.see_through { 0.0 } else if self.liquid { 1.0 } else { g.blur };
         p.set4(c"u_look", g.radius, blur, g.sheen * self.look.sheen, g.rim * self.look.rim_light);

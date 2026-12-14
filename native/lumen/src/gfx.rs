@@ -58,6 +58,24 @@ fn compile(kind: GLenum, name: &str, parts: &[&str]) -> GLuint {
     }
 }
 
+fn screen_sample(rect: [f32; 4], fw: i32, fh: i32, top_first: bool) -> Option<([i32; 4], [f32; 4])> {
+    if fw <= 0 || fh <= 0 {
+        return None;
+    }
+    let [x, y, w, h] = rect;
+    let (sx, sy) = (fw as f32 / DESIGN_W, fh as f32 / DESIGN_H);
+    let l = ((x * sx).floor() as i32).clamp(0, fw);
+    let r = (((x + w) * sx).ceil() as i32).clamp(0, fw);
+    let t = ((y * sy).floor() as i32).clamp(0, fh);
+    let b = (((y + h) * sy).ceil() as i32).clamp(0, fh);
+    let (w, h) = (r - l, b - t);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (src_y, uv_y_scale, uv_y_offset) = if top_first { (t, fh, -t) } else { (fh - b, -fh, b) };
+    Some(([l, src_y, w, h], [fw as f32 / w as f32, uv_y_scale as f32 / h as f32, -l as f32 / w as f32, uv_y_offset as f32 / h as f32]))
+}
+
 fn new_texture(w: i32, h: i32, pixels: *const c_void) -> GLuint {
     let mut tex = 0;
     unsafe {
@@ -239,6 +257,27 @@ impl Gfx {
         Tex { tex: new_texture(w, h, ptr::null()), w, h }
     }
 
+    /// Copy the visible background into a separate GPU texture without reading it onto the CPU.
+    /// Call while drawing to the screen target, before adding the glass that samples this copy.
+    pub fn capture_screen(&self, picture: &mut Tex, rect: [f32; 4]) -> Option<[f32; 4]> {
+        let top_first = self.drawing_layer();
+        let (fw, fh) = if top_first { (DESIGN_W as i32, DESIGN_H as i32) } else { (self.screen_w, self.screen_h) };
+        let ([x, y, w, h], uv) = screen_sample(rect, fw, fh, top_first)?;
+        if picture.tex == 0 || picture.w != w || picture.h != h {
+            self.free(picture);
+            *picture = self.blank(w, h);
+        }
+        if picture.tex == 0 {
+            return None;
+        }
+        unsafe {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, picture.tex);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+        }
+        Some(uv)
+    }
+
     pub fn drawing_layer(&self) -> bool {
         self.layer.get().is_some()
     }
@@ -315,6 +354,19 @@ impl Gfx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_maps_display_and_offscreen_layers_without_inverting_glass() {
+        let rect = [480.0, 270.0, 960.0, 270.0];
+        assert_eq!(screen_sample(rect, 3840, 2160, false), Some(([960, 1080, 1920, 540], [2.0, -4.0, -0.5, 2.0])));
+        assert_eq!(screen_sample(rect, 1920, 1080, true), Some(([480, 270, 960, 270], [2.0, 4.0, -0.5, -1.0])));
+    }
+
+    #[test]
+    fn capture_clips_the_sample_rectangle_at_the_screen_edges() {
+        assert_eq!(screen_sample([-10.0, 900.0, 106.0, 250.0], 1920, 1080, false).unwrap().0, [0, 0, 96, 180]);
+        assert_eq!(screen_sample([1980.0, 1050.0, 50.0, 40.0], 1920, 1080, false), None);
+    }
 
     #[test]
     fn a_kept_shader_is_found_again_only_for_the_same_source_on_the_same_chip() {
