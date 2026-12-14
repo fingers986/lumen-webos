@@ -567,9 +567,8 @@ impl App {
         };
         let now = ticks();
         let pill = if kind == control_center::Kind::Controls { 0 } else { 2 };
-        let wait = self.home.drip(pill, &self.draw.look, now);
         let origin_x = home::pill_left(pill) + home::PILL / 2.0;
-        self.panel = Some(control_center::ControlCenter::new(kind, clock, &self.draw.look, wait, origin_x, now));
+        self.panel = Some(control_center::ControlCenter::new(kind, clock, &self.draw.look, 0.0, origin_x, now));
         self.redraw = true;
     }
 

@@ -60,16 +60,8 @@ look! {
     tint = 0.3, 0.0, 1.0;
     finish = 0.0, 0.0, 1.0;
     glass_shadow = 0.1, 0.0, 1.0;
-    cc_drag_ms = 340.0, 50.0, 2000.0;
-    cc_tail = 0.6, 0.0, 2.0;
     cc_point = 0.5, 0.0, 0.95;
-    cc_reach = 0.4, 0.0, 2.0;
-    cc_flare = 0.3, 0.0, 2.0;
-    cc_wobble = 0.45, 0.0, 0.95;
-    cc_bridge = 0.5, 0.0, 2.0;
     cc_merge = 12.0, 0.5, 60.0;
-    cc_drip = 0.75, 0.0, 3.0;
-    cc_drip_ms = 150.0, 1.0, 2000.0;
     cc_cell_wobble = 0.3, 0.0, 0.95;
     cc_menu_ms = 230.0, 1.0, 3000.0;
     cc_menu_bounce = 0.22, 0.0, 0.95;
