@@ -1,5 +1,5 @@
 use crate::root;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
 const ON_TV: bool = cfg!(feature = "webos");
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -29,11 +29,17 @@ struct ReadState {
     sound_read_pending: bool,
     sound_epoch: u64,
     backlight_read: u64,
+    picture_signal: Option<root::PictureSignal>,
+    picture_observed: bool,
+    picture_visible: bool,
+    picture_reading: bool,
+    picture_dirty: bool,
 }
 
 impl ReadState {
     const fn new() -> Self {
-        Self { values: None, generation: 0, sound_access_pending: false, sound_read_pending: false, sound_epoch: 0, backlight_read: 0 }
+        Self { values: None, generation: 0, sound_access_pending: false, sound_read_pending: false, sound_epoch: 0, backlight_read: 0,
+            picture_signal: None, picture_observed: false, picture_visible: false, picture_reading: false, picture_dirty: false }
     }
 
     fn begin(&mut self) -> u64 {
@@ -43,7 +49,52 @@ impl ReadState {
         self.sound_read_pending = false;
         self.sound_epoch = 0;
         self.backlight_read = 0;
+        self.picture_signal = None;
+        self.picture_observed = false;
+        self.picture_visible = false;
+        self.picture_reading = false;
+        self.picture_dirty = false;
         self.generation
+    }
+
+    // Don't let a delayed cache reply undo picture data already confirmed
+    // by the TV, or disturb other fields while switching picture banks.
+    fn seed(&mut self, generation: u64, mut snapshot: Controls) -> bool {
+        let was_read = self.picture_observed;
+        let Some(value) = self.current(generation) else { return false };
+        if was_read {
+            snapshot.picture = value.picture.clone();
+            snapshot.backlight = value.backlight;
+            snapshot.eye_comfort = value.eye_comfort;
+        }
+        *value = snapshot;
+        true
+    }
+
+    fn merge_picture(&mut self, generation: u64, sample: root::LivePicture) -> bool {
+        if self.generation != generation { return false }
+        let v = self.values.get_or_insert_with(before_any_read);
+        let scope_changed = sample.signal.is_some() && self.picture_signal != sample.signal;
+        let mode_changed = v.picture.as_deref() != Some(sample.mode.as_str());
+        self.picture_observed = true;
+        if sample.signal.is_some() {
+            self.picture_signal = sample.signal;
+        }
+        let before = (v.picture.clone(), v.backlight, v.eye_comfort);
+        v.picture = Some(sample.mode);
+        if scope_changed || mode_changed {
+            v.backlight = sample.backlight;
+            v.eye_comfort = sample.eye_comfort;
+            // Backlight results from an older picture bank must not arrive
+            // later and repopulate the newly selected bank.
+            self.backlight_read = self.backlight_read.wrapping_add(1);
+        } else {
+            // A repeated subscription reply must not undo a slider move
+            // while the existing delayed write is queued.
+            v.backlight = v.backlight.or(sample.backlight);
+            v.eye_comfort = v.eye_comfort.or(sample.eye_comfort);
+        }
+        before != (v.picture.clone(), v.backlight, v.eye_comfort)
     }
 
     fn current(&mut self, generation: u64) -> Option<&mut Controls> {
@@ -55,6 +106,7 @@ impl ReadState {
 }
 
 static LAST: Mutex<ReadState> = Mutex::new(ReadState::new());
+static PICTURE_FEED: Once = Once::new();
 
 pub fn picture_label(mode: &str) -> &str {
     match mode {
@@ -216,19 +268,70 @@ impl Controls {
     }
 }
 
-pub fn open() {
+pub fn open() -> Option<u64> {
     if !ON_TV {
-        return;
+        return None;
     }
-    let generation = {
-        let Ok(mut last) = LAST.lock() else { return };
-        last.begin()
-    };
+    let generation = LAST.lock().ok()?.begin();
     crate::control_cache::read(move |snapshot| {
         if let Some(snapshot) = snapshot {
-            patch_for(generation, |c| *c = snapshot);
+            if LAST.lock().is_ok_and(|mut last| last.seed(generation, snapshot)) {
+                crate::wake();
+            }
         } else if self::generation() == generation {
             read_all_for(generation);
+        }
+    });
+    Some(generation)
+}
+
+pub fn watch_picture(generation: u64) {
+    if let Ok(mut last) = LAST.lock() {
+        if last.generation != generation { return }
+        last.picture_visible = true;
+    }
+    PICTURE_FEED.call_once(|| root::observe_picture(refresh_visible_picture));
+    refresh_visible_picture();
+}
+
+pub fn stop_watching_picture(generation: u64) {
+    if let Ok(mut last) = LAST.lock() {
+        if last.generation == generation {
+            last.picture_visible = false;
+            last.picture_dirty = false;
+        }
+    }
+}
+
+pub fn refresh_visible_picture() {
+    let id = LAST.lock().ok().and_then(|s| s.picture_visible.then_some(s.generation));
+    if let Some(id) = id {
+        read_picture_for(id);
+    }
+}
+
+fn read_picture_for(generation: u64) {
+    {
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.generation != generation { return }
+        if last.picture_reading {
+            last.picture_dirty = true;
+            return;
+        }
+        last.picture_reading = true;
+    }
+    root::live_picture(move |sample| {
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.generation != generation { return }
+        last.picture_reading = false;
+        let changed = sample.is_some_and(|sample| last.merge_picture(generation, sample));
+        let repeat = std::mem::take(&mut last.picture_dirty) && last.picture_visible;
+        drop(last);
+        if changed {
+            crate::wake();
+        }
+        if repeat {
+            read_picture_for(generation);
         }
     });
 }
@@ -238,25 +341,12 @@ fn read_all_for(generation: u64) {
         return;
     }
     read_sound_mode_access();
-    root::get_setting("pictureMode", move |mode| {
-        if let Some(mode) = mode.ok().filter(|mode| !mode.is_empty()) {
-            patch_for(generation, |c| c.picture = Some(mode));
-        }
-    });
+    read_picture_for(generation);
     root::get_setting("sleepTimer", move |minutes| {
         if let Some(minutes) = minutes.ok().as_deref().and_then(sleep_readback) {
             patch_for(generation, |c| c.sleep = Some(minutes));
         }
     });
-    root::get_setting("eyeComfortMode", move |mode| {
-        let on = match mode.as_deref() {
-            Ok("on" | "true") => true,
-            Ok("off" | "false") => false,
-            _ => return,
-        };
-        patch_for(generation, |c| c.eye_comfort = Some(on));
-    });
-    read_backlight_for(generation);
 }
 
 pub fn invalidate_backlight(generation: u64) {
@@ -359,6 +449,32 @@ pub fn screen_off(then: impl FnOnce(Result<(), String>) + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_panel_follows_a_new_picture_bank_without_replacing_other_controls() {
+        let mut last = ReadState::new();
+        let generation = last.begin();
+        let sample = |range, mode, level| root::LivePicture {
+            signal: Some(root::PictureSignal { input: "default".into(), range: range.into() }),
+            mode: mode.into(), backlight: Some(level), eye_comfort: Some(false),
+        };
+        last.current(generation).unwrap().sound_mode_available = Some(false);
+        assert!(last.merge_picture(generation, sample("sdr", "cinema", 55)));
+        last.current(generation).unwrap().backlight = Some(60);
+        assert!(!last.merge_picture(generation, sample("sdr", "cinema", 55)));
+        assert_eq!(last.current(generation).unwrap().backlight, Some(60));
+        assert!(last.merge_picture(generation, sample("hdr10", "hdrCinema", 85)));
+        let v = last.current(generation).unwrap();
+        assert_eq!(v.picture.as_deref(), Some("hdrCinema"));
+        assert_eq!(v.backlight, Some(85));
+        assert_eq!(v.sound_mode_available, Some(false));
+        let cached = Controls { picture: Some("cinema".into()), backlight: Some(55), ..Controls::default() };
+        assert!(last.seed(generation, cached));
+        assert_eq!(last.current(generation).unwrap().picture.as_deref(), Some("hdrCinema"));
+        let newer = last.begin();
+        assert!(!last.merge_picture(generation, sample("sdr", "normal", 45)));
+        assert!(last.current(newer).unwrap().picture.is_none());
+    }
 
     #[test]
     fn every_new_open_has_no_tv_defaults_and_rejects_replies_from_the_old_open() {

@@ -84,6 +84,7 @@ const BACKLIGHT_DELAY_MS: u64 = 300;
 const MAX_ROWS: usize = 10;
 const FILL_STOPS: [(f32, f32); 3] = [(0.0, 0.36), (0.45, 0.16), (1.0, 0.26)];
 const FILL_UNFOCUSED: f32 = 0.6;
+const FILL_RIM_INSET: f32 = 3.0;
 const FILL_RIM_LIGHT: f32 = 0.6;
 const FILL_RIM_DARK_SIDE: f32 = 0.3;
 const FILL_GLOW: (f32, f32) = (16.0, 0.1);
@@ -346,32 +347,38 @@ impl CaptionFade {
     }
 }
 
+#[derive(Default)]
 struct QuickBackdrop {
-    opacity: Anim,
+    opening_alpha: f32,
+    fade_out: Option<Anim>,
     drew_clear: bool,
 }
 
 impl QuickBackdrop {
-    fn opening(now: u32) -> Self {
-        let mut opacity = Anim::still(0.0);
-        opacity.go(1.0, 200.0, &EASE, now);
-        Self { opacity, drew_clear: false }
+    fn reveal(&mut self, growth: f32) -> f32 {
+        // Let the glass spring settle without pulsing the dark backdrop.
+        self.opening_alpha = self.opening_alpha.max(growth);
+        self.opening_alpha
     }
 
-    fn close(&mut self, panel_close_ms: f32, now: u32) {
-        // Share the panel's close window without inheriting its delayed spring.
-        // Keep room to submit a fully transparent frame before the usual quit deadline.
+    fn close(&mut self, growth: f32, panel_close_ms: f32, now: u32) {
+        // Start at the same gated opacity as an opening frame at this instant,
+        // then keep the existing close fade independent of the pinch spring.
+        let mut fade = Anim::still(self.reveal(growth));
         let ms = (panel_close_ms * 0.55 + 120.0).min(crate::side_apps::CLOSE_AFTER_MS as f32 - 32.0);
-        self.opacity.go(0.0, ms, &EASE, now);
+        fade.go(0.0, ms, &EASE, now);
+        self.fade_out = Some(fade);
         self.drew_clear = false;
     }
 
-    fn sample_for_frame(&mut self, closing: bool, now: u32) -> f32 {
-        let alpha = self.opacity.at(now).clamp(0.0, 1.0);
-        if closing {
+    fn sample_for_frame(&mut self, growth: f32, now: u32) -> f32 {
+        if let Some(fade) = self.fade_out {
+            let alpha = fade.at(now).clamp(0.0, 1.0);
             self.drew_clear = alpha == 0.0;
+            alpha
+        } else {
+            self.reveal(growth)
         }
-        alpha
     }
 }
 
@@ -381,6 +388,7 @@ pub struct ControlCenter {
     pointer_hits: crate::pointer::Hits<PointerTarget>,
     pointer_bounds: crate::pointer::Bounds,
     sound_mode_check_at: Option<u32>,
+    controls_generation: Option<u64>,
     open_pending: Option<(u32, f32)>,
     picture_request: Option<PictureRequest>,
     kind: Kind,
@@ -410,6 +418,9 @@ pub struct ControlCenter {
 
 impl Drop for ControlCenter {
     fn drop(&mut self) {
+        if let Some(generation) = self.controls_generation {
+            tvcontrols::stop_watching_picture(generation);
+        }
         send_waiting_backlight(None);
     }
 }
@@ -420,7 +431,7 @@ impl ControlCenter {
         panel.origin = (origin_x, crate::home::CC_LANDING_Y);
         match &panel.kind {
             Kind::Controls if cfg!(feature = "webos") => {
-                tvcontrols::open();
+                panel.controls_generation = tvcontrols::open();
                 panel.open_pending = Some((now.wrapping_add(CONTROL_READ_WAIT_MS), wait));
                 panel.shown.set(0.0);
                 panel.ink.set(0.0);
@@ -458,6 +469,7 @@ impl ControlCenter {
             pointer_hits: crate::pointer::Hits::new(),
             pointer_bounds: crate::pointer::Bounds::default(),
             sound_mode_check_at: None,
+            controls_generation: None,
             open_pending: None,
             picture_request: None,
             kind,
@@ -490,7 +502,7 @@ impl ControlCenter {
         let mut panel = ControlCenter::new(Kind::Controls, "auto", look, 0.0, DESIGN_W - QUICK_RIGHT_EDGE - BUTTON / 2.0, now);
         panel.grid = QUICK_GRID;
         if panel.open_pending.is_none() {
-            panel.quick_backdrop = Some(QuickBackdrop::opening(now));
+            panel.quick_backdrop = Some(QuickBackdrop::default());
         }
         panel.corner = (QUICK_RIGHT_EDGE, QUICK_TOP);
         panel.origin = (DESIGN_W - QUICK_RIGHT_EDGE - BUTTON / 2.0, QUICK_TOP);
@@ -510,9 +522,12 @@ impl ControlCenter {
         self.drawn_at_rest = false;
         self.pour(wait, now);
         if quick {
-            self.quick_backdrop = Some(QuickBackdrop::opening(now));
+            self.quick_backdrop = Some(QuickBackdrop::default());
         }
         self.sound_mode_check_at = Some(now.wrapping_add(SOUND_MODE_CHECK_MS));
+        if let Some(generation) = self.controls_generation {
+            tvcontrols::watch_picture(generation);
+        }
         None
     }
 
@@ -549,6 +564,9 @@ impl ControlCenter {
             return Some(left as u32);
         }
         tvcontrols::read_sound_mode_access();
+        // Keep an in-panel fallback for firmware that does not send a
+        // picture notification when the incoming HDR signal changes.
+        tvcontrols::refresh_visible_picture();
         self.sound_mode_check_at = Some(now.wrapping_add(SOUND_MODE_CHECK_MS));
         Some(SOUND_MODE_CHECK_MS)
     }
@@ -1093,6 +1111,9 @@ impl ControlCenter {
         }
         self.look = look.clone();
         self.closing = true;
+        if let Some(generation) = self.controls_generation.take() {
+            tvcontrols::stop_watching_picture(generation);
+        }
         self.picture_request = None;
         if self.open_pending.take().is_some() {
             self.shown.set(0.0);
@@ -1100,8 +1121,9 @@ impl ControlCenter {
             return;
         }
         let l = &self.look;
+        let growth = self.quick_backdrop_growth(now);
         if let Some(backdrop) = self.quick_backdrop.as_mut() {
-            backdrop.close(l.cc_close_ms, now);
+            backdrop.close(growth, l.cc_close_ms, now);
         }
         if self.kind == Kind::Controls {
             // Labels use the panel fade while closing. Keep the separate ink
@@ -1205,8 +1227,11 @@ impl ControlCenter {
             Cell::Backlight => {
                 let (_, _, bw, bh) = cell_box(self.grid, cell);
                 if let Some(level) = values.backlight {
-                    let fill = backlight_fill(d, bw, bh, level);
-                    d.picture(fill, cx - w / 2.0, cy - h / 2.0, w, h, (FILL_UNFOCUSED + (1.0 - FILL_UNFOCUSED) * f) * ink);
+                    // The fill is inside the glass rim, not a second
+                    // full-size capsule painted over the focus border.
+                    let fill = backlight_fill(d, bw - 2.0 * FILL_RIM_INSET, bh - 2.0 * FILL_RIM_INSET, level);
+                    let [x, y, width, height] = backlight_fill_bounds(cx, cy, w, h, k);
+                    d.picture(fill, x, y, width, height, (FILL_UNFOCUSED + (1.0 - FILL_UNFOCUSED) * f) * ink);
                 }
                 let left = -bw / 2.0 + 22.0;
                 Self::mark(d, SUN, 34, cx + (left + 17.0) * k, cy, k, GLYPH_INK, GLYPH_ALPHA * ink);
@@ -1433,9 +1458,22 @@ impl ControlCenter {
         }
     }
 
+    fn quick_backdrop_growth(&self, now: u32) -> f32 {
+        let phase = |spring: &Spring| {
+            let value = if spring.busy(now) { spring.at(now) } else { spring.target() };
+            value.clamp(0.0, 1.0)
+        };
+        // Use the two panel axes (excluding the collapsed 6% base size) and
+        // the glass opacity from the same frame; wait while height is still flat.
+        phase(&self.open_x) * phase(&self.open_y) * self.opened(now)
+    }
+
     pub(crate) fn quick_backdrop_alpha_for_frame(&mut self, now: u32) -> f32 {
-        let closing = self.closing;
-        self.quick_backdrop.as_mut().map_or(0.0, |shade| shade.sample_for_frame(closing, now))
+        if self.quick_backdrop.is_none() {
+            return 0.0;
+        }
+        let growth = if self.closing { 0.0 } else { self.quick_backdrop_growth(now) };
+        self.quick_backdrop.as_mut().map_or(0.0, |shade| shade.sample_for_frame(growth, now))
     }
 
     pub(crate) fn quick_backdrop_waiting_for_clear_frame(&self) -> bool {
@@ -1468,7 +1506,7 @@ impl ControlCenter {
     fn busy(&self, now: u32) -> bool {
         [&self.open_x, &self.open_y, &self.shown, &self.ink].iter().any(|s| s.busy(now))
             || self.focus_caption.opacity.busy(now)
-            || self.quick_backdrop.as_ref().is_some_and(|shade| shade.opacity.busy(now))
+            || self.quick_backdrop.as_ref().and_then(|shade| shade.fade_out).is_some_and(|fade| fade.busy(now))
             || self.rows_in.iter().any(|s| s.busy(now))
             || self.beads.iter().any(|b| b.busy(now))
             || self.input_beads.iter().any(|b| b.busy(now))
@@ -1503,6 +1541,11 @@ impl ControlCenter {
             }
         }
     }
+}
+
+fn backlight_fill_bounds(cx: f32, cy: f32, w: f32, h: f32, scale: f32) -> [f32; 4] {
+    let inset = (FILL_RIM_INSET * scale).min(w.min(h) * 0.2);
+    [cx - w / 2.0 + inset, cy - h / 2.0 + inset, w - 2.0 * inset, h - 2.0 * inset]
 }
 
 fn backlight_fill(d: &mut Draw, w: f32, h: f32, percent: i32) -> Tex {
@@ -1784,9 +1827,14 @@ mod tests {
         let look = Look::defaults();
         let mut panel = ControlCenter::quick(&look, 1_000);
         assert_eq!(panel.quick_backdrop_alpha_for_frame(1_000), 0.0);
-        let opening = panel.quick_backdrop_alpha_for_frame(1_100);
-        assert!(opening > 0.0 && opening < 1.0);
-        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_200), 1.0);
+        // Width has started to unfold, but the height has not grown yet.
+        assert!(panel.open_x.at(1_050) > 0.0);
+        assert_eq!(panel.open_y.at(1_050), 0.0);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_050), 0.0);
+        let early = panel.quick_backdrop_alpha_for_frame(1_100);
+        let later = panel.quick_backdrop_alpha_for_frame(1_200);
+        assert!(0.0 < early && early < later && later < 1.0);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_900), 1.0);
 
         panel.close(2_000, &look);
         assert_eq!(panel.quick_backdrop_alpha_for_frame(2_000), 1.0);
@@ -1802,11 +1850,49 @@ mod tests {
     fn closing_quick_settings_during_entrance_does_not_jump_the_backdrop() {
         let look = Look::defaults();
         let mut panel = ControlCenter::quick(&look, 1_000);
-        let current = panel.quick_backdrop_alpha_for_frame(1_075);
+        let current = panel.quick_backdrop_alpha_for_frame(1_125);
         assert!(current > 0.0 && current < 1.0);
-        panel.close(1_075, &look);
-        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_075), current);
-        assert!(panel.quick_backdrop_alpha_for_frame(1_150) < current);
+        panel.close(1_125, &look);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_125), current);
+        let fading = panel.quick_backdrop_alpha_for_frame(1_200);
+        assert!(fading > 0.0 && fading < current);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_505), 0.0);
+    }
+
+    #[test]
+    fn closing_quick_settings_before_height_grows_never_shows_a_backdrop() {
+        let look = Look::defaults();
+        let mut panel = ControlCenter::quick(&look, 1_000);
+        panel.close(1_035, &look);
+        assert!(panel.quick_backdrop_waiting_for_clear_frame());
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_035), 0.0);
+        assert!(!panel.quick_backdrop_waiting_for_clear_frame());
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_120), 0.0);
+    }
+
+    #[test]
+    fn quick_backdrop_never_pulses_as_the_panel_springs_settle() {
+        let mut look = Look::defaults();
+        look.cc_open_bounce = 0.7;
+        let mut panel = ControlCenter::quick(&look, 1_000);
+        let mut previous = 0.0;
+        for time in (1_000..=3_000).step_by(8) {
+            let alpha = panel.quick_backdrop_alpha_for_frame(time);
+            assert!(alpha >= previous, "shade pulsed at {time}: {alpha} < {previous}");
+            previous = alpha;
+        }
+        assert_eq!(previous, 1.0);
+    }
+
+    #[test]
+    fn home_controls_do_not_gain_the_quick_settings_backdrop() {
+        let look = Look::defaults();
+        let mut panel = ControlCenter::new(Kind::Controls, "auto", &look, 0.0, 1602.0, 1_000);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_125), 0.0);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_900), 0.0);
+        panel.close(2_000, &look);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(2_100), 0.0);
+        assert!(!panel.quick_backdrop_waiting_for_clear_frame());
     }
 
     #[test]
@@ -1817,6 +1903,20 @@ mod tests {
         let early = 1000 + 200 + (look.cc_open_ms * 0.4) as u32;
         assert!(panel.rows_in[0].at(early) > panel.rows_in[3].at(early));
         assert!(panel.opened(3000) > 0.99);
+    }
+
+    #[test]
+    fn quick_backdrop_stays_clear_through_readiness_and_the_start_of_panel_growth() {
+        let look = Look::defaults();
+        let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
+        panel.grid = QUICK_GRID;
+        panel.open_pending = Some((1_450, 0.0));
+        panel.shown.set(0.0);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_449), 0.0);
+        assert_eq!(panel.open_wait_ms(1_450), None);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_450), 0.0);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_500), 0.0);
+        assert!(panel.quick_backdrop_alpha_for_frame(1_550) > 0.0);
     }
 
     #[test]
@@ -1857,6 +1957,18 @@ mod tests {
                 assert_eq!(p.focused_bead(), (0, focused));
                 assert_eq!(p.beads[focused].lift.at(end), 1.0);
             }
+        }
+    }
+
+    #[test]
+    fn brightness_fill_keeps_room_for_the_rim_through_focus_and_panel_growth() {
+        for (w, h, scale) in [(306.0, 90.0, 1.0), (336.6, 99.0, 1.1), (250.0, 25.0, 0.5)] {
+            let [x, y, width, height] = backlight_fill_bounds(460.0, 240.0, w, h, scale);
+            assert!((x + width / 2.0 - 460.0).abs() < 0.001);
+            assert!((y + height / 2.0 - 240.0).abs() < 0.001);
+            assert!(width > 0.0 && width < w);
+            assert!(height > 0.0 && height < h);
+            assert!((x - (460.0 - w / 2.0) - FILL_RIM_INSET * scale).abs() < 0.001);
         }
     }
 
