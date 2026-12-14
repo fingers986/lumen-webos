@@ -1725,9 +1725,11 @@ impl App {
             lab.draw(&mut self.draw, liquid);
         }
         if let Some(panel) = self.panel.as_mut() {
-            // Only the panel painted over Home inherits its wallpaper crossfade.
+            // Only panels painted on Home inherit the current wallpaper and
+            // the grid veil. This deliberately samples the background, not tiles.
             let fade = self.home.glass_wallpaper_fade_at(now);
-            self.draw.with_glass_wallpaper_fade(fade, |d| panel.draw(d, now));
+            let veil = self.home.glass_home_veil_at(now);
+            self.draw.with_home_glass(fade, veil, |d| panel.draw(d, now));
         }
         if self.panel.as_ref().is_some_and(|p| p.closed(now)) {
             self.panel = None;

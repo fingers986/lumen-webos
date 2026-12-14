@@ -299,6 +299,9 @@ void main() { gl_FragColor = vec4(u_ink.rgb, 1.0) * texture2D(u_tex, (v_px - u_b
 
 pub const GLASS_FRAGMENT: &str = r#"uniform sampler2D u_glass;
 uniform sampler2D u_prev_glass;
+uniform sampler2D u_home_veil;
+uniform sampler2D u_prev_home_veil;
+uniform float u_home_veil_mix;
 uniform float u_wall_fade;
 uniform float u_shadow_strength;
 uniform vec4 u_box;
@@ -313,10 +316,22 @@ uniform vec2 u_depth;
 uniform vec4 u_glass_uv;
 vec3 glass_sample(vec2 uv) {
   vec2 at = uv * u_glass_uv.xy + u_glass_uv.zw;
-  if (u_wall_fade <= 0.0) return texture2D(u_prev_glass, at).rgb;
-  vec3 current = texture2D(u_glass, at).rgb;
+  if (u_wall_fade <= 0.0) {
+    if (u_home_veil_mix >= 1.0) return texture2D(u_prev_home_veil, at).rgb;
+    vec3 old = texture2D(u_prev_glass, at).rgb;
+    if (u_home_veil_mix <= 0.0) return old;
+    return mix(old, texture2D(u_prev_home_veil, at).rgb, u_home_veil_mix);
+  }
+  vec3 current = u_home_veil_mix >= 1.0 ? texture2D(u_home_veil, at).rgb : texture2D(u_glass, at).rgb;
+  if (u_home_veil_mix > 0.0 && u_home_veil_mix < 1.0) {
+    current = mix(current, texture2D(u_home_veil, at).rgb, u_home_veil_mix);
+  }
   if (u_wall_fade >= 1.0) return current;
-  return mix(texture2D(u_prev_glass, at).rgb, current, u_wall_fade);
+  vec3 old = u_home_veil_mix >= 1.0 ? texture2D(u_prev_home_veil, at).rgb : texture2D(u_prev_glass, at).rgb;
+  if (u_home_veil_mix > 0.0 && u_home_veil_mix < 1.0) {
+    old = mix(old, texture2D(u_prev_home_veil, at).rgb, u_home_veil_mix);
+  }
+  return mix(old, current, u_wall_fade);
 }
 void main() {
   vec2 hs = u_box.zw * 0.5;

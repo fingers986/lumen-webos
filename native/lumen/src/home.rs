@@ -955,6 +955,19 @@ impl Home {
         self.blurs_made_with = strengths;
     }
 
+    pub(crate) fn glass_home_veil_at(&self, now: u32) -> Option<(Tex, Tex, f32)> {
+        let veiled = self.home_veil_at(now);
+        if self.veil.tex == 0 || veiled <= 0.0 {
+            return None;
+        }
+        let previous = if self.fading_from.veil.tex != 0 { self.fading_from.veil } else { self.veil };
+        Some((self.veil, previous, veiled))
+    }
+
+    fn home_veil_at(&self, now: u32) -> f32 {
+        self.veil_fade.at(now) * (1.0 - self.idle_wallpaper.at(now))
+    }
+
     pub(crate) fn glass_wallpaper_fade_at(&self, now: u32) -> Option<(Tex, f32)> {
         let fade = self.wallpaper_fade.at(now);
         (self.fading_from.glass.tex != 0 && fade < 1.0).then_some((self.fading_from.glass, fade))
@@ -2850,7 +2863,7 @@ impl Home {
         self.pointer_areas.clear();
         d.pictures.next_frame();
         let idle = self.idle_wallpaper.at(now);
-        let veiled = self.veil_fade.at(now) * (1.0 - idle);
+        let veiled = self.home_veil_at(now);
         let asleep = self.sleep.at(now);
         let clock_alpha = self.status_alpha.at(now);
         let home_alpha = clock_alpha * (1.0 - (asleep * 2.0).min(1.0));
