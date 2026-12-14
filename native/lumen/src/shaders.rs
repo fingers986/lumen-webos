@@ -32,7 +32,7 @@ vec2 rr_normal(vec2 p, vec2 half_size, float r) {
 vec4 overlay_frost(vec2 uv, vec4 edge) {
   float grad = clamp(dot(uv, vec2(0.28, 0.72)), 0.0, 1.0);
   float opacity = mix(0.55, 0.48, grad);
-  vec3 tint = mix(vec3(0.23, 0.25, 0.28), vec3(0.10, 0.115, 0.14), grad);
+  vec3 tint = mix(vec3(0.25), vec3(0.115), grad);
   return vec4(tint * opacity, opacity) * (1.0 - edge.a) + edge;
 }
 "#;
