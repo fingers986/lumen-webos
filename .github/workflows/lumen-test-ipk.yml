@@ -1,0 +1,107 @@
+name: Lumen test IPK
+on:
+  push:
+    branches: ['build/lumen-ipk-9345bfb']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDK_RELEASE: 2026.08-webos
+      WEBOS_SDK: /home/runner/toolchains/arm-webos-linux-gnueabi_sdk-buildroot
+      LUMEN_PRIVATE: '0'
+      LUMEN_DEV: '0'
+      LUMEN_BUILD_DIR: ${{ github.workspace }}/test-ipks
+      SOURCE_SHA: 9345bfb9deb404532aae0627b4293a0cc44536bd
+      SOURCE_TREE: 14d125aaa497cc9cc9dd7b9fe228d8bb6de57d94
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Materialize and verify exact Lumen test source
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/lumen-build-source" "$SOURCE_SHA"
+          cd "$RUNNER_TEMP/lumen-build-source"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain)"
+          printf "Verified source %s on tree %s\n" "$SOURCE_SHA" "$SOURCE_TREE"
+          python3 tools/test/test_wake_follow.py
+          python3 tools/test/test_mahta_keys.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: webOS SDK cache
+        id: sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WEBOS_SDK }}
+          key: webos-sdk-${{ env.SDK_RELEASE }}
+      - name: Download pinned webOS SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$(dirname "$WEBOS_SDK")"
+          curl --retry 3 -fsSL "https://github.com/openlgtv/buildroot-nc4/releases/download/$SDK_RELEASE/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz" | tar -xz -C "$(dirname "$WEBOS_SDK")"
+          "$WEBOS_SDK/relocate-sdk.sh"
+      - name: Match the Overlay version to Native, as the release workflow does
+        run: |
+          cd "$RUNNER_TEMP/lumen-build-source"
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          directory = Path('native/lumen')
+          version = json.loads((directory / 'appinfo.json').read_text())['version']
+          p = directory / 'appinfo-overlay.json'
+          overlay = json.loads(p.read_text())
+          overlay['version'] = version
+          p.write_text(json.dumps(overlay, indent=2) + '\n')
+          PY
+      - name: ARM build and packaging
+        id: pack
+        run: |
+          cd "$RUNNER_TEMP/lumen-build-source"
+          node tools/mahta-shortcuts/relay.test.mjs
+          sh tools/build_native.sh
+      - name: Check package IDs, architecture and assets
+        run: |
+          set -euo pipefail
+          cd "$LUMEN_BUILD_DIR"
+          files=(com.samrenfrew.lumen.native_3.2.0_arm.ipk com.samrenfrew.lumen.native.overlay_3.2.0_arm.ipk)
+          sha256sum "${files[@]}" | tee SHA256SUMS.txt
+          printf '%s\n' "$SOURCE_SHA" > SOURCE_COMMIT.txt
+          for ipk in "${files[@]}"; do
+            app="${ipk%_3.2.0_arm.ipk}"
+            unpack="$(mktemp -d)"
+            ar p "$ipk" data.tar.gz | tar -xz -C "$unpack"
+            dir="$unpack/usr/palm/applications/$app"
+            printf 'Contents for %s\n' "$app"
+            find "$dir" -type f | grep -E 'catalog.tsv|chromium|appinfo.json|/lumen(-overlay)?$' || true
+            python3 - "$dir" "$app" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          d, app = Path(sys.argv[1]), sys.argv[2]
+          info = json.loads((d / 'appinfo.json').read_text())
+          assert (info['id'], info['version']) == (app, '3.2.0'), info
+          f = (d / info['main']).read_bytes()
+          assert f[:6] == bytes.fromhex('7f454c460101') and int.from_bytes(f[18:20], 'little') == 40, 'Expected ARMv7 ELF32'
+          asset = 'chromium-browser-chrome-dark.png'
+          source_png = (Path(os.environ['RUNNER_TEMP']) / 'lumen-build-source/app/public/icons/apps') / asset
+          cat = (d / 'assets/catalog.tsv').read_text()
+          assert asset in cat, 'Chromium catalogue entry missing in package'
+          assert (d / 'icons/apps' / asset).read_bytes() == source_png.read_bytes(), 'Chromium PNG differs from source'
+          print(f"Verified {app} {info['version']}: ARMv7 ELF32, Chromium mapping and exact PNG")
+          PY
+          done
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: lumen-3.2.0-9345bfb-arm
+          path: test-ipks/
+          if-no-files-found: error
+          retention-days: 14
