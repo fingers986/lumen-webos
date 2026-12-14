@@ -1557,7 +1557,13 @@ impl App {
         match event {
             SDL_WINDOWEVENT_LEAVE => {
                 self.pointer_press = None;
-                self.redraw |= self.home.clear_pointer_tilt();
+                if !self.hidden && self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
+                    && self.saver.is_none() && self.lab.is_none() && (self.side.is_none() || self.side == Some(side_apps::Side::Dock))
+                {
+                    self.redraw |= self.home.pointer_left(&self.draw, ticks());
+                } else {
+                    self.redraw |= self.home.clear_pointer_tilt();
+                }
                 if let Some(saver) = self.saver.as_mut() {
                     self.redraw |= saver.pointer_leave();
                 }
