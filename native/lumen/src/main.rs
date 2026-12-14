@@ -152,6 +152,23 @@ fn hold_time_left(since: u32, now: u32, threshold: u32) -> Option<u32> {
     (left > 0).then_some(left)
 }
 
+#[derive(Clone, Copy)]
+struct RemoteHold {
+    since: u32,
+    threshold: u32,
+}
+
+impl RemoteHold {
+    fn start(since: u32, context_menu: bool, lift_tile: bool) -> Self {
+        let threshold = if context_menu || lift_tile { TILE_CONTEXT_HOLD_MS } else { home::HOLD_MS };
+        Self { since, threshold }
+    }
+
+    fn wait_ms(self, now: u32) -> Option<u32> {
+        hold_time_left(self.since, now, self.threshold)
+    }
+}
+
 struct HomeOrderPreview {
     moving: String,
     original: Vec<String>,
@@ -238,7 +255,7 @@ pub struct App {
     fetch_wallpapers: bool,
     weather_asked_at: Option<Instant>,
     wallpaper_clock: wallpaper::HomeClock,
-    held_since: Option<u32>,
+    held_since: Option<RemoteHold>,
     hold_context: Option<(bool, String)>,
     pointer_press: Option<PointerPress>,
     home_order_preview: Option<HomeOrderPreview>,
@@ -1372,9 +1389,10 @@ impl App {
         if !can_hold {
             return self.key(Key::Ok);
         }
-        self.held_since = Some(ticks());
         self.hold_fired = false;
         self.hold_context = if self.screen.is_none() { self.home.hold_context_target() } else { None };
+        let lift_tile = self.screen.is_none() && self.home.can_lift_on_hold();
+        self.held_since = Some(RemoteHold::start(ticks(), self.hold_context.is_some(), lift_tile));
     }
 
     fn home_hold_context_current(&self, target: &(bool, String)) -> bool {
@@ -1437,12 +1455,11 @@ impl App {
     }
 
     fn hold_wait_ms(&mut self, now: u32) -> Option<u32> {
-        let since = self.held_since?;
+        let hold = self.held_since?;
         if self.hold_fired {
             return None;
         }
-        let threshold = if self.hold_context.is_some() { TILE_CONTEXT_HOLD_MS } else { home::HOLD_MS };
-        if let Some(left) = hold_time_left(since, now, threshold) {
+        if let Some(left) = hold.wait_ms(now) {
             return Some(left);
         }
         self.hold_fired = true;
@@ -2278,17 +2295,22 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_opens_at_300ms_without_changing_the_reorder_threshold() {
+    fn remote_holds_for_lifting_and_opening_the_menu_both_fire_at_300ms() {
         let since = 500;
-        assert_eq!(hold_time_left(since, since, TILE_CONTEXT_HOLD_MS), Some(300));
-        assert_eq!(hold_time_left(since, since + 299, TILE_CONTEXT_HOLD_MS), Some(1));
-        assert_eq!(hold_time_left(since, since + 300, TILE_CONTEXT_HOLD_MS), None);
-        assert_eq!(hold_time_left(since, since + 300, home::HOLD_MS), Some(300));
-        assert_eq!(hold_time_left(since, since + 599, home::HOLD_MS), Some(1));
-        assert_eq!(hold_time_left(since, since + 600, home::HOLD_MS), None);
-        let since = u32::MAX - 150;
-        assert_eq!(hold_time_left(since, 148, TILE_CONTEXT_HOLD_MS), Some(1));
-        assert_eq!(hold_time_left(since, 149, TILE_CONTEXT_HOLD_MS), None);
+        for hold in [RemoteHold::start(since, false, true), RemoteHold::start(since, true, false)] {
+            assert_eq!(hold.wait_ms(since), Some(300));
+            assert_eq!(hold.wait_ms(since + 299), Some(1));
+            assert_eq!(hold.wait_ms(since + 300), None);
+        }
+
+        let other_hold = RemoteHold::start(since, false, false);
+        assert_eq!(other_hold.wait_ms(since + 300), Some(300));
+        assert_eq!(other_hold.wait_ms(since + 599), Some(1));
+        assert_eq!(other_hold.wait_ms(since + 600), None);
+
+        let wrapped = RemoteHold::start(u32::MAX - 150, true, false);
+        assert_eq!(wrapped.wait_ms(148), Some(1));
+        assert_eq!(wrapped.wait_ms(149), None);
     }
 
     #[test]

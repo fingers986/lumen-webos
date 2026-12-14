@@ -1095,6 +1095,10 @@ impl Home {
         self.moving.is_some() || self.tiles.get(self.focus).is_some_and(|t| t.app.inside.is_none())
     }
 
+    pub(crate) fn can_lift_on_hold(&self) -> bool {
+        self.engaged && self.zone == Zone::Rows && self.moving.is_none() && self.can_hold()
+    }
+
     pub(crate) fn hold_context_target(&self) -> Option<(bool, String)> {
         if !self.engaged {
             return None;
@@ -2974,9 +2978,15 @@ mod tests {
         let tile = |id: &str| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
         home.tiles = vec![tile("a"), tile("b")];
         home.engaged = true;
-        assert_eq!(home.hold_context_target(), None); // First hold lifts the focused app, not a menu.
-        home.moving = Some("b".into());
+        assert_eq!(home.hold_context_target(), None);
+        assert!(home.can_lift_on_hold());
+        home.focus = 1;
+        assert!(home.hold_focused());
+        assert_eq!(home.zone, Zone::Rows);
+        assert!(!home.can_lift_on_hold());
         assert_eq!(home.hold_context_target(), Some((false, "b".into())));
+        assert!(home.hold_focused());
+        assert_eq!(home.zone, Zone::Menu);
         home.moving = None;
         home.folder = Some(("Media".into(), vec![tile("a"), tile("b")]));
         home.zone = Zone::Folder;
@@ -2988,6 +2998,7 @@ mod tests {
         home.folder_index = 0;
         home.engaged = false;
         assert_eq!(home.hold_context_target(), None);
+        assert!(!home.can_lift_on_hold());
     }
 
     #[test]
