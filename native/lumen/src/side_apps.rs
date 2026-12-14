@@ -230,6 +230,12 @@ impl App {
         if let Some(at) = self.quit_at {
             let left = at.wrapping_sub(now) as i32;
             if left <= 0 {
+                if !self.hidden && self.side == Some(Side::Quick)
+                    && self.panel.as_ref().is_some_and(ControlCenter::quick_backdrop_waiting_for_clear_frame)
+                {
+                    self.redraw = true;
+                    return Some(1);
+                }
                 self.running = false;
                 return None;
             }
@@ -259,9 +265,9 @@ impl App {
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
         let Some(panel) = self.panel.as_mut() else { return };
-        let grown = panel.opened(now);
+        let opacity = panel.quick_backdrop_alpha_for_frame(now);
         let shade = shade(&mut self.draw);
-        self.draw.picture(shade, DESIGN_W - SHADE_W, 0.0, SHADE_W, SHADE_H, grown);
+        self.draw.picture(shade, DESIGN_W - SHADE_W, 0.0, SHADE_W, SHADE_H, opacity);
         panel.draw(&mut self.draw, now);
     }
 }

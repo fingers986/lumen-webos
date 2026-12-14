@@ -326,8 +326,38 @@ impl CaptionFade {
     }
 }
 
+struct QuickBackdrop {
+    opacity: Anim,
+    drew_clear: bool,
+}
+
+impl QuickBackdrop {
+    fn opening(now: u32) -> Self {
+        let mut opacity = Anim::still(0.0);
+        opacity.go(1.0, 200.0, &EASE, now);
+        Self { opacity, drew_clear: false }
+    }
+
+    fn close(&mut self, panel_close_ms: f32, now: u32) {
+        // Share the panel's close window without inheriting its delayed spring.
+        // Keep room to submit a fully transparent frame before the usual quit deadline.
+        let ms = (panel_close_ms * 0.55 + 120.0).min(crate::side_apps::CLOSE_AFTER_MS as f32 - 32.0);
+        self.opacity.go(0.0, ms, &EASE, now);
+        self.drew_clear = false;
+    }
+
+    fn sample_for_frame(&mut self, closing: bool, now: u32) -> f32 {
+        let alpha = self.opacity.at(now).clamp(0.0, 1.0);
+        if closing {
+            self.drew_clear = alpha == 0.0;
+        }
+        alpha
+    }
+}
+
 pub struct ControlCenter {
     focus_caption: CaptionFade,
+    quick_backdrop: Option<QuickBackdrop>,
     pointer_hits: crate::pointer::Hits<PointerTarget>,
     pointer_bounds: crate::pointer::Bounds,
     sound_mode_check_at: Option<u32>,
@@ -399,6 +429,7 @@ impl ControlCenter {
         let button = if kind == Kind::Controls { CONTROLS_BUTTON } else { INPUTS_BUTTON };
         ControlCenter {
             focus_caption: CaptionFade::new(),
+            quick_backdrop: None,
             pointer_hits: crate::pointer::Hits::new(),
             pointer_bounds: crate::pointer::Bounds::default(),
             sound_mode_check_at: None,
@@ -431,6 +462,7 @@ impl ControlCenter {
     pub fn quick(look: &Look, now: u32) -> ControlCenter {
         let mut panel = ControlCenter::new(Kind::Controls, "auto", look, 0.0, DESIGN_W - QUICK_RIGHT_EDGE - BUTTON / 2.0, now);
         panel.grid = QUICK_GRID;
+        panel.quick_backdrop = Some(QuickBackdrop::opening(now));
         panel.corner = (QUICK_RIGHT_EDGE, QUICK_TOP);
         panel.origin = (DESIGN_W - QUICK_RIGHT_EDGE - BUTTON / 2.0, QUICK_TOP);
         panel
@@ -886,6 +918,9 @@ impl ControlCenter {
         self.look = look.clone();
         self.closing = true;
         let l = &self.look;
+        if let Some(backdrop) = self.quick_backdrop.as_mut() {
+            backdrop.close(l.cc_close_ms, now);
+        }
         if self.kind == Kind::Controls {
             // Labels use the panel fade while closing. Keep the separate ink
             // fade for icons and controls that are not labels.
@@ -1045,7 +1080,7 @@ impl ControlCenter {
             self.close_menu(false, now);
         }
         let place = self.place(now);
-        let (shown, ink) = (self.shown.at(now).clamp(0.0, 1.0), self.ink.at(now).clamp(0.0, 1.0));
+        let (shown, ink) = (self.opened(now), self.ink.at(now).clamp(0.0, 1.0));
         let label_ink = self.label_ink(now);
         let (left, top) = (DESIGN_W - self.corner.0 - CONTROLS_W, self.corner.1);
         let menu_cell = self.menu.as_ref().map(|m| m.cell);
@@ -1213,6 +1248,15 @@ impl ControlCenter {
         }
     }
 
+    pub(crate) fn quick_backdrop_alpha_for_frame(&mut self, now: u32) -> f32 {
+        let closing = self.closing;
+        self.quick_backdrop.as_mut().map_or(0.0, |shade| shade.sample_for_frame(closing, now))
+    }
+
+    pub(crate) fn quick_backdrop_waiting_for_clear_frame(&self) -> bool {
+        self.closing && self.quick_backdrop.as_ref().is_some_and(|shade| !shade.drew_clear)
+    }
+
     pub fn opened(&self, now: u32) -> f32 {
         self.shown.at(now).clamp(0.0, 1.0)
     }
@@ -1234,6 +1278,7 @@ impl ControlCenter {
     fn busy(&self, now: u32) -> bool {
         [&self.open_x, &self.open_y, &self.shown, &self.ink].iter().any(|s| s.busy(now))
             || self.focus_caption.opacity.busy(now)
+            || self.quick_backdrop.as_ref().is_some_and(|shade| shade.opacity.busy(now))
             || self.rows_in.iter().any(|s| s.busy(now))
             || self.beads.iter().any(|b| b.busy(now))
             || self.input_beads.iter().any(|b| b.busy(now))
@@ -1455,6 +1500,36 @@ mod tests {
             assert_eq!(panel.animated_caption(&values, during), Some((caption, opacity)));
             assert!(panel.closed(close_at + 1600));
         }
+    }
+
+    #[test]
+    fn quick_backdrop_fades_in_and_clears_in_a_rendered_frame_before_quitting() {
+        let look = Look::defaults();
+        let mut panel = ControlCenter::quick(&look, 1_000);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_000), 0.0);
+        let opening = panel.quick_backdrop_alpha_for_frame(1_100);
+        assert!(opening > 0.0 && opening < 1.0);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_200), 1.0);
+
+        panel.close(2_000, &look);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(2_000), 1.0);
+        let fading = panel.quick_backdrop_alpha_for_frame(2_100);
+        assert!(fading > 0.0 && fading < 1.0);
+        // A finished timer alone is not a transparent frame.
+        assert!(panel.quick_backdrop_waiting_for_clear_frame());
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(2_380), 0.0);
+        assert!(!panel.quick_backdrop_waiting_for_clear_frame());
+    }
+
+    #[test]
+    fn closing_quick_settings_during_entrance_does_not_jump_the_backdrop() {
+        let look = Look::defaults();
+        let mut panel = ControlCenter::quick(&look, 1_000);
+        let current = panel.quick_backdrop_alpha_for_frame(1_075);
+        assert!(current > 0.0 && current < 1.0);
+        panel.close(1_075, &look);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1_075), current);
+        assert!(panel.quick_backdrop_alpha_for_frame(1_150) < current);
     }
 
     #[test]
