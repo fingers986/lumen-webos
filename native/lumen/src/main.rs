@@ -114,6 +114,7 @@ enum PointerClick {
     Settings(settings_screen::PointerTarget),
     Panel(control_center::PointerTarget),
     PanelDismiss,
+    Backdrop(Option<side_apps::Side>),
     Saver(Key),
     Lab,
 }
@@ -1173,14 +1174,17 @@ impl App {
     }
 
     fn pointer_target(&self, (x, y): (f32, f32), now: u32) -> Option<PointerClick> {
-        if self.hidden || self.quit_at.is_some() || self.saver_at.is_some() {
+        if self.hidden || self.quit_at.is_some() || self.saver_at.is_some()
+            || !(0.0..DESIGN_W).contains(&x) || !(0.0..DESIGN_H).contains(&y)
+        {
             return None;
         }
         if let Some(saver) = self.saver.as_ref() {
             return Some(PointerClick::Saver(saver.pointer_key(x, y, now)));
         }
         if let Some(guide) = self.guide.as_ref() {
-            return guide.pointer_hit(x, y).map(PointerClick::Guide);
+            return guide.pointer_hit(x, y).map(PointerClick::Guide)
+                .or_else(|| guide.backdrop_at(x).then_some(PointerClick::Backdrop(self.side)));
         }
         if let Some(screen) = self.screen.as_ref() {
             return screen.pointer_hit(x, y).map(PointerClick::Settings);
@@ -1190,14 +1194,16 @@ impl App {
             if self.side.is_none() && panel.dismisses_from(self.home.shortcut_at(x, y)) {
                 return Some(PointerClick::PanelDismiss);
             }
-            return panel.pointer_hit(x, y).map(PointerClick::Panel);
+            return panel.pointer_hit(x, y).map(PointerClick::Panel)
+                .or_else(|| panel.backdrop_at(x, y).then_some(PointerClick::Backdrop(self.side)));
         }
         if self.lab.is_some() {
             return self.home.pointer_hit(x, y, now).is_some().then_some(PointerClick::Lab);
         }
         match self.side {
             None => self.home.pointer_hit(x, y, now).map(PointerClick::Home),
-            Some(side_apps::Side::Dock) => self.home.pointer_hit(x, y, now).map(PointerClick::Dock),
+            Some(side_apps::Side::Dock) => self.home.pointer_hit(x, y, now).map(PointerClick::Dock)
+                .or_else(|| self.home.dock_backdrop_at(x, y, now).then_some(PointerClick::Backdrop(self.side))),
             _ => None,
         }
     }
@@ -1263,7 +1269,9 @@ impl App {
                 self.pointer_moved(x, y);
                 self.panel_key(Key::Ok);
             }
-            PointerClick::PanelDismiss => {
+            PointerClick::Backdrop(Some(side_apps::Side::Guide)) => self.close_guide(),
+            PointerClick::Backdrop(Some(_)) => self.close_side(),
+            PointerClick::PanelDismiss | PointerClick::Backdrop(None) => {
                 if let Some(panel) = self.panel.as_mut() {
                     panel.close(now, &self.draw.look);
                     self.redraw = true;
@@ -2190,6 +2198,17 @@ mod tests {
         assert!(!press.releases_on(None, (205.0, 115.0), 1));
         assert!(!press.releases_on(Some(press.target), (230.0, 112.0), 1));
         assert!(!press.releases_on(Some(press.target), (200.0, 112.0), 3));
+    }
+
+    #[test]
+    fn dismissing_on_the_backdrop_requires_a_tap_outside_the_same_overlay() {
+        let target = PointerClick::Backdrop(Some(side_apps::Side::Quick));
+        let press = PointerPress { target, start: (500.0, 300.0), button: 1, at: 5 };
+        assert!(press.releases_on(Some(target), (502.0, 302.0), 1));
+        assert!(!press.releases_on(None, (502.0, 302.0), 1)); // Gap inside the panel.
+        assert!(!press.releases_on(Some(PointerClick::Panel(control_center::PointerTarget::Cell(0, 0))), (502.0, 302.0), 1));
+        assert!(!press.releases_on(Some(PointerClick::Backdrop(Some(side_apps::Side::Dock))), (502.0, 302.0), 1));
+        assert!(!press.releases_on(Some(target), (550.0, 300.0), 1)); // Drag, not a tap.
     }
 
     #[test]

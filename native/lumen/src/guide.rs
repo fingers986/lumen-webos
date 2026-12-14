@@ -39,6 +39,7 @@ const RAIL_ITEM: f32 = 64.0;
 const RAIL_STEP: f32 = 76.0;
 const SLIDE_MS: f32 = 320.0;
 const LIFT_PRESS: f32 = 1.03;
+const OVER_ROWS_VIEW: (f32, f32, f32, f32) = (96.0, 136.0, 784.0, 930.0);
 const OVER_PANEL_W: f32 = 700.0;
 const OVER_FADE_W: f32 = 700.0;
 const OVER_TINT: f32 = 0.65;
@@ -344,6 +345,11 @@ impl Guide {
             }
         }
         Outcome::Stay
+    }
+
+    pub(crate) fn backdrop_at(&self, x: f32) -> bool {
+        // The tint fades out beyond the channel pane, but it is not a control.
+        self.over_live_tv && self.view != View::Full && x >= OVER_ROWS_VIEW.0 + OVER_ROWS_VIEW.2
     }
 
     pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<GuidePointerTarget> {
@@ -666,7 +672,7 @@ impl Guide {
 
     fn draw_rows(&mut self, d: &mut Draw, now: u32, live: &Live, t: u64, clock: &dyn Fn(u64) -> String) {
         let over = self.over_live_tv;
-        let (view_x, view_y, view_w, view_h) = if over { (96.0, 136.0, 784.0, 930.0) } else { (EDGE - 30.0, 192.0, DESIGN_W - 2.0 * EDGE + 60.0, 804.0) };
+        let (view_x, view_y, view_w, view_h) = if over { OVER_ROWS_VIEW } else { (EDGE - 30.0, 192.0, DESIGN_W - 2.0 * EDGE + 60.0, 804.0) };
         let (row_x, row_w) = if over { (120.0, 724.0) } else { (EDGE, DESIGN_W - 2.0 * EDGE) };
         if live.channels.is_empty() {
             if let Some(text) = d.text("No channels yet. Open Live TV once, then come back.", &style(26, "400", 0.0, WHITE)) {
@@ -1197,6 +1203,15 @@ mod tests {
         guide.key(&look, Key::Up, 0, &live, AT_21_17);
         assert_eq!(guide.key(&look, Key::Ok, 0, &live, AT_21_17), Outcome::Mode(false));
     }
+    #[test]
+    fn only_the_small_live_tv_guide_has_a_clickable_backdrop() {
+        let guide = Guide::new(false, true, AT_21_17);
+        assert!(!guide.backdrop_at(879.0));
+        assert!(guide.backdrop_at(880.0));
+        assert!(!Guide::new(true, true, AT_21_17).backdrop_at(1800.0));
+        assert!(!Guide::new(false, false, AT_21_17).backdrop_at(1800.0));
+    }
+
     #[test]
     fn pointer_hover_uses_only_the_drawn_row_without_scrolling() {
         let mut live = live_with(Vec::new());

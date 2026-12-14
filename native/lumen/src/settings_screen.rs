@@ -439,6 +439,12 @@ fn grid_offset(count: usize, selected: usize, offset: f32, (columns, step, gap, 
     }
 }
 
+fn wallpaper_visible_indices(offset: f32, len: usize) -> std::ops::Range<usize> {
+    let first = (offset / WP_ROW_STEP).floor() as usize;
+    let last = ((offset + WP_VIEW_H) / WP_ROW_STEP).ceil() as usize;
+    (first.saturating_sub(1) * WP_COLUMNS).min(len)..(last * WP_COLUMNS).min(len)
+}
+
 fn description_line_height(lines: usize) -> f32 {
     DESCRIPTION_LINE.min((DESCRIPTION_BOTTOM - DESCRIPTION_TOP) / lines.max(1) as f32)
 }
@@ -1965,11 +1971,9 @@ impl SettingsScreen {
         let list = self.wp_list(self.wp_shown);
         let offset = self.grid_scroll.at(now);
         let focused = (self.zone == Zone::Content).then_some(self.wp_index);
-        let first = (offset / WP_ROW_STEP).floor() as usize;
-        let last = ((offset + WP_VIEW_H) / WP_ROW_STEP).ceil() as usize;
-        let (from, to) = (first.saturating_sub(1) * WP_COLUMNS, (last * WP_COLUMNS).min(list.len()));
+        let visible = wallpaper_visible_indices(offset, list.len());
         clip(d, 0.0, top - 20.0, DESIGN_W, WP_VIEW_H + 20.0);
-        let order: Vec<usize> = (from..to).filter(|i| Some(*i) != focused).chain(focused.filter(|f| (from..to).contains(f))).collect();
+        let order: Vec<usize> = visible.clone().filter(|i| Some(*i) != focused).chain(focused.filter(|f| visible.contains(f))).collect();
         for i in order {
             let entry = &list[i];
             let x = ROWS_EDGE + (i % WP_COLUMNS) as f32 * WP_COL_STEP + dx;
@@ -2094,6 +2098,20 @@ mod tests {
             assert!(screen.accepts_key(key, KeySource::Dpad));
         }
         assert!(screen.accepts_key(Key::Back, KeySource::Dpad));
+    }
+
+    #[test]
+    fn hovering_the_third_wallpaper_row_keeps_the_first_row_painted() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.push(Page::Wallpaper, 0, 0);
+        let third_row = 2 * WP_COLUMNS;
+        screen.pointer_hits.add(PointerTarget::Wallpaper(third_row), [100.0, 810.0, WP_THUMB_W, 80.0], None);
+        let before = wallpaper_visible_indices(screen.grid_scroll.at(0), 24);
+        assert!(before.contains(&0) && before.contains(&third_row));
+        assert!(screen.point(150.0, 825.0, 1));
+        assert_eq!(screen.wp_index, third_row);
+        assert_eq!(screen.grid_scroll.to_value(), 0.0);
+        assert_eq!(wallpaper_visible_indices(screen.grid_scroll.at(1), 24), before);
     }
 
     #[test]

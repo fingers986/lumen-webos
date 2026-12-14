@@ -324,6 +324,7 @@ impl CaptionFade {
 pub struct ControlCenter {
     focus_caption: CaptionFade,
     pointer_hits: crate::pointer::Hits<PointerTarget>,
+    pointer_bounds: crate::pointer::Bounds,
     kind: Kind,
     grid: Grid,
     corner: (f32, f32),
@@ -389,6 +390,7 @@ impl ControlCenter {
         ControlCenter {
             focus_caption: CaptionFade::new(),
             pointer_hits: crate::pointer::Hits::new(),
+            pointer_bounds: crate::pointer::Bounds::default(),
             kind,
             grid: GRID,
             corner: (RIGHT_EDGE, PANEL_TOP),
@@ -443,6 +445,10 @@ impl ControlCenter {
             Kind::Inputs(_) => "inputs",
         };
         !self.closing && shortcut == Some(opening_button)
+    }
+
+    pub(crate) fn backdrop_at(&self, x: f32, y: f32) -> bool {
+        !self.closing && self.pointer_bounds.is_outside(x, y)
     }
 
     pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<PointerTarget> {
@@ -983,9 +989,13 @@ impl ControlCenter {
                 let (cx, cy) = place.at(cx, cy);
                 let k = rk * place.ink() * (sx * sy).sqrt();
                 let (w, h) = (w * sx * rk * place.sx, h * sy * rk * place.sy);
-                if self.menu.is_none() && alpha > 0.05 {
-                    let col = (x / step).round() as usize;
-                    self.pointer_hits.add(PointerTarget::Cell(r, col), [cx - w / 2.0, cy - h / 2.0, w, h], None);
+                let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
+                if alpha > 0.05 {
+                    self.pointer_bounds.add(rect);
+                    if self.menu.is_none() {
+                        let col = (x / step).round() as usize;
+                        self.pointer_hits.add(PointerTarget::Cell(r, col), rect, None);
+                    }
                 }
                 self.draw_cell(d, cell, cx, cy, w, h, k, f.clamp(0.0, 1.0), alpha, ink, &values);
             }
@@ -994,6 +1004,7 @@ impl ControlCenter {
             if let Some(text) = d.text(caption, &CAPTION) {
                 let (cx, cy) = place.at(left + CONTROLS_W / 2.0, top + self.grid.len() as f32 * step + CAPTION_H / 2.0);
                 let k = place.ink();
+                self.pointer_bounds.add([cx - text.advance * k / 2.0, cy - CAPTION_H * k / 2.0, text.advance * k, CAPTION_H * k]);
                 text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, shown * ink * opacity);
             }
         }
@@ -1035,6 +1046,9 @@ impl ControlCenter {
             let s = shapes[j];
             if s.alpha > 0.004 && s.hw > 0.5 && s.hh > 0.5 {
                 let f = s.focus;
+                if s.alpha > 0.05 {
+                    self.pointer_bounds.add([s.cx - s.hw, s.cy - s.hh, 2.0 * s.hw, 2.0 * s.hh]);
+                }
                 d.glass_bent(&Glass { x: s.cx - s.hw, y: s.cy - s.hh, w: 2.0 * s.hw, h: 2.0 * s.hh, radius: s.hh, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha: s.alpha }, d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
             }
         }
@@ -1084,6 +1098,7 @@ impl ControlCenter {
             if let Some(text) = d.text("No inputs selected: add some in Settings > Sources", &CAPTION) {
                 let (cx, cy) = place.at(left + INPUTS_W / 2.0, top + CAPTION_H / 2.0);
                 let k = place.ink();
+                self.pointer_bounds.add([cx - text.advance * k / 2.0, cy - CAPTION_H * k / 2.0, text.advance * k, CAPTION_H * k]);
                 text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, seen * ink);
             }
             return;
@@ -1100,7 +1115,9 @@ impl ControlCenter {
             let (w, h) = (INPUTS_W * lift * (1.0 + p * 0.45) * rk * place.sx, OPT_H * lift * (1.0 - p) * rk * place.sy);
             let k = lift * rk * place.ink();
             if seen > 0.05 {
-                self.pointer_hits.add(PointerTarget::Input(i), [cx - w / 2.0, cy - h / 2.0, w, h], None);
+                let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
+                self.pointer_bounds.add(rect);
+                self.pointer_hits.add(PointerTarget::Input(i), rect, None);
             }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
             let icon = Self::input_icon(d, &input.icon);
@@ -1115,6 +1132,7 @@ impl ControlCenter {
 
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
         self.pointer_hits.clear();
+        self.pointer_bounds = crate::pointer::Bounds::default();
         if self.look != d.look {
             self.look = d.look.clone();
         }
@@ -1220,6 +1238,21 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panel_backdrop_excludes_controls_and_the_gaps_between_them() {
+        let look = Look::defaults();
+        let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
+        assert!(!panel.backdrop_at(0.0, 0.0)); // No painted panel yet.
+        panel.pointer_bounds.add([100.0, 100.0, 50.0, 100.0]);
+        panel.pointer_bounds.add([170.0, 100.0, 50.0, 100.0]);
+        assert!(!panel.backdrop_at(130.0, 120.0));
+        assert!(!panel.backdrop_at(160.0, 120.0));
+        assert!(panel.backdrop_at(90.0, 120.0));
+        assert!(panel.backdrop_at(160.0, 200.0));
+        panel.close(1, &look);
+        assert!(!panel.backdrop_at(90.0, 120.0));
+    }
 
     #[test]
     fn only_the_button_for_the_open_panel_dismisses_it() {

@@ -25,6 +25,35 @@ impl<T: Copy> Hits<T> {
     }
 }
 
+/// Covers the visible controls and the gaps within their enclosing panel.
+#[derive(Default)]
+pub(crate) struct Bounds(Option<[f32; 4]>);
+
+impl Bounds {
+    pub fn add(&mut self, [x, y, w, h]: [f32; 4]) {
+        if w > 0.0 && h > 0.0 {
+            self.0 = Some(match self.0 {
+                Some([l, t, r, b]) => [l.min(x), t.min(y), r.max(x + w), b.max(y + h)],
+                None => [x, y, x + w, y + h],
+            });
+        }
+    }
+
+    pub fn is_outside(&self, x: f32, y: f32) -> bool {
+        self.0.is_some_and(|[l, t, r, b]| x < l || x >= r || y < t || y >= b)
+    }
+}
+
+pub(crate) fn within_rounded(x: f32, y: f32, [left, top, w, h]: [f32; 4], radius: f32) -> bool {
+    if x < left || y < top || x >= left + w || y >= top + h {
+        return false;
+    }
+    let r = radius.min(w / 2.0).min(h / 2.0);
+    let dx = ((x - left - w / 2.0).abs() - (w / 2.0 - r)).max(0.0);
+    let dy = ((y - top - h / 2.0).abs() - (h / 2.0 - r)).max(0.0);
+    dx * dx + dy * dy <= r * r
+}
+
 /// CSS-equivalent X/Y rotations, packed as cos(X), cos(Y), sin(X), sin(Y).
 /// The renderer uses all zeros as the no-tilt sentinel.
 pub fn tile_tilt(x: f32, y: f32, [l, t, w, h]: [f32; 4]) -> [f32; 4] {

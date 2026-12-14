@@ -256,14 +256,7 @@ struct PointerArea {
 
 impl PointerArea {
     fn contains(&self, x: f32, y: f32) -> bool {
-        let [left, top, w, h] = self.rect;
-        if x < left || y < top || x >= left + w || y >= top + h {
-            return false;
-        }
-        let r = self.radius.min(w / 2.0).min(h / 2.0);
-        let dx = ((x - left - w / 2.0).abs() - (w / 2.0 - r)).max(0.0);
-        let dy = ((y - top - h / 2.0).abs() - (h / 2.0 - r)).max(0.0);
-        dx * dx + dy * dy <= r * r
+        crate::pointer::within_rounded(x, y, self.rect, self.radius)
     }
 }
 
@@ -2429,6 +2422,14 @@ impl Home {
         self.draw_toast(d, now);
     }
 
+    fn dock_bar_y(&self, now: u32) -> f32 {
+        BAR_TILES_TOP - BAR_ABOVE_TILES + self.sleep.at(now) * SLEEP_DROP
+    }
+
+    pub(crate) fn dock_backdrop_at(&self, x: f32, y: f32, now: u32) -> bool {
+        !crate::pointer::within_rounded(x, y, [BAR_X, self.dock_bar_y(now), BAR_W, BAR_H], BAR_RADIUS)
+    }
+
     pub fn draw_dock(&mut self, d: &mut Draw, now: u32) {
         self.pointer_areas.clear();
         d.pictures.next_frame();
@@ -2444,7 +2445,7 @@ impl Home {
             glClear(GL_COLOR_BUFFER_BIT);
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
-        self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES + self.sleep.at(now) * SLEEP_DROP, 0.0, 1.0, now);
+        self.draw_bar(d, lens, gloss, self.dock_bar_y(now), 0.0, 1.0, now);
         unsafe { glEnable(GL_BLEND) }
         let last = (self.focus < self.bar_count).then_some(self.focus);
         for at in (0..self.bar_count).filter(|&at| Some(at) != last).chain(last) {
@@ -2920,6 +2921,16 @@ mod tests {
             assert!(tilt(painted_edge - 0.5).is_some(), "the lifted edge still tilts");
             assert!(tilt(painted_edge + 1.0).is_none(), "outside the tile resets tilt");
         }
+    }
+
+    #[test]
+    fn the_dock_backdrop_excludes_empty_areas_of_the_glass_bar() {
+        let home = Home::new();
+        let centre = BAR_X + BAR_W / 2.0;
+        let bar_y = home.dock_bar_y(0);
+        assert!(!home.dock_backdrop_at(centre, bar_y + 10.0, 0));
+        assert!(home.dock_backdrop_at(centre, bar_y - 1.0, 0));
+        assert!(home.dock_backdrop_at(BAR_X + 1.0, bar_y + 1.0, 0));
     }
 
     #[test]
