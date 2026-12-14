@@ -176,6 +176,7 @@ impl Key {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum KeySource {
     Dpad,
+    Wheel,
     Animated,
 }
 
@@ -928,10 +929,8 @@ impl Home {
         self.drop.target() > 0.0
     }
 
-    fn animate_focus(&mut self, d: &Draw, now: u32) {
-        let look = &d.look;
+    fn update_tile_focus(&mut self, look: &crate::look::Look, now: u32) {
         let shown = self.focused_tile();
-        let focus_ms = self.ms(look.focus_ms);
         let reduce_motion = self.reduce_motion;
         let static_focus = self.static_tile_focus && self.lab.is_none();
         for (at, tile) in self.tiles.iter_mut().enumerate() {
@@ -945,6 +944,14 @@ impl Home {
         if static_focus {
             self.row_pull.set(0.0);
         }
+    }
+
+    fn animate_focus(&mut self, d: &Draw, now: u32) {
+        let look = &d.look;
+        let shown = self.focused_tile();
+        let focus_ms = self.ms(look.focus_ms);
+        let static_focus = self.static_tile_focus && self.lab.is_none();
+        self.update_tile_focus(look, now);
         self.update_top_focus(look, now);
         let live_shown = self.live_focused();
         for (at, live) in self.live.iter_mut().enumerate() {
@@ -969,7 +976,7 @@ impl Home {
     }
 
     fn update_top_focus(&mut self, look: &crate::look::Look, now: u32) {
-        // Shortcuts share their focus lift across input types; app tiles do not.
+        // Shortcut buttons share their focus lift across input types.
         for (at, pill) in self.top.iter_mut().enumerate() {
             let want = if self.engaged && self.zone == Zone::Top && at == self.top_index { 1.0 } else { 0.0 };
             if self.reduce_motion {
@@ -1036,6 +1043,18 @@ impl Home {
         self.moving.is_some() || self.tiles.get(self.focus).is_some_and(|t| t.app.inside.is_none())
     }
 
+    pub(crate) fn hold_context_target(&self) -> Option<(bool, String)> {
+        if !self.engaged {
+            return None;
+        }
+        match self.zone {
+            Zone::Folder => self.folder.as_ref().and_then(|(_, inside)| inside.get(self.folder_index))
+                .map(|tile| (true, tile.app.id.clone())),
+            Zone::Rows => self.moving.as_ref().map(|id| (false, id.clone())),
+            _ => None,
+        }
+    }
+
     pub fn hold(&mut self, d: &Draw, now: u32) {
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         match self.zone {
@@ -1098,15 +1117,16 @@ impl Home {
             return None;
         }
         if key.is_direction() {
-            self.static_tile_focus = source == KeySource::Dpad;
-        }
-        if key.is_direction() || key == Key::Back {
+            self.directional_focus_from(source);
+        } else if key == Key::Back {
             self.pointer_tilt = None;
         }
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         let was_in_rows = self.in_rows().then_some(self.focus);
         let action = self.react(key);
-        if let Some(from) = was_in_rows.filter(|_| key.is_direction() && !self.reduce_motion && !self.static_tile_focus) {
+        // The glass lab still demonstrates the old directional stretch.
+        // Normal remote input lifts like hover; the wheel only scrolls.
+        if let Some(from) = was_in_rows.filter(|_| key.is_direction() && !self.reduce_motion && source == KeySource::Animated) {
             self.tile_moved(from, key, &d.look, now);
         }
         if self.lower() != was_lower || self.shift.to_value() != was_shift || self.focus_changed {
@@ -1115,6 +1135,11 @@ impl Home {
         self.focus_changed = false;
         self.animate_to_state(d, was_lower, was_shift, now);
         action
+    }
+
+    fn directional_focus_from(&mut self, source: KeySource) {
+        self.static_tile_focus = source == KeySource::Wheel;
+        self.pointer_tilt = None;
     }
 
     fn in_rows(&self) -> bool {
@@ -2756,7 +2781,7 @@ mod tests {
             home.tiles = vec![Tile { app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
             home.bar_count = 1;
             home.engaged = true;
-            home.static_tile_focus = true;
+            home.directional_focus_from(KeySource::Dpad);
             if pointer {
                 home.focus_at_pointer(Some(PointerRegion::Tile(0)));
             }
@@ -2783,6 +2808,28 @@ mod tests {
         home.moving = Some("b".into());
         assert_eq!(home.react(Key::Back), Some(Action::FinishMove(false)));
         assert!(!home.reordering());
+    }
+
+    #[test]
+    fn hold_context_target_distinguishes_reordering_from_a_focused_folder_app() {
+        let mut home = Home::new();
+        let tile = |id: &str| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
+        home.tiles = vec![tile("a"), tile("b")];
+        home.engaged = true;
+        assert_eq!(home.hold_context_target(), None); // First hold lifts the focused app, not a menu.
+        home.moving = Some("b".into());
+        assert_eq!(home.hold_context_target(), Some((false, "b".into())));
+        home.moving = None;
+        home.folder = Some(("Media".into(), vec![tile("a"), tile("b")]));
+        home.zone = Zone::Folder;
+        assert_eq!(home.hold_context_target(), Some((true, "a".into())));
+        home.folder_index = 1;
+        assert_eq!(home.hold_context_target(), Some((true, "b".into())));
+        home.folder_index = 2;
+        assert_eq!(home.hold_context_target(), None);
+        home.folder_index = 0;
+        home.engaged = false;
+        assert_eq!(home.hold_context_target(), None);
     }
 
     #[test]
@@ -2927,7 +2974,7 @@ mod tests {
             let mut home = Home::new();
             home.engaged = true;
             home.zone = Zone::Top;
-            home.static_tile_focus = true;
+            home.directional_focus_from(KeySource::Dpad);
             home.settle(0);
             home
         }
@@ -2937,7 +2984,7 @@ mod tests {
         let mut hover = focused_home();
         assert_eq!(dpad.react(Key::Right), None);
         assert!(hover.focus_at_pointer(Some(PointerRegion::Top(1))));
-        assert!(dpad.static_tile_focus);
+        assert!(!dpad.static_tile_focus);
         assert!(!hover.static_tile_focus);
         dpad.update_top_focus(&look, 20);
         hover.update_top_focus(&look, 20);
@@ -2961,20 +3008,48 @@ mod tests {
     }
 
     #[test]
-    fn dpad_focus_keeps_tile_geometry_and_hover_can_restore_the_lift() {
+    fn dpad_focus_lifts_like_cursor_but_never_reuses_its_tilt() {
+        fn app_home() -> Home {
+            let mut home = Home::new();
+            home.tiles = ["a", "b"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+            home.bar_count = 2;
+            home.engaged = true;
+            home.settle(0);
+            home
+        }
+        let mut dpad = app_home();
+        let mut hover = app_home();
+        dpad.pointer_tilt = Some((0, [1.0, 1.0, 0.1, 0.1]));
+        dpad.directional_focus_from(KeySource::Dpad);
+        assert!(dpad.pointer_tilt.is_none());
+        assert_eq!(dpad.react(Key::Right), None);
+        assert!(hover.focus_at_pointer(Some(PointerRegion::Tile(1))));
+        let look = crate::look::Look::defaults();
+        dpad.update_tile_focus(&look, 20);
+        hover.update_tile_focus(&look, 20);
+        for now in [20, 85, 160, 1_000] {
+            assert_eq!(dpad.tile_box(1, now), hover.tile_box(1, now));
+        }
+        assert!(dpad.tile_box(1, 85).2 > TILE_W);
+    }
+
+    #[test]
+    fn wheel_focus_keeps_the_tile_at_its_base_size_while_moving_to_the_lower_row() {
         let mut home = Home::new();
         home.tiles = ["a", "b"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
-        home.bar_count = 2;
+        home.bar_count = 1;
         home.engaged = true;
-        home.static_tile_focus = true;
         home.settle(0);
-        let (x, y, w, h, focus) = home.tile_box(0, 50);
-        assert_eq!((x, y, w, h, focus), (tile_left(0), BAR_TILES_TOP, TILE_W, TILE_H, 1.0));
-        paint_pointer_tile(&mut home, 1, 50);
-        let target = pointing_at(&home, tile_centre(1), BAR_TILES_TOP + 35.0, 50);
-        assert!(home.focus_at_pointer(target));
-        assert!(!home.static_tile_focus);
+        home.directional_focus_from(KeySource::Wheel);
+        assert_eq!(home.react(Key::Down), None);
+        assert!(home.lower());
         assert_eq!(home.focus, 1);
+        home.update_tile_focus(&crate::look::Look::defaults(), 20);
+        for now in [20, 85, 160, 1_000] {
+            let (_, _, w, h, focus) = home.tile_box(1, now);
+            assert_eq!((w, h, focus), (TILE_W, TILE_H, 1.0));
+            assert!(home.tiles[1].motion.resting(now));
+        }
     }
 
     #[test]

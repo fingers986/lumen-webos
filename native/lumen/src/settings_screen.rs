@@ -558,6 +558,31 @@ impl SettingsScreen {
         }
     }
 
+    pub(crate) fn showing_app_grid(&self) -> bool {
+        self.page() == Page::Grid(Tab::Apps)
+    }
+
+    pub(crate) fn holding_app(&self) -> bool {
+        self.showing_app_grid() && self.held.is_some()
+    }
+
+    pub(crate) fn update_app_list(&mut self, apps: Vec<App>, config: Value, now: u32) {
+        let focus = self.showing_app_grid().then(|| {
+            let (items, _) = self.grid_list(Tab::Apps);
+            items.get(self.grid_index).map(|item| item.key.clone())
+        }).flatten();
+        self.apps = apps;
+        self.set_config(config);
+        if self.showing_app_grid() {
+            let (items, _) = self.grid_list(Tab::Apps);
+            self.grid_index = focus.and_then(|id| items.iter().position(|item| item.key == id))
+                .unwrap_or_else(|| self.grid_index.min(items.len().saturating_sub(1)));
+            self.pointer_hits.clear();
+            self.lifts.clear();
+            self.settle_grid(now, true);
+        }
+    }
+
     fn top(&self) -> &Entry {
         self.stack.last().expect("the top page")
     }
@@ -1997,6 +2022,21 @@ mod tests {
         assert!(screen.pointer_hit(30.0, 38.0).is_none());
         assert!(!screen.point(30.0, 38.0, 1));
         assert_eq!(screen.focus(), 2);
+    }
+
+    #[test]
+    fn refreshing_installed_apps_keeps_the_same_focused_app_in_settings() {
+        let list = |ids: &[&str]| ids.iter().map(|&id| App {
+            id: id.into(), title: id.into(), icon: Icon::Missing, color: None,
+        }).collect();
+        let mut screen = SettingsScreen::new(json!({"appIds":["b","a"]}), list(&["a","b"]), 0);
+        screen.push(Page::Grid(Tab::Apps), 0, 0);
+        screen.grid_index = 1;
+        screen.update_app_list(list(&["new","a","b"]), json!({"appIds":["b","a","new"]}), 25);
+        assert_eq!(screen.grid_index, 2);
+        let (items, chosen) = screen.grid_list(Tab::Apps);
+        assert_eq!(items[screen.grid_index].key, "b");
+        assert_eq!(chosen.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(), ["b","a","new"]);
     }
 
     #[test]

@@ -75,6 +75,7 @@ const PLAIN_W: i32 = 384;
 const PLAIN_H: i32 = 216;
 const BOOT_WINDOW_MS: u128 = 5000;
 const HOME_DOCK_IDLE_MS: u32 = 30_000;
+const APP_LIST_REFRESH_MS: u32 = 15_000;
 const SHOT_SETTLED_MS: u32 = 100_000;
 const FIXED_UNIX_NOW: u64 = 1_795_555_020;
 const SHOT_MAY_DIFFER_BY: i32 = 8;
@@ -167,6 +168,29 @@ fn home_idle_left(since: &mut Option<u32>, eligible: bool, now: u32) -> Option<u
     Some(HOME_DOCK_IDLE_MS.saturating_sub(now.wrapping_sub(*since.get_or_insert(now))))
 }
 
+fn append_installed_apps(before: &[apps::App], after: &[apps::App], settings: &Settings) -> Option<Vec<String>> {
+    // No previous roster on a first run: let Home choose its normal initial order.
+    if before.is_empty() {
+        return None;
+    }
+    let previous: HashSet<&str> = before.iter().map(|app| app.id.as_str()).collect();
+    let mut order = if settings.app_ids.is_empty() {
+        before.iter().take(APPS_WITHOUT_SETTINGS).map(|app| app.id.clone()).collect()
+    } else {
+        settings.app_ids.clone()
+    };
+    let mut placed: HashSet<String> = order.iter().cloned()
+        .chain(settings.folders.iter().flat_map(|folder| folder.app_ids.iter().cloned())).collect();
+    let len = order.len();
+    for app in after {
+        let id = &app.id;
+        if !previous.contains(id.as_str()) && !id.starts_with("lumen:") && id != side_apps::OVERLAY_APP_ID && placed.insert(id.clone()) {
+            order.push(id.clone());
+        }
+    }
+    (len != order.len()).then_some(order)
+}
+
 pub struct App {
     window: *mut SDL_Window,
     draw: Draw,
@@ -188,6 +212,10 @@ pub struct App {
     saved: Value,
     known: Vec<apps::Known>,
     launch_points: Value,
+    launch_points_due: Option<u32>,
+    launch_points_in_flight: bool,
+    launch_points_pending: Option<Value>,
+    initial_settings_ready: bool,
     icons_asked_for: HashSet<String>,
     tv_clock_is_24_hour: bool,
     fixed_clock: Option<(String, String)>,
@@ -196,6 +224,7 @@ pub struct App {
     weather_asked_at: Option<Instant>,
     wallpaper_clock: wallpaper::HomeClock,
     held_since: Option<u32>,
+    hold_context: Option<(bool, String)>,
     pointer_press: Option<PointerPress>,
     home_order_preview: Option<HomeOrderPreview>,
     touched_at: u32,
@@ -456,14 +485,15 @@ impl App {
     }
 
     fn refresh_from_tv(&mut self) {
-        root::copy_shared_file(SETTINGS_FILE, store::dir(), |copied| match copied {
-            Ok(_) => post(|app| app.settings_copied()),
-            Err(why) => note!("settings: {}", why),
-        });
-        bus::call(LAUNCH_POINTS, json!({}), 8000, |reply| match reply {
-            Ok(points) => post(move |app| app.launch_points_arrived(points)),
-            Err(why) => note!("apps: {}", why),
-        });
+        // Use the saved Home order before deciding where a new app goes.
+        root::copy_shared_file(SETTINGS_FILE, store::dir(), |copied| post(move |app| {
+            match copied {
+                Ok(_) => app.settings_copied(),
+                Err(why) => note!("settings: {}", why),
+            }
+            app.initial_settings_ready = true;
+            app.refresh_launch_points();
+        }));
         bus::call(PREFERENCES, json!({"keys": ["timeFormat"]}), 4000, |reply| {
             if let Ok(preferences) = reply {
                 let twenty_four_hour = preferences["timeFormat"].as_str() != Some("HH12");
@@ -691,6 +721,7 @@ impl App {
             screen.skip_enter();
         }
         self.screen = Some(screen);
+        self.refresh_launch_points();
         self.raise_curtain(None);
         self.redraw = true;
     }
@@ -740,7 +771,12 @@ impl App {
     fn screen_key(&mut self, key: Key, source: KeySource) {
         let Some(screen) = self.screen.as_mut() else { return };
         self.redraw = true;
-        match screen.key(&self.draw, key, source, ticks()) {
+        let was_apps = screen.showing_app_grid();
+        let outcome = screen.key(&self.draw, key, source, ticks());
+        if !was_apps && screen.showing_app_grid() {
+            self.refresh_launch_points();
+        }
+        match outcome {
             settings_screen::Outcome::Stay => {}
             settings_screen::Outcome::Close => self.close_settings(),
             settings_screen::Outcome::Setting(name, value) => self.settings_changed(vec![(name, value)]),
@@ -905,10 +941,45 @@ impl App {
     }
 
     fn refresh_launch_points(&mut self) {
-        bus::call(LAUNCH_POINTS, json!({}), 8000, |reply| match reply {
-            Ok(points) => post(move |app| app.launch_points_arrived(points)),
-            Err(why) => note!("apps: {}", why),
-        });
+        if self.on_its_own() || !self.initial_settings_ready || self.launch_points_in_flight {
+            return;
+        }
+        self.launch_points_in_flight = true;
+        self.launch_points_due = Some(ticks().wrapping_add(APP_LIST_REFRESH_MS));
+        bus::call(LAUNCH_POINTS, json!({}), 8000, |reply| post(move |app| {
+            app.launch_points_in_flight = false;
+            match reply {
+                Ok(points) => app.launch_points_arrived(points),
+                Err(why) => note!("apps: {}", why),
+            }
+        }));
+    }
+
+    fn app_order_being_edited(&self) -> bool {
+        self.held_since.is_some() || self.pointer_press.is_some() || self.home.reordering()
+            || self.screen.as_ref().is_some_and(|screen| screen.holding_app())
+    }
+
+    fn launch_points_wait_ms(&mut self, now: u32) -> Option<u32> {
+        if self.app_order_being_edited() {
+            return None;
+        }
+        if let Some(points) = self.launch_points_pending.take() {
+            self.launch_points_arrived(points);
+        }
+        let showing_list = self.screen.as_ref().is_none_or(|s| s.showing_app_grid());
+        if self.hidden || self.on_its_own() || !self.shown_once || !self.initial_settings_ready
+            || self.launch_points_in_flight || !showing_list || self.saver.is_some() || self.saver_at.is_some()
+            || self.guide.is_some() || self.lab.is_some() || self.panel.is_some() {
+            return None;
+        }
+        let remaining = self.launch_points_due.map_or(0, |due| due.wrapping_sub(now) as i32);
+        if remaining <= 0 {
+            self.refresh_launch_points();
+            None
+        } else {
+            Some(remaining as u32)
+        }
     }
 
     fn change_wallpaper_if_due(&mut self) {
@@ -926,13 +997,41 @@ impl App {
     }
 
     fn launch_points_arrived(&mut self, points: Value) {
+        // Partial or bad bus replies must never wipe a valid installed-app list.
+        if !points["launchPoints"].as_array().is_some_and(|items| !items.is_empty()) {
+            return;
+        }
         self.mark("apps");
+        if self.app_order_being_edited() {
+            self.launch_points_pending = Some(points);
+            return;
+        }
         if points == self.launch_points {
             return;
         }
-        store::write(LAUNCH_POINTS_FILE, points.to_string().as_bytes());
+        let previous = apps::listed(&self.launch_points, &self.known);
+        let listed = apps::listed(&points, &self.known);
+        if previous == listed {
+            return;
+        }
+        let order = (!self.on_its_own()).then(|| append_installed_apps(&previous, &listed, &self.settings)).flatten();
         self.launch_points = points;
-        self.show_apps();
+        if let Some(order) = order {
+            self.edit_settings(|config| {
+                config.insert("appIds".into(), json!(order));
+            });
+        } else {
+            self.show_apps();
+        }
+        // The main app owns the persistent baseline; an Overlay must not
+        // consume an installation before Home has a chance to add it.
+        if !self.on_its_own() {
+            store::write(LAUNCH_POINTS_FILE, self.launch_points.to_string().as_bytes());
+        }
+        if let Some(screen) = self.screen.as_mut() {
+            let config = if self.saved["config"].is_object() { self.saved["config"].clone() } else { self.saved.clone() };
+            screen.update_app_list(listed, config, ticks());
+        }
     }
 
     fn fetch_a_wallpaper_if_wanted(&mut self) {
@@ -1180,10 +1279,31 @@ impl App {
         }
         self.held_since = Some(ticks());
         self.hold_fired = false;
+        self.hold_context = if self.screen.is_none() { self.home.hold_context_target() } else { None };
     }
 
     fn ok_up(&mut self) {
-        if self.held_since.take().is_some() && !self.hold_fired {
+        let Some(since) = self.held_since else { return };
+        if let Some(target) = self.hold_context.take() {
+            self.held_since = None;
+            // A hold must not move from its original tile to another target.
+            if self.hidden || self.on_its_own() || self.screen.is_some() || self.panel.is_some() || self.guide.is_some()
+                || self.saver.is_some() || self.saver_at.is_some() || self.lab.is_some() || self.home.hold_context_target() != Some(target) {
+                return;
+            }
+            let now = ticks();
+            if now.wrapping_sub(since) >= home::HOLD_MS {
+                self.touched_at = now;
+                self.home_idle_since = None;
+                self.home.hold(&self.draw, now);
+                self.redraw = true;
+                return;
+            }
+            return self.key(Key::Ok);
+        }
+        self.hold_wait_ms();
+        self.held_since = None;
+        if !self.hold_fired {
             self.key(Key::Ok);
         }
     }
@@ -1231,7 +1351,7 @@ impl App {
 
     fn hold_wait_ms(&mut self) -> Option<u32> {
         let since = self.held_since?;
-        if self.hold_fired {
+        if self.hold_fired || self.hold_context.is_some() {
             return None;
         }
         let held = ticks().wrapping_sub(since);
@@ -1240,7 +1360,8 @@ impl App {
             self.redraw = true;
             match self.screen.as_mut() {
                 Some(screen) => screen.hold(ticks()),
-                None => self.home.hold(&self.draw, ticks()),
+                None if self.home.hold_context_target().is_none() => self.home.hold(&self.draw, ticks()),
+                None => {}
             }
             return None;
         }
@@ -1265,6 +1386,7 @@ impl App {
         #[cfg(not(feature = "webos"))]
         let came_forward = SHELL_FULL_SCREEN;
         note!("relaunch {}: asked for full screen, {}", parameters, came_forward);
+        self.refresh_launch_points();
         if let Some((col, exit)) = dock::arrival(&parameters) {
             return self.arrive_from_dock(col, exit);
         }
@@ -1330,6 +1452,8 @@ impl App {
             SDL_WINDOWEVENT_FOCUS_LOST if self.alone => note!("focus lost: the screensaver stays until a key"),
             SDL_WINDOWEVENT_FOCUS_LOST => {
                 self.pointer_press = None;
+                self.held_since = None;
+                self.hold_context = None;
                 self.home.clear_pointer_tilt();
                 if self.home_order_preview.is_some() {
                     self.home.cancel_reorder();
@@ -1345,6 +1469,7 @@ impl App {
                 self.wake_idle_dock(ticks());
                 self.redraw = true;
                 self.read_open_apps();
+                self.refresh_launch_points();
                 note!("shown");
             }
             _ => self.redraw = true,
@@ -1790,6 +1915,10 @@ fn run() -> i32 {
         saved: Value::Null,
         known: Vec::new(),
         launch_points: Value::Null,
+        launch_points_due: None,
+        launch_points_in_flight: false,
+        launch_points_pending: None,
+        initial_settings_ready: false,
         icons_asked_for: HashSet::new(),
         tv_clock_is_24_hour: true,
         fixed_clock: std::env::var("LUMEN_CLOCK").ok().and_then(|clock| clock.split_once('|').map(|(time, date)| (time.to_string(), date.to_string()))),
@@ -1798,6 +1927,7 @@ fn run() -> i32 {
         weather_asked_at: None,
         wallpaper_clock: wallpaper::HomeClock::default(),
         held_since: None,
+        hold_context: None,
         pointer_press: None,
         home_order_preview: None,
         touched_at: 0,
@@ -1880,7 +2010,7 @@ fn run() -> i32 {
                     let y = unsafe { e.wheel.y };
                     if y != 0 {
                         app.pointer_press = None;
-                        app.key_from(if y > 0 { Key::Up } else { Key::Down }, KeySource::Animated);
+                        app.key_from(if y > 0 { Key::Up } else { Key::Down }, KeySource::Wheel);
                     }
                 }
                 SDL_KEYUP => {
@@ -1911,9 +2041,10 @@ fn run() -> i32 {
         let hold_wait = app.hold_wait_ms();
         let idle_saver_wait = app.idle_wait_ms();
         let idle_dock_wait = app.home_dock_wait_ms(ticks());
+        let app_list_wait = app.launch_points_wait_ms(ticks());
         app.preview_tick(ticks());
         let hold_wait = hold_wait.into_iter().chain(app.guide_wait_ms()).chain(idle_saver_wait)
-            .chain(idle_dock_wait).chain(app.preview.wait_ms(ticks())).chain(side_wait).min();
+            .chain(idle_dock_wait).chain(app_list_wait).chain(app.preview.wait_ms(ticks())).chain(side_wait).min();
         if !app.boot_written && first_frame_shown && app.began.elapsed().as_millis() >= BOOT_WINDOW_MS {
             app.write_boot_line();
         }
@@ -2000,6 +2131,23 @@ mod tests {
         assert_eq!(draft().confirmed(true), Some(proposed.clone()));
         let unchanged = preview_app_order(&proposed, &visible, "A", -2).unwrap();
         assert_eq!(HomeOrderPreview { moving: "A".into(), original, proposed: unchanged }.confirmed(true), None);
+    }
+
+    #[test]
+    fn newly_installed_apps_append_without_readding_hidden_or_folder_apps() {
+        fn apps(ids: &[&str]) -> Vec<apps::App> {
+            let points: Vec<_> = ids.iter().map(|&id| json!({"id": id, "title": id})).collect();
+            apps::listed(&json!({"launchPoints": points}), &[])
+        }
+        let settings = Settings::parse(r#"{"appIds":["b","a","temporarily-unavailable"],"folders":[{"name":"Tools","appIds":["already-in-folder"]}]}"#).unwrap();
+        let before = apps(&["a", "b", "hidden-by-user"]);
+        let after = apps(&["brand-new", "b", "hidden-by-user", "a", "already-in-folder", "brand-new", side_apps::OVERLAY_APP_ID]);
+        assert_eq!(append_installed_apps(&before, &after, &settings).unwrap(), ["b", "a", "temporarily-unavailable", "brand-new"]);
+        assert_eq!(append_installed_apps(&after, &after, &settings), None);
+        assert_eq!(append_installed_apps(&[], &after, &settings), None);
+
+        let defaults = Settings::defaults();
+        assert_eq!(append_installed_apps(&apps(&["a", "b"]), &apps(&["new", "b", "a"]), &defaults).unwrap(), ["a", "b", "lumen:settings", "com.palm.app.settings", "lumen:inputs", "new"]);
     }
 
     #[test]
