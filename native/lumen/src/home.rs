@@ -37,8 +37,11 @@ const BAR_BASE_H: f32 = 224.0;
 // extra height gives the resting tile the same new centre, so hover and
 // D-pad can scale the Dock tile without translating it toward the title.
 const BAR_TILE_RAISE: f32 = LIFT_RISE * LIFT_BAR;
-const BAR_TOP: f32 = BAR_TILES_TOP - BAR_ABOVE_TILES - BAR_TILE_RAISE;
-const BAR_H: f32 = BAR_BASE_H + BAR_TILE_RAISE;
+// Extend upward by twice the row translation so the glass and tile
+// share a vertical centre while the bottom and title keep their positions.
+const BAR_HEIGHT_ADD: f32 = 2.0 * BAR_TILE_RAISE;
+const BAR_TOP: f32 = BAR_TILES_TOP - BAR_ABOVE_TILES - BAR_HEIGHT_ADD;
+const BAR_H: f32 = BAR_BASE_H + BAR_HEIGHT_ADD;
 const BAR_RADIUS: f32 = 74.0;
 const GRID_DROP: f32 = 40.0;
 const LIFT_BAR: f32 = 1.12;
@@ -3251,7 +3254,7 @@ mod tests {
             let mut home = hover_home(overlay, 0);
             let bottom = home.dock_bar_y(0) + BAR_H;
             assert!((bottom - old_bar_bottom).abs() < 0.001);
-            assert!((home.dock_bar_y(0) + BAR_ABOVE_TILES - tile_row_top(0)).abs() < 0.001);
+            let top = home.dock_bar_y(0);
             let anchor = tile_left(0) + TILE_W / 2.0;
             let base_y = tile_row_top(0) + TILE_H / 2.0;
             for scale in [0.0, 0.5, 1.0] {
@@ -3259,6 +3262,7 @@ mod tests {
                 let (x, y, w, h, _) = home.tile_box(0, 0);
                 assert!((y + h / 2.0 - base_y).abs() < 0.001);
                 assert!((x + w / 2.0 - anchor).abs() < 0.001);
+                assert!(((y - top) - (bottom - (y + h))).abs() < 0.001);
                 if scale == 1.0 {
                     assert!(((bottom - (y + h)) - (old_bar_bottom - old_focused_bottom)).abs() < 0.001);
                 }
