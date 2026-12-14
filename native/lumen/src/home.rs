@@ -343,7 +343,7 @@ enum TileHover {
 const KEY_TILT_ATTACK_MS: u32 = 85;
 const KEY_TILT_REBOUND_MS: u32 = 125;
 const KEY_TILT_SETTLE_MS: u32 = 100;
-const KEY_TILT_REBOUND: f32 = 1.0;
+const KEY_TILT_REBOUND: f32 = 0.30;
 const HOME_TILT_DEGREES: f32 = 10.0;
 const HOME_TILT_ORBIT_RADIUS: f32 = 8.0;
 const HOME_TILT_ORBIT_SWEEP: f32 = 1.22; // radians from centre to either end of the arc
@@ -417,7 +417,8 @@ impl DirectionalTilt {
         } else {
             -KEY_TILT_REBOUND * (1.0 - ease(t - KEY_TILT_ATTACK_MS - KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS))
         };
-        tilt_from_sines(self.target[2] * amount, self.target[3] * amount)
+        // Scale the angle, not its sine, so the rebound is exactly 30%.
+        tilt_from_sines((self.target[2].asin() * amount).sin(), (self.target[3].asin() * amount).sin())
     }
 }
 
@@ -3771,7 +3772,7 @@ mod tests {
             assert!((peak[axis].asin().to_degrees() - degrees).abs() < 0.01);
             let rebound = pulse.at(10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS).unwrap()[axis];
             assert_eq!(rebound.signum(), -peak[axis].signum());
-            assert!((rebound.abs() / peak[axis].abs() - KEY_TILT_REBOUND).abs() < 0.001);
+            assert!((rebound.asin().to_degrees().abs() - 3.0).abs() < 0.001);
             let settling = pulse.at(10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + 40).unwrap()[axis];
             assert_eq!(settling.signum(), rebound.signum());
             assert!(settling.abs() < rebound.abs());
