@@ -1,4 +1,4 @@
-use crate::anim::Spring;
+use crate::anim::{Anim, Spring, EASE};
 use crate::liquid::Bead;
 use crate::look::Look;
 use crate::draw::{decoded, Draw, Glass, Shape, Style};
@@ -289,7 +289,40 @@ pub(crate) enum PointerTarget {
     Input(usize),
 }
 
+type Caption = (Cell, &'static str);
+
+struct CaptionFade {
+    current: Option<Caption>,
+    opacity: Anim,
+}
+
+impl CaptionFade {
+    fn new() -> Self {
+        Self { current: None, opacity: Anim::still(0.0) }
+    }
+
+    fn sample(&mut self, target: Option<Caption>, ms: f32, now: u32) -> Option<(&'static str, f32)> {
+        if self.current.map(|(cell, _)| cell) == target.map(|(cell, _)| cell) {
+            self.current = target;
+            // Restore opacity if focus returns before the outgoing caption is gone.
+            if target.is_some() {
+                self.opacity.go(1.0, ms * 0.7, &EASE, now);
+            }
+        } else if self.opacity.at(now) <= 0.0 {
+            self.current = target;
+            if target.is_some() {
+                self.opacity.go(1.0, ms * 0.7, &EASE, now);
+            }
+        } else {
+            // Captions share one baseline. Fade out before drawing a different word.
+            self.opacity.go(0.0, ms * 0.5, &EASE, now);
+        }
+        self.current.map(|(_, text)| (text, self.opacity.at(now).clamp(0.0, 1.0)))
+    }
+}
+
 pub struct ControlCenter {
+    focus_caption: CaptionFade,
     pointer_hits: crate::pointer::Hits<PointerTarget>,
     kind: Kind,
     grid: Grid,
@@ -354,6 +387,7 @@ impl ControlCenter {
         };
         let button = if kind == Kind::Controls { CONTROLS_BUTTON } else { INPUTS_BUTTON };
         ControlCenter {
+            focus_caption: CaptionFade::new(),
             pointer_hits: crate::pointer::Hits::new(),
             kind,
             grid: GRID,
@@ -892,16 +926,22 @@ impl ControlCenter {
         }
     }
 
-    fn caption(&self, values: &Controls) -> Option<String> {
+    fn caption(&self, values: &Controls) -> Option<Caption> {
         if self.menu.is_some() {
             return None;
         }
-        match cell_at(self.grid, self.row, self.x).0 {
-            Cell::Restart if self.restart_asked => Some("Press OK again".to_string()),
-            Cell::Eye => Some(format!("Eye Comfort: {}", if values.eye_comfort { "On" } else { "Off" })),
-            cell @ (Cell::Settings | Cell::Art | Cell::ScreenOff | Cell::Restart) => Some(cell_label(cell).to_string()),
-            _ => None,
-        }
+        let cell = cell_at(self.grid, self.row, self.x).0;
+        let text = match cell {
+            Cell::Restart if self.restart_asked => "Press OK again",
+            Cell::Eye => if values.eye_comfort { "Eye Comfort: On" } else { "Eye Comfort: Off" },
+            Cell::Settings | Cell::Art | Cell::ScreenOff | Cell::Restart => cell_label(cell),
+            _ => return None,
+        };
+        Some((cell, text))
+    }
+
+    fn animated_caption(&mut self, values: &Controls, now: u32) -> Option<(&'static str, f32)> {
+        self.focus_caption.sample(self.caption(values), self.look.fade_ms, now)
     }
 
     fn draw_controls(&mut self, d: &mut Draw, now: u32) {
@@ -942,13 +982,11 @@ impl ControlCenter {
                 self.draw_cell(d, cell, cx, cy, w, h, k, f.clamp(0.0, 1.0), alpha, ink, &values);
             }
         }
-        if self.menu.is_none() {
-            if let Some(caption) = self.caption(&values) {
-                if let Some(text) = d.text(&caption, &CAPTION) {
-                    let (cx, cy) = place.at(left + CONTROLS_W / 2.0, top + self.grid.len() as f32 * step + CAPTION_H / 2.0);
-                    let k = place.ink();
-                    text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, shown * ink);
-                }
+        if let Some((caption, opacity)) = self.animated_caption(&values, now).filter(|(_, opacity)| *opacity > 0.0) {
+            if let Some(text) = d.text(caption, &CAPTION) {
+                let (cx, cy) = place.at(left + CONTROLS_W / 2.0, top + self.grid.len() as f32 * step + CAPTION_H / 2.0);
+                let k = place.ink();
+                text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, shown * ink * opacity);
             }
         }
         self.draw_list(d, left, top, &place, shown, &values, now);
@@ -1082,6 +1120,7 @@ impl ControlCenter {
 
     fn busy(&self, now: u32) -> bool {
         [&self.open_x, &self.open_y, &self.shown, &self.ink].iter().any(|s| s.busy(now))
+            || self.focus_caption.opacity.busy(now)
             || self.rows_in.iter().any(|s| s.busy(now))
             || self.beads.iter().any(|b| b.busy(now))
             || self.input_beads.iter().any(|b| b.busy(now))
@@ -1249,15 +1288,57 @@ mod tests {
     }
 
     #[test]
+    fn control_captions_fade_in_and_out_on_dpad_and_pointer_focus() {
+        let mut p = panel();
+        let values = tvcontrols::values();
+        assert_eq!(p.animated_caption(&values, 0), None);
+        press(&mut p, &[Key::Down, Key::Down], 20);
+        assert_eq!(p.animated_caption(&values, 20), Some(("Screensaver", 0.0)));
+        let (_, opacity) = p.animated_caption(&values, 75).unwrap();
+        assert!(opacity > 0.0 && opacity < 1.0);
+        assert_eq!(p.animated_caption(&values, 500), Some(("Screensaver", 1.0)));
+
+        p.pointer_hits.add(PointerTarget::Cell(2, 1), [100.0, 120.0, 90.0, 90.0], None);
+        assert!(p.point(140.0, 150.0, 510));
+        assert_eq!(p.animated_caption(&values, 510), Some(("Screensaver", 1.0)));
+        let (outgoing, opacity) = p.animated_caption(&values, 565).unwrap();
+        assert_eq!(outgoing, "Screensaver");
+        assert!(opacity > 0.0 && opacity < 1.0);
+        assert_eq!(p.animated_caption(&values, 621), Some(("All settings", 0.0)));
+        assert_eq!(p.animated_caption(&values, 900), Some(("All settings", 1.0)));
+
+        press(&mut p, &[Key::Up], 910);
+        assert_eq!(p.animated_caption(&values, 910), Some(("All settings", 1.0)));
+        let (outgoing, opacity) = p.animated_caption(&values, 965).unwrap();
+        assert_eq!(outgoing, "All settings");
+        assert!(opacity > 0.0 && opacity < 1.0);
+        assert_eq!(p.animated_caption(&values, 1_021), None);
+    }
+
+    #[test]
+    fn caption_fade_ignores_abandoned_targets_and_keeps_live_text_on_the_same_button() {
+        let mut fade = CaptionFade::new();
+        let a = Some((Cell::Art, "Screensaver"));
+        let b = Some((Cell::Eye, "Eye Comfort: Off"));
+        let c = Some((Cell::Restart, "Restart"));
+        assert_eq!(fade.sample(a, 220.0, 0), Some(("Screensaver", 0.0)));
+        assert_eq!(fade.sample(a, 220.0, 400), Some(("Screensaver", 1.0)));
+        fade.sample(b, 220.0, 410);
+        assert_eq!(fade.sample(c, 220.0, 521), Some(("Restart", 0.0)));
+        assert_eq!(fade.sample(c, 220.0, 900), Some(("Restart", 1.0)));
+        assert_eq!(fade.sample(Some((Cell::Restart, "Press OK again")), 220.0, 910), Some(("Press OK again", 1.0)));
+    }
+
+    #[test]
     fn restart_restarts_only_on_a_second_ok() {
         let mut p = panel();
         p.grid = QUICK_GRID;
         press(&mut p, &[Key::Down, Key::Down, Key::Right, Key::Right, Key::Right], 0);
         assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Restart);
         assert_eq!(press(&mut p, &[Key::Ok], 0), Outcome::Stay);
-        assert_eq!(p.caption(&tvcontrols::values()).as_deref(), Some("Press OK again"));
+        assert_eq!(p.caption(&tvcontrols::values()).map(|(_, text)| text), Some("Press OK again"));
         press(&mut p, &[Key::Left, Key::Right], 0);
-        assert_eq!(p.caption(&tvcontrols::values()).as_deref(), Some("Restart"));
+        assert_eq!(p.caption(&tvcontrols::values()).map(|(_, text)| text), Some("Restart"));
         press(&mut p, &[Key::Up], 0);
         assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Eye);
     }
