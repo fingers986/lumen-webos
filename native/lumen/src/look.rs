@@ -55,7 +55,6 @@ look! {
     veil_passes = 3.0, 1.0, 8.0;
     bezel = 27.0, 1.0, 110.0;
     bend = 36.0, -200.0, 200.0;
-    fringe = 0.12, 0.0, 1.0;
     saturate = 1.5, 0.0, 3.0;
     brighten = 1.1, 0.0, 3.0;
     tint = 0.3, 0.0, 1.0;
@@ -128,12 +127,9 @@ look! {
     specular = 0.0, 0.0, 2.0;
     light_angle = -45.0, -180.0, 180.0;
     rim_light = 0.5, 0.0, 3.0;
-    colour_rims = 0.35, 0.0, 3.0;
-    button_colour_rims = 0.1, 0.0, 3.0;
     sheen = 1.0, 0.0, 3.0;
     frost = 0.0, 0.0, 1.0;
     glow = 0.5, 0.0, 8.0;
-    dock_colour_rims = 0.4, 0.0, 3.0;
     dock_glow = 1.2, 0.0, 8.0;
     dock_glow_reach = 20.0, 4.0, 120.0;
     side_width = 1.0, 0.2, 2.0;
@@ -193,6 +189,13 @@ mod tests {
         let mut restarted = Look::defaults();
         restarted.apply(&kept);
         assert_eq!(restarted, tried);
+    }
+
+    #[test]
+    fn old_colour_fringe_settings_cannot_reenable_the_removed_effect() {
+        let mut look = Look::defaults();
+        look.apply("fringe=1\ncolour_rims=3\nbutton_colour_rims=3\ndock_colour_rims=3\nbend=40\nrim_light=0.7\n");
+        assert_eq!(look.changed_from_defaults(), "bend=40\nrim_light=0.7\n");
     }
 
     #[test]

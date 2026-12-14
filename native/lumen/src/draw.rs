@@ -385,10 +385,10 @@ impl Draw {
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
         p.set1(c"u_alpha", g.alpha);
         p.set1(c"u_shadow_strength", self.look.glass_shadow);
-        p.set3(c"u_bend", [self.bend(), self.look.fringe, self.look.bezel]);
+        p.set2(c"u_bend", self.bend(), self.look.bezel);
         p.set4(c"u_shape", self.look.edge_shape, self.magnify(), self.look.frost, self.look.glow);
         let [lx, ly] = self.light();
-        p.set4(c"u_light", lx, ly, self.look.specular, self.look.button_colour_rims);
+        p.set3(c"u_light", [lx, ly, self.look.specular]);
         p.set2(c"u_side", self.look.side_width, self.look.side_bend);
         self.gfx.quad(p, g.x - GLASS_SHADOW_SIDE, g.y - GLASS_SHADOW_ABOVE, g.w + 2.0 * GLASS_SHADOW_SIDE, g.h + GLASS_SHADOW_ABOVE + GLASS_SHADOW_BELOW);
     }
@@ -441,10 +441,10 @@ impl Draw {
         p.set4(c"u_look", 0.0, full, self.look.sheen, self.look.rim_light);
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
         p.set1(c"u_shadow_strength", self.look.glass_shadow);
-        p.set3(c"u_bend", [self.bend(), self.look.fringe, self.look.bezel]);
+        p.set2(c"u_bend", self.bend(), self.look.bezel);
         p.set4(c"u_shape", self.look.edge_shape, self.magnify(), self.look.frost, self.look.glow);
         let [lx, ly] = self.light();
-        p.set4(c"u_light", lx, ly, self.look.specular, self.look.button_colour_rims);
+        p.set3(c"u_light", [lx, ly, self.look.specular]);
         p.set2(c"u_side", self.look.side_width, self.look.side_bend);
         let margin = 30.0;
         self.gfx.quad(p, x0 - margin, y0 - margin, x1 - x0 + 2.0 * margin, y1 - y0 + 2.0 * margin);

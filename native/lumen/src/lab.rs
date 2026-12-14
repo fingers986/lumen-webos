@@ -44,7 +44,7 @@ const fn slider(name: &'static str, label: &'static str, min: f32, max: f32, ste
     Control::Slider { name, label, min, max, step }
 }
 
-pub const CONTROLS: [Control; 23] = [
+pub const CONTROLS: [Control; 20] = [
     Control::Switch(Toggle::Liquid, "Liquid glass"),
     Control::Switch(Toggle::Focus, "Show focus"),
     Control::Switch(Toggle::Moving, "Move focus by itself"),
@@ -53,7 +53,6 @@ pub const CONTROLS: [Control; 23] = [
     slider("edge_shape", "Edge shape, round to flat", 1.0, 8.0, 0.25),
     slider("side_width", "Side edges, width", 0.2, 2.0, 0.05),
     slider("side_bend", "Side edges, bend", 0.0, 1.0, 0.05),
-    slider("fringe", "Colour fringe", 0.0, 1.0, 0.02),
     slider("magnify", "Magnify", -0.2, 0.2, 0.01),
     slider("liquid_blur", "Blur, liquid glass", 0.0, 4.0, 0.05),
     slider("glass_passes", "Blur passes", 1.0, 8.0, 1.0),
@@ -64,15 +63,13 @@ pub const CONTROLS: [Control; 23] = [
     slider("specular", "Light glint", 0.0, 2.0, 0.05),
     slider("light_angle", "Light from, degrees", -180.0, 180.0, 5.0),
     slider("rim_light", "White rim", 0.0, 3.0, 0.05),
-    slider("colour_rims", "Blue and pink rim, bar", 0.0, 3.0, 0.05),
-    slider("button_colour_rims", "Blue and pink rim, buttons", 0.0, 3.0, 0.05),
     slider("sheen", "Sheen", 0.0, 3.0, 0.05),
     slider("glow", "Inner glow", 0.0, 8.0, 0.25),
 ];
-const LEFT_COLUMN: usize = 12;
+const LEFT_COLUMN: usize = 10;
 pub const BUTTONS: [&str; 4] = ["Exit", "New wallpaper", "Hide controls", "Reset"];
 
-pub const GLASS_LOOK: [&str; 23] = ["bend", "bezel", "edge_shape", "side_width", "side_bend", "fringe", "magnify", "liquid_blur", "glass_halvings", "glass_passes", "frost", "tint", "saturate", "brighten", "glass_shadow", "specular", "light_angle", "rim_light", "colour_rims", "button_colour_rims", "sheen", "glow", "finish"];
+pub const GLASS_LOOK: [&str; 20] = ["bend", "bezel", "edge_shape", "side_width", "side_bend", "magnify", "liquid_blur", "glass_halvings", "glass_passes", "frost", "tint", "saturate", "brighten", "glass_shadow", "specular", "light_angle", "rim_light", "sheen", "glow", "finish"];
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Outcome {
@@ -378,9 +375,9 @@ mod tests {
     fn right_steps_a_slider_up_and_stops_at_its_end() {
         let mut lab = Lab::new(0);
         let mut look = Look::defaults();
-        lab.at = index_of("fringe");
-        assert_eq!(lab.key(Key::Right, &look, true, 1000), Outcome::Set("fringe", 0.14));
-        look.set("fringe", 1.0);
+        lab.at = index_of("bend");
+        assert_eq!(lab.key(Key::Right, &look, true, 1000), Outcome::Set("bend", 40.0));
+        look.set("bend", 200.0);
         assert_eq!(lab.key(Key::Right, &look, true, 2000), Outcome::Stay);
     }
 

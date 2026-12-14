@@ -313,7 +313,7 @@ pub struct Home {
     veil: Tex,
     blurs_made_with: [i32; 5],
     bar_made_with: f32,
-    plates_made_with: [f32; 13],
+    plates_made_with: [f32; 11],
     shift: Anim,
     sleep: Anim,
     sleep_clock: (f32, f32),
@@ -568,7 +568,7 @@ impl Home {
             veil: Tex::default(),
             blurs_made_with: [0; 5],
             bar_made_with: 0.0,
-            plates_made_with: [0.0; 13],
+            plates_made_with: [0.0; 11],
             shift: Anim::still(0.0),
             sleep: Anim::still(0.0),
             sleep_clock: (0.0, 0.0),
@@ -1556,9 +1556,9 @@ impl Home {
         resting
     }
 
-    fn plate_look(d: &Draw) -> [f32; 13] {
+    fn plate_look(d: &Draw) -> [f32; 11] {
         let l = &d.look;
-        [l.bezel, l.edge_shape, l.specular, l.light_angle, l.colour_rims, l.rim_light, l.sheen, l.glow, l.side_width, l.side_bend, l.dock_colour_rims, l.dock_glow, l.dock_glow_reach]
+        [l.bezel, l.edge_shape, l.specular, l.light_angle, l.rim_light, l.sheen, l.glow, l.side_width, l.side_bend, l.dock_glow, l.dock_glow_reach]
     }
 
     fn bar_plates(&mut self, d: &mut Draw) -> (Tex, Tex) {
@@ -1577,8 +1577,8 @@ impl Home {
             program.set1(c"u_edge_shape", d.look.edge_shape);
             program.set2(c"u_side", d.look.side_width, d.look.side_bend);
             let [lx, ly] = d.light();
-            let (rims, glow, reach) = if self.dock { (d.look.dock_colour_rims, d.look.dock_glow, d.look.dock_glow_reach) } else { (d.look.colour_rims, d.look.glow, 14.0) };
-            program.set4(c"u_light", lx, ly, d.look.specular, rims);
+            let (glow, reach) = if self.dock { (d.look.dock_glow, d.look.dock_glow_reach) } else { (d.look.glow, 14.0) };
+            program.set3(c"u_light", [lx, ly, d.look.specular]);
             program.set3(c"u_finish", [d.look.rim_light, d.look.sheen, glow]);
             program.set1(c"u_glow_reach", reach);
             d.gfx.quad(program, 0.0, 0.0, w, h);
@@ -1694,7 +1694,7 @@ impl Home {
         let rim = &d.p.bar_rim;
         self.bar_uniforms(d, rim, gloss, (px, py, pw, ph), veiled, fade);
         rim.bind(3, c"u_lens", lens.tex);
-        rim.set2(c"u_bend", d.bend(), d.look.fringe);
+        rim.set1(c"u_bend", d.bend());
         d.gfx.quad(rim, px, py, pw, iy - py);
         d.gfx.quad(rim, px, iy + ih, pw, py + ph - iy - ih);
         d.gfx.quad(rim, px, iy, ix - px, ih);
@@ -1985,7 +1985,7 @@ impl Home {
         let (left, top) = menu_place(self.menu.anchor, items.len());
         // Sample the composed Home, including its dimming and any open folder,
         // once before any of the buttons are drawn. Pad for lens refraction.
-        let pad = 24.0 + 0.5 * d.bend().abs() * (1.0 + d.look.fringe.abs())
+        let pad = 24.0 + 0.5 * d.bend().abs()
             + (MENU_W * MENU_LIFT * 0.5) * d.magnify().abs();
         let uv = d.gfx.capture_screen(&mut self.menu_backdrop, [
             left - pad, top - pad, MENU_W + 2.0 * pad, items.len() as f32 * MENU_ITEM_STEP + 2.0 * pad,

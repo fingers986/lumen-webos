@@ -98,7 +98,7 @@ void main() {
 
 pub const GLOSS_FRAGMENT: &str = r#"uniform vec4 u_bar;
 uniform float u_radius;
-uniform vec4 u_light;
+uniform vec3 u_light;
 uniform vec3 u_finish;
 uniform float u_glow_reach;
 vec4 over(vec4 under, vec3 c, float a) { return vec4(under.rgb * (1.0 - a) + c * a, under.a * (1.0 - a) + a); }
@@ -114,10 +114,7 @@ void main() {
   float tl = smoothstep(0.0, 0.5, facing);
   float br = smoothstep(0.0, 0.5, -facing);
   float line = smoothstep(-2.5, -0.5, d);
-  float band = smoothstep(-5.0, -2.0, d) * (1.0 - line);
   vec4 g = vec4(1.0, 1.0, 1.0, 1.0) * clamp(sheen, 0.0, 1.0);
-  g = over(g, vec3(0.43, 0.78, 1.0), clamp(band * 0.5 * tl * u_light.w, 0.0, 1.0));
-  g = over(g, vec3(1.0, 0.47, 0.75), clamp(band * 0.28 * br * u_light.w, 0.0, 1.0));
   g = over(g, vec3(1.0), clamp(line * (0.55 * tl + 0.2 * br) * u_finish.x, 0.0, 1.0));
   g = over(g, vec3(1.0), clamp(0.05 * u_finish.z * smoothstep(-u_glow_reach, 0.0, d), 0.0, 1.0));
   float spark = pow(max(facing, 0.0), 6.0) * (smoothstep(-4.0, -0.5, d) + 0.35 * smoothstep(-16.0, 0.0, d)) + 0.5 * pow(max(-facing, 0.0), 6.0) * smoothstep(-4.0, -0.5, d);
@@ -196,18 +193,14 @@ vec4 glazed(vec3 col, vec2 q) {
   return vec4(col * (1.0 - g.a) + g.rgb, a * (1.0 - g.a) + g.a);
 }
 uniform sampler2D u_lens;
-uniform vec2 u_bend;
+uniform float u_bend;
 void main() {
   vec2 q = (v_px - u_plate.xy) / u_plate.zw;
   vec4 lens = texture2D(u_lens, q);
   if (lens.b <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, lens.a); return; }
-  vec2 off = (lens.rg * 255.0 - 128.0) / 127.0 * u_bend.x / vec2(1920.0, 1080.0);
+  vec2 off = (lens.rg * 255.0 - 128.0) / 127.0 * u_bend / vec2(1920.0, 1080.0);
   vec2 uv = v_uv + (u_mag.xy - v_px) * u_mag.z / vec2(1920.0, 1080.0);
-  vec3 col;
-  if (u_bend.x == 0.0) col = behind(uv);
-  else if (u_bend.y > 0.0) col = vec3(behind(uv + off * (1.0 + u_bend.y)).r, behind(uv + off).g, behind(uv + off * (1.0 - u_bend.y)).b);
-  else col = behind(uv + off);
-  vec4 c = glazed(col, q);
+  vec4 c = glazed(behind(uv + off), q);
   gl_FragColor = vec4(c.rgb * lens.b, c.a * lens.b + (1.0 - lens.b) * lens.a);
 }
 "#;
@@ -290,9 +283,9 @@ uniform vec4 u_box;
 uniform vec4 u_look;
 uniform vec3 u_tone;
 uniform float u_alpha;
-uniform vec3 u_bend;
+uniform vec2 u_bend;
 uniform vec4 u_shape;
-uniform vec4 u_light;
+uniform vec3 u_light;
 uniform vec2 u_side;
 uniform vec2 u_depth;
 uniform vec4 u_glass_uv;
@@ -311,12 +304,12 @@ void main() {
   vec3 seen;
   if (u_bend.x == 0.0 && u_shape.y == 0.0) seen = glass_sample(v_uv);
   else {
-    float bezel = min(u_bend.z, u_depth.x * min(hs.x, hs.y));
+    float bezel = min(u_bend.y, u_depth.x * min(hs.x, hs.y));
     float side = abs(n.x);
     float e = clamp(1.0 + d / (bezel * mix(1.0, u_side.x, side)), 0.0, 1.0);
     float lift = 1.0 - pow(max(1.0 - pow(e, u_shape.x), 0.0), 1.0 / u_shape.x);
-    vec2 off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.z - p * u_shape.y) / vec2(1920.0, 1080.0);
-    seen = vec3(glass_sample(v_uv + off * (1.0 + u_bend.y)).r, glass_sample(v_uv + off).g, glass_sample(v_uv + off * (1.0 - u_bend.y)).b);
+    vec2 off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.y - p * u_shape.y) / vec2(1920.0, 1080.0);
+    seen = glass_sample(v_uv + off);
   }
   float grey = dot(seen, vec3(0.299, 0.587, 0.114));
   seen = clamp(mix(vec3(grey), seen, u_tone.x) * u_tone.y, 0.0, 1.0);
@@ -330,13 +323,6 @@ void main() {
   col = col * (1.0 - u_shape.z) + u_shape.z;
   alpha = alpha + (1.0 - alpha) * u_shape.z;
   float facing = dot(n, u_light.xy);
-  float band = smoothstep(-5.0, -2.0, d) * (1.0 - smoothstep(-2.5, -0.5, d));
-  float blue = clamp(band * 0.5 * smoothstep(0.0, 0.5, facing) * u_light.w, 0.0, 1.0);
-  float pink = clamp(band * 0.28 * smoothstep(0.0, 0.5, -facing) * u_light.w, 0.0, 1.0);
-  col = col * (1.0 - blue) + vec3(0.43, 0.78, 1.0) * blue;
-  alpha = alpha + (1.0 - alpha) * blue;
-  col = col * (1.0 - pink) + vec3(1.0, 0.47, 0.75) * pink;
-  alpha = alpha + (1.0 - alpha) * pink;
   float edge = 1.0 - smoothstep(0.0, 2.0, -d);
   float glow = 1.0 - smoothstep(0.0, 14.0, -d);
   float rim = clamp(u_look.w * (edge * (0.55 * max(facing, 0.0) + 0.25 * max(-facing, 0.0)) + 0.05 * u_shape.w * glow), 0.0, 1.0);
@@ -397,9 +383,9 @@ uniform float u_count;
 uniform vec4 u_join;
 uniform vec4 u_look;
 uniform vec3 u_tone;
-uniform vec3 u_bend;
+uniform vec2 u_bend;
 uniform vec4 u_shape;
-uniform vec4 u_light;
+uniform vec3 u_light;
 uniform vec2 u_side;
 float uneven(vec2 p, float r1, float r2, float h) {
   if (h <= abs(r1 - r2) + 0.01) return min(length(p) - r1, length(p - vec2(0.0, h)) - r2);
@@ -477,12 +463,12 @@ void main() {
   vec3 seen;
   if (u_bend.x == 0.0 && u_shape.y == 0.0) seen = glass_sample(v_uv);
   else {
-    float bezel = min(u_bend.z, 0.5 * min(hs.x, hs.y));
+    float bezel = min(u_bend.y, 0.5 * min(hs.x, hs.y));
     float side = abs(n.x);
     float edge_in = clamp(1.0 + d / (bezel * mix(1.0, u_side.x, side)), 0.0, 1.0);
     float lift = 1.0 - pow(max(1.0 - pow(edge_in, u_shape.x), 0.0), 1.0 / u_shape.x);
-    vec2 off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * bezel / u_bend.z - p * u_shape.y) / vec2(1920.0, 1080.0);
-    seen = vec3(glass_sample(v_uv + off * (1.0 + u_bend.y)).r, glass_sample(v_uv + off).g, glass_sample(v_uv + off * (1.0 - u_bend.y)).b);
+    vec2 off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * bezel / u_bend.y - p * u_shape.y) / vec2(1920.0, 1080.0);
+    seen = glass_sample(v_uv + off);
   }
   float grey = dot(seen, vec3(0.299, 0.587, 0.114));
   seen = clamp(mix(vec3(grey), seen, u_tone.x) * u_tone.y, 0.0, 1.0);
@@ -496,13 +482,6 @@ void main() {
   col = col * (1.0 - u_shape.z) + u_shape.z;
   alpha = alpha + (1.0 - alpha) * u_shape.z;
   float facing = dot(n, u_light.xy);
-  float band = smoothstep(-5.0, -2.0, d) * (1.0 - smoothstep(-2.5, -0.5, d));
-  float blue = clamp(band * 0.5 * smoothstep(0.0, 0.5, facing) * u_light.w, 0.0, 1.0);
-  float pink = clamp(band * 0.28 * smoothstep(0.0, 0.5, -facing) * u_light.w, 0.0, 1.0);
-  col = col * (1.0 - blue) + vec3(0.43, 0.78, 1.0) * blue;
-  alpha = alpha + (1.0 - alpha) * blue;
-  col = col * (1.0 - pink) + vec3(1.0, 0.47, 0.75) * pink;
-  alpha = alpha + (1.0 - alpha) * pink;
   float edge = 1.0 - smoothstep(0.0, 2.0, -d);
   float glow = 1.0 - smoothstep(0.0, 14.0, -d);
   float rim = clamp(u_look.w * (1.0 + 0.6 * f) * (edge * (0.55 * max(facing, 0.0) + 0.25 * max(-facing, 0.0)) + 0.05 * u_shape.w * glow), 0.0, 1.0);
