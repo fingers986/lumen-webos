@@ -318,6 +318,10 @@ impl CaptionFade {
             // Captions share one baseline. Fade out before drawing a different word.
             self.opacity.go(0.0, ms * 0.5, &EASE, now);
         }
+        self.visible(now)
+    }
+
+    fn visible(&self, now: u32) -> Option<(&'static str, f32)> {
         self.current.map(|(_, text)| (text, self.opacity.at(now).clamp(0.0, 1.0)))
     }
 }
@@ -349,6 +353,7 @@ pub struct ControlCenter {
     input_beads: Vec<Bead>,
     drawn_at_rest: bool,
     closing: bool,
+    close_label_ink: Option<f32>,
 }
 
 impl Drop for ControlCenter {
@@ -419,6 +424,7 @@ impl ControlCenter {
             input_beads: Vec::new(),
             drawn_at_rest: false,
             closing: false,
+            close_label_ink: None,
         }
     }
 
@@ -862,6 +868,12 @@ impl ControlCenter {
         self.look = look.clone();
         self.closing = true;
         let l = &self.look;
+        if self.kind == Kind::Controls {
+            // Labels use the panel fade while closing. Keep the separate ink
+            // fade for icons and controls that are not labels.
+            self.close_label_ink = Some(self.ink.at(now).clamp(0.0, 1.0));
+            self.focus_caption.opacity.set(self.focus_caption.opacity.at(now));
+        }
         self.ink.to(0.0, 110.0, 0.0, now);
         let n = self.rows_in.len();
         for (r, s) in self.rows_in.iter_mut().enumerate() {
@@ -902,6 +914,10 @@ impl ControlCenter {
     }
 
     fn row_inside(d: &mut Draw, row: &Row, cx: f32, cy: f32, k: f32, alpha: f32) {
+        Self::row_inside_with_label_alpha(d, row, cx, cy, k, alpha, alpha);
+    }
+
+    fn row_inside_with_label_alpha(d: &mut Draw, row: &Row, cx: f32, cy: f32, k: f32, alpha: f32, label_alpha: f32) {
         let left = -row.width / 2.0 + 20.0;
         let (mx, glyph_alpha) = (cx + (left + row.mark_box / 2.0) * k, if row.ink == GLYPH_INK { GLYPH_ALPHA } else { 1.0 });
         match row.mark {
@@ -914,10 +930,10 @@ impl ControlCenter {
         let tx = cx + (left + row.mark_box + 14.0) * k;
         let name_baseline = if row.sub.is_some() { -5.2 } else { 8.0 };
         if let Some(text) = d.text(row.name, &NAME) {
-            text.draw_scaled(d, tx, cy + name_baseline * k, k, alpha);
+            text.draw_scaled(d, tx, cy + name_baseline * k, k, label_alpha);
         }
         if let Some(text) = row.sub.as_deref().and_then(|sub| d.text(sub, &SUB)) {
-            text.draw_scaled(d, tx, cy + 21.2 * k, k, 0.7 * alpha);
+            text.draw_scaled(d, tx, cy + 21.2 * k, k, 0.7 * label_alpha);
         }
     }
 
@@ -939,17 +955,18 @@ impl ControlCenter {
         }
     }
 
-    fn draw_cell(&self, d: &mut Draw, cell: Cell, cx: f32, cy: f32, w: f32, h: f32, k: f32, f: f32, alpha: f32, ink: f32, values: &Controls) {
+    fn draw_cell(&self, d: &mut Draw, cell: Cell, cx: f32, cy: f32, w: f32, h: f32, k: f32, f: f32, alpha: f32, ink: f32, label_ink: f32, values: &Controls) {
         if alpha <= 0.004 {
             return;
         }
         Self::glass(d, cx, cy, w, h, f, alpha);
         let ink = ink * alpha;
-        if ink <= 0.0 {
+        let label_ink = label_ink * alpha;
+        if ink <= 0.0 && label_ink <= 0.0 {
             return;
         }
         match cell {
-            Cell::Sound | Cell::Picture | Cell::Clock | Cell::Sleep => Self::row_inside(d, &self.tile_row(cell, values), cx, cy, k, ink),
+            Cell::Sound | Cell::Picture | Cell::Clock | Cell::Sleep => Self::row_inside_with_label_alpha(d, &self.tile_row(cell, values), cx, cy, k, ink, label_ink),
             Cell::Backlight => {
                 let (_, _, bw, bh) = cell_box(self.grid, cell);
                 let fill = backlight_fill(d, bw, bh, values.backlight);
@@ -957,10 +974,10 @@ impl ControlCenter {
                 let left = -bw / 2.0 + 22.0;
                 Self::mark(d, SUN, 34, cx + (left + 17.0) * k, cy, k, GLYPH_INK, GLYPH_ALPHA * ink);
                 if let Some(text) = d.text(cell_label(cell), &NAME) {
-                    text.draw_scaled(d, cx + (left + 34.0 + 12.0) * k, cy + 8.0 * k, k, ink);
+                    text.draw_scaled(d, cx + (left + 34.0 + 12.0) * k, cy + 8.0 * k, k, label_ink);
                 }
                 if let Some(text) = d.text(&values.backlight.to_string(), &NUMBER) {
-                    text.draw_scaled(d, cx + (bw / 2.0 - 26.0) * k - text.advance * k, cy + 8.0 * k, k, ink);
+                    text.draw_scaled(d, cx + (bw / 2.0 - 26.0) * k - text.advance * k, cy + 8.0 * k, k, label_ink);
                 }
             }
             _ => {
@@ -985,7 +1002,15 @@ impl ControlCenter {
     }
 
     fn animated_caption(&mut self, values: &Controls, now: u32) -> Option<(&'static str, f32)> {
+        if self.closing {
+            // Don't replace or fade out the caption separately once the panel is leaving.
+            return self.focus_caption.visible(now);
+        }
         self.focus_caption.sample(self.caption(values), self.look.fade_ms, now)
+    }
+
+    fn label_ink(&self, now: u32) -> f32 {
+        self.close_label_ink.unwrap_or_else(|| self.ink.at(now).clamp(0.0, 1.0))
     }
 
     fn draw_controls(&mut self, d: &mut Draw, now: u32) {
@@ -995,6 +1020,7 @@ impl ControlCenter {
         }
         let place = self.place(now);
         let (shown, ink) = (self.shown.at(now).clamp(0.0, 1.0), self.ink.at(now).clamp(0.0, 1.0));
+        let label_ink = self.label_ink(now);
         let (left, top) = (DESIGN_W - self.corner.0 - CONTROLS_W, self.corner.1);
         let menu_cell = self.menu.as_ref().map(|m| m.cell);
         let step = UNIT + GAP;
@@ -1032,7 +1058,7 @@ impl ControlCenter {
                     }
                 }
                 let alpha = if enabled { alpha } else { alpha * 0.48 };
-                self.draw_cell(d, cell, cx, cy, w, h, k, f.clamp(0.0, 1.0), alpha, ink, &values);
+                self.draw_cell(d, cell, cx, cy, w, h, k, f.clamp(0.0, 1.0), alpha, ink, label_ink, &values);
             }
         }
         if let Some((caption, opacity)) = self.animated_caption(&values, now).filter(|(_, opacity)| *opacity > 0.0) {
@@ -1040,7 +1066,7 @@ impl ControlCenter {
                 let (cx, cy) = place.at(left + CONTROLS_W / 2.0, top + self.grid.len() as f32 * step + CAPTION_H / 2.0);
                 let k = place.ink();
                 self.pointer_bounds.add([cx - text.advance * k / 2.0, cy - CAPTION_H * k / 2.0, text.advance * k, CAPTION_H * k]);
-                text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, shown * ink * opacity);
+                text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, shown * label_ink * opacity);
             }
         }
         self.draw_list(d, left, top, &place, shown, &values, now);
@@ -1345,6 +1371,36 @@ mod tests {
         assert!(place.sy < place.sx, "it pinches top to bottom first");
         assert!(!panel.closed(half));
         assert!(panel.closed(1000 + (look.cc_close_ms * 0.55 + 1500.0) as u32));
+    }
+
+    #[test]
+    fn control_labels_keep_their_visible_opacity_and_fade_with_the_closing_panel() {
+        let look = Look::defaults();
+        let values = tvcontrols::values();
+        for grid in [GRID, QUICK_GRID] {
+            let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
+            panel.grid = grid;
+            // Close while the caption is still fading in. It must not brighten
+            // or disappear independently as focus leaves the panel.
+            panel.focus_caption.sample(Some((Cell::Art, "Screensaver")), 220.0, 1000);
+            let close_at = 1060;
+            let (caption, opacity) = panel.focus_caption.visible(close_at).unwrap();
+            assert_eq!(caption, "Screensaver");
+            assert!(opacity > 0.0 && opacity < 1.0);
+            panel.ink.set(0.7);
+            panel.close(close_at, &look);
+            let before_fade = close_at + 150;
+            assert_eq!(panel.shown.at(before_fade), 1.0);
+            assert_eq!(panel.label_ink(before_fade), 0.7);
+            assert!(panel.ink.at(before_fade) < 0.7, "icons keep their original fade");
+            assert_eq!(panel.animated_caption(&values, before_fade), Some((caption, opacity)));
+
+            let during = close_at + (look.cc_close_ms * 0.55) as u32 + 75;
+            assert!(panel.shown.at(during) > 0.0 && panel.shown.at(during) < 1.0);
+            assert_eq!(panel.label_ink(during), 0.7);
+            assert_eq!(panel.animated_caption(&values, during), Some((caption, opacity)));
+            assert!(panel.closed(close_at + 1600));
+        }
     }
 
     #[test]
