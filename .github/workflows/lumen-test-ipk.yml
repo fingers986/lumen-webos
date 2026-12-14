@@ -1,0 +1,70 @@
+name: Lumen test IPK
+on:
+  push:
+    branches: ['build/lumen-ipk-f069643']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDK_RELEASE: 2026.08-webos
+      WEBOS_SDK: /home/runner/toolchains/arm-webos-linux-gnueabi_sdk-buildroot
+      LUMEN_PRIVATE: '0'
+      LUMEN_DEV: '0'
+      LUMEN_BUILD_DIR: ${{ github.workspace }}/test-ipks
+      SOURCE_SHA: f0696432ab5b1224fcf210074f8416516fb7988d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify test source
+        run: |
+          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          test "$(git diff --name-only "$SOURCE_SHA" HEAD)" = ".github/workflows/lumen-test-ipk.yml"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: webOS SDK cache
+        id: sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WEBOS_SDK }}
+          key: webos-sdk-${{ env.SDK_RELEASE }}
+      - name: Download pinned webOS SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$(dirname "$WEBOS_SDK")"
+          curl --retry 3 -fsSL "https://github.com/openlgtv/buildroot-nc4/releases/download/$SDK_RELEASE/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz" | tar -xz -C "$(dirname "$WEBOS_SDK")"
+          "$WEBOS_SDK/relocate-sdk.sh"
+      - name: ARM build and packaging
+        run: sh tools/build_native.sh
+      - name: Check packages and write checksums
+        run: |
+          set -euo pipefail
+          cd "$LUMEN_BUILD_DIR"
+          files=(com.samrenfrew.lumen.native_3.2.0_arm.ipk com.samrenfrew.lumen.native.overlay_3.2.0_arm.ipk)
+          for ipk in "${files[@]}"; do
+            test -s "$ipk"
+            ar t "$ipk"
+            unpack="$(mktemp -d)"
+            ar p "$ipk" data.tar.gz | tar -xz -C "$unpack"
+            payload="$(find "$unpack" -type f \( -name lumen -o -name lumen-overlay \) -print -quit)"
+            test -n "$payload"
+            file "$payload" | tee /dev/stderr | grep -F 'ELF 32-bit LSB'
+            readelf -h "$payload" | grep -E 'Machine:[[:space:]]+ARM'
+            grep -Fq 'chromium-browser-chrome-dark.png' "$(find "$unpack" -name catalog.tsv -print -quit)"
+            test -n "$(find "$unpack" -name chromium-browser-chrome-dark.png -print -quit)"
+          done
+          sha256sum "${files[@]}" | tee SHA256SUMS.txt
+          printf '%s\n' "$SOURCE_SHA" > SOURCE_COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumen-3.2.0-f069643-arm
+          path: test-ipks/
+          if-no-files-found: error
+          retention-days: 14
