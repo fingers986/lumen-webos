@@ -25,7 +25,10 @@ const BAR_TILES_TOP: f32 = 846.0;
 const FIRST_GRID_TOP: f32 = 1060.0;
 const GRID_ROW_STEP: f32 = 257.0;
 const GRID_TOP: f32 = 76.0;
-const GRID_BOTTOM: f32 = 780.0;
+const LIVE_BOTTOM: f32 = 780.0;
+const GRID_START_SHIFT: f32 = BAR_TILES_TOP - GRID_TOP;
+const GRID_TOP_ROOM: f32 = 28.0;
+const GRID_BOTTOM_ROOM: f32 = 30.0;
 const BAR_X: f32 = 85.0;
 const BAR_ABOVE_TILES: f32 = 40.0;
 const BAR_W: f32 = 1750.0;
@@ -434,12 +437,20 @@ pub fn row_top(row: usize) -> f32 {
     }
 }
 
-pub fn lower_shift(row: usize) -> f32 {
+fn grid_shift_bounds(row: usize) -> (f32, f32) {
     if row == 0 {
-        0.0
-    } else {
-        (BAR_TILES_TOP - GRID_TOP).max(row_top(row) - GRID_BOTTOM)
+        return (0.0, 0.0);
     }
+    let top = row_top(row) - GRID_START_SHIFT + GRID_DROP;
+    let bottom = top + GRID_LABEL_BELOW;
+    let down = ((bottom + GRID_BOTTOM_ROOM - DESIGN_H) / GRID_ROW_STEP).ceil().max(0.0);
+    let up_limit = ((top - GRID_TOP_ROOM) / GRID_ROW_STEP).floor().max(0.0);
+    (GRID_START_SHIFT + down * GRID_ROW_STEP, GRID_START_SHIFT + up_limit * GRID_ROW_STEP)
+}
+
+fn reveal_grid_row(row: usize, shift: f32) -> f32 {
+    let (min, max) = grid_shift_bounds(row);
+    shift.clamp(min, max)
 }
 
 fn tile_left(col: usize) -> f32 {
@@ -870,15 +881,16 @@ impl Home {
     }
 
     fn live_shift(&self) -> f32 {
-        (BAR_TILES_TOP - GRID_TOP).max(self.live_top() - GRID_BOTTOM + LIVE_BELOW)
+        GRID_START_SHIFT.max(self.live_top() - LIVE_BOTTOM + LIVE_BELOW)
     }
 
-    fn shift_for(&self, row: usize) -> f32 {
+    fn shift_for(&self, row: usize, previous: f32) -> f32 {
         if self.in_live {
-            self.live_shift()
-        } else {
-            lower_shift(row)
+            return self.live_shift();
         }
+        // Return from Live TV to a whole app row, not to its separate scroll position.
+        let last = grid_shift_bounds(self.row_count() - 1).0;
+        reveal_grid_row(row, previous.min(last))
     }
 
     fn settle(&mut self, _now: u32) {
@@ -889,7 +901,7 @@ impl Home {
             tile.motion = TileMotion::still(if shown && at == self.focus { 1.0 } else { 0.0 });
         }
         let (row, col) = self.place_of(self.focus);
-        self.shift.set(if lower { self.shift_for(row) } else { 0.0 });
+        self.shift.set(if lower { self.shift_for(row, self.shift.to_value()) } else { 0.0 });
         let live_shown = self.live_focused();
         for (at, live) in self.live.iter_mut().enumerate() {
             live.tile.focus.set(if live_shown && at == self.live_at { 1.0 } else { 0.0 });
@@ -975,7 +987,7 @@ impl Home {
         self.live_offset.go(offset, self.ms(look.scroll_ms), &EASE_SCROLL, now);
         let lower = self.lower();
         let row = self.place_of(self.focus).0;
-        let shift = if lower { self.shift_for(row) } else { 0.0 };
+        let shift = if lower { self.shift_for(row, was_shift) } else { 0.0 };
         self.animate_viewport(look, shift, was_lower, was_shift, now);
         self.animate_panel(now);
     }
@@ -991,7 +1003,7 @@ impl Home {
         if !self.resting_zone() {
             return false;
         }
-        let mut stops: Vec<f32> = (0..self.row_count()).map(lower_shift).collect();
+        let mut stops: Vec<f32> = (0..self.row_count()).map(|row| grid_shift_bounds(row).0).collect();
         if !self.live.is_empty() {
             stops.push(self.live_shift());
         }
@@ -1107,7 +1119,7 @@ impl Home {
     fn open_menu(&mut self, from_folder: bool) {
         let anchor = (!from_folder).then(|| {
             let (row, col) = self.place_of(self.focus);
-            let shift = if row == 0 { 0.0 } else { lower_shift(row) };
+            let shift = self.shift_for(row, self.shift.to_value());
             let top = row_top(row) - shift + if row > 0 { GRID_DROP } else { 0.0 } - MOVING_RISE;
             (tile_centre(col), top - TILE_H * (LIFT_MOVING - 1.0) / 2.0, top + TILE_H * (1.0 + (LIFT_MOVING - 1.0) / 2.0))
         });
@@ -2369,7 +2381,8 @@ impl Home {
         for at in 0..self.tiles.len() {
             let row = self.place_of(at).0;
             let top = row_top(row) + self.row_offset(row, now);
-            let seen = idle < 1.0 && top - 80.0 <= DESIGN_H && top + TILE_H + 80.0 >= 0.0;
+            // The next row's shadow must not peek in if its tile is outside the grid view.
+            let seen = idle < 1.0 && top < DESIGN_H && top + TILE_H + 80.0 >= 0.0;
             pictures.push(if seen {
                 let tile = &mut self.tiles[at];
                 let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
@@ -2429,6 +2442,9 @@ impl Home {
         self.draw_live(d, now);
         let rows = self.row_count();
         for row in (0..rows).rev() {
+            if row > 0 && row_top(row) + self.row_offset(row, now) >= DESIGN_H {
+                continue;
+            }
             if row == 0 && self.sharp.tex != 0 {
                 if let Some((lens, gloss)) = bar {
                     self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES - shift + self.rows_slide(shift, now), veiled, faded_in, now);
@@ -2779,12 +2795,31 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_slides_the_bar_near_the_top_and_scrolls_on_only_past_the_bottom() {
-        assert_eq!(lower_shift(0), 0.0);
-        assert_eq!(lower_shift(1), 770.0);
-        assert_eq!(lower_shift(2), 770.0);
-        assert_eq!(lower_shift(3), row_top(3) - GRID_BOTTOM);
-        assert!(lower_shift(4) > lower_shift(3));
+    fn dpad_keeps_the_grid_still_when_the_target_row_is_already_fully_visible() {
+        let dock = 0.0;
+        let grid = GRID_START_SHIFT;
+        let next = GRID_START_SHIFT + GRID_ROW_STEP;
+        assert_eq!(reveal_grid_row(0, grid), dock);
+        assert_eq!(reveal_grid_row(1, dock), grid);
+        assert_eq!(reveal_grid_row(2, grid), grid);
+        assert_eq!(reveal_grid_row(3, grid), grid); // Fourth row when the Dock is counted.
+        assert_eq!(reveal_grid_row(4, grid), next);
+        for row in 1..=4 {
+            assert_eq!(reveal_grid_row(row, next), next);
+        }
+        assert_eq!(reveal_grid_row(2, next + GRID_ROW_STEP), next + GRID_ROW_STEP);
+        assert_eq!(reveal_grid_row(1, next + GRID_ROW_STEP), next);
+    }
+
+    #[test]
+    fn the_grid_stops_keep_the_following_app_row_below_the_screen() {
+        for row in 3..=12 {
+            let shift = grid_shift_bounds(row).0;
+            let visible_top = row_top(row) - shift + GRID_DROP;
+            let following_top = row_top(row + 1) - shift + GRID_DROP;
+            assert!(visible_top + GRID_LABEL_BELOW < DESIGN_H);
+            assert!(following_top >= DESIGN_H);
+        }
     }
 
     #[test]
@@ -3137,9 +3172,9 @@ mod tests {
         home.settle(0);
         let look = crate::look::Look::defaults();
         assert!(home.wheel(1, &look, 20));
-        assert_eq!(home.shift.to_value(), lower_shift(1));
+        assert_eq!(home.shift.to_value(), GRID_START_SHIFT);
         assert!(home.wheel(1, &look, 21));
-        assert_eq!(home.shift.to_value(), lower_shift(3));
+        assert_eq!(home.shift.to_value(), GRID_START_SHIFT + GRID_ROW_STEP);
         assert_eq!((home.focus, home.zone, home.in_live), (0, Zone::Rows, false));
         assert!(home.tiles[0].motion.resting(21));
         assert!(home.wheel(-2, &look, 22));
