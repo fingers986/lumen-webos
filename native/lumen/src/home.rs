@@ -36,7 +36,7 @@ const BAR_BASE_H: f32 = 224.0;
 // Keep the old focused tile's centre and the Dock's bottom edge. The
 // extra height gives the resting tile the same new centre, so hover and
 // D-pad can scale the Dock tile without translating it toward the title.
-const BAR_TILE_RAISE: f32 = LIFT_RISE * LIFT_BAR;
+const BAR_TILE_RAISE: f32 = LEGACY_BAR_FOCUS_RISE * LIFT_BAR;
 // Extend upward by twice the row translation so the glass and tile
 // share a vertical centre while the bottom and title keep their positions.
 const BAR_HEIGHT_ADD: f32 = 2.0 * BAR_TILE_RAISE;
@@ -46,7 +46,7 @@ const BAR_RADIUS: f32 = 74.0;
 const GRID_DROP: f32 = 40.0;
 const LIFT_BAR: f32 = 1.12;
 const LIFT_GRID: f32 = 1.14;
-const LIFT_RISE: f32 = 7.5;
+const LEGACY_BAR_FOCUS_RISE: f32 = 7.5;
 const LIFT_MOVING: f32 = 1.06;
 const MOVING_RISE: f32 = 10.0;
 const WOBBLE_MS: f32 = 260.0;
@@ -541,6 +541,10 @@ fn tile_centre(col: usize) -> f32 {
     tile_left(col) + TILE_W / 2.0
 }
 
+fn centred_tile_box((cx, cy): (f32, f32), (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
+    (cx - w / 2.0, cy - h / 2.0, w, h)
+}
+
 fn tile_key(id: &str) -> String {
     format!("tile:{id}")
 }
@@ -804,6 +808,11 @@ impl Home {
         d.glass_backdrop = self.glass;
         d.veil_backdrop = self.veil;
         self.blurs_made_with = strengths;
+    }
+
+    pub(crate) fn glass_wallpaper_fade_at(&self, now: u32) -> Option<(Tex, f32)> {
+        let fade = self.wallpaper_fade.at(now);
+        (self.fading_from.glass.tex != 0 && fade < 1.0).then_some((self.fading_from.glass, fade))
     }
 
     pub fn backdrop_bytes(&self) -> usize {
@@ -2072,8 +2081,12 @@ impl Home {
 
     fn live_tile_box(left: f32, top: f32, lift: f32) -> (f32, f32, f32, f32) {
         let scale = 1.0 + (LIFT_GRID - 1.0) * lift;
-        let (w, h) = (TILE_W * scale, TILE_H * scale);
-        (left + TILE_W / 2.0 - w / 2.0, top + TILE_H / 2.0 - LIFT_RISE * lift * scale - h / 2.0, w, h)
+        centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0), (TILE_W * scale, TILE_H * scale))
+    }
+
+    fn folder_tile_box((x, y): (f32, f32), (sx, sy): (f32, f32), scale: f32, map: impl Fn(f32, f32) -> (f32, f32)) -> (f32, f32, f32, f32) {
+        let centre = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H / 2.0);
+        centred_tile_box(centre, (FOLDER_TILE_W * scale * sx, FOLDER_TILE_H * scale * sy))
     }
 
     fn tile_box(&self, at: usize, now: u32) -> (f32, f32, f32, f32, f32) {
@@ -2082,11 +2095,10 @@ impl Home {
         let left = tile_left(col) + self.pull_x(row, now);
         let top = tile_row_top(row) + self.row_offset(row, now);
         let lifting = self.moving.as_ref().is_some_and(|id| *id == self.tiles[at].app.id);
-        let lift = f;
-        let scale = if lifting { LIFT_MOVING } else { 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * lift };
-        let rise = if lifting { MOVING_RISE } else if row == 0 { 0.0 } else { LIFT_RISE * lift * scale };
-        let (w, h) = (TILE_W * scale, TILE_H * scale);
-        let (x, y, w, h) = self.tiles[at].motion.shape((left + TILE_W / 2.0 - w / 2.0, top + TILE_H / 2.0 - rise - h / 2.0, w, h), now);
+        let scale = if lifting { LIFT_MOVING } else { 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * f };
+        let rise = if lifting { MOVING_RISE } else { 0.0 };
+        let frame = centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0 - rise), (TILE_W * scale, TILE_H * scale));
+        let (x, y, w, h) = self.tiles[at].motion.shape(frame, now);
         (x, y, w, h, f.clamp(0.0, 1.0))
     }
 
@@ -2378,14 +2390,13 @@ impl Home {
         }
     }
 
-    fn draw_top(&mut self, d: &mut Draw, alpha: f32, fade: f32, now: u32) {
+    fn draw_top(&mut self, d: &mut Draw, alpha: f32, now: u32) {
         if alpha <= 0.0 {
             return;
         }
         let focus: Vec<f32> = (0..TOP_ITEMS.len()).map(|at| self.pill_focus(at, now)).collect();
         let shapes: Vec<_> = (0..TOP_ITEMS.len()).map(|at| self.top_shape(at, focus[at], alpha)).collect();
-        let previous = (self.fading_from.glass.tex != 0).then_some((self.fading_from.glass, fade));
-        d.liquid_glass_transition(&shapes, &[], d.look.cc_merge, 3.0, previous);
+        d.liquid_glass_transition(&shapes, &[], d.look.cc_merge, 3.0, self.glass_wallpaper_fade_at(now));
         for (at, (_, text, glyph)) in TOP_ITEMS.iter().enumerate() {
             let f = focus[at];
             let scale = shapes[at].hw / (PILL / 2.0);
@@ -2514,7 +2525,6 @@ impl Home {
             let focus = if Some(i) == selected { 1.0 } else { 0.0 };
             tile.focus.go(focus, focus_ms, &EASE_OUT, now);
             let f = tile.focus.at(now);
-            let lift = f;
             let v = arrivals[i];
             let seen = (v * 1.4).clamp(0.0, 1.0) * alpha;
             if seen <= 0.0 || v <= 0.01 {
@@ -2527,10 +2537,8 @@ impl Home {
                 continue;
             }
             let y = grid_top + (row as f32 - scroll) * FOLDER_ROW_STEP + (1.0 - v) * 40.0;
-            let scale = (1.0 + (LIFT_GRID - 1.0) * lift) * arrive;
-            let (cx, cy) = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H / 2.0 - LIFT_RISE * lift);
-            let (w, h) = (FOLDER_TILE_W * scale * sx, FOLDER_TILE_H * scale * sy);
-            let (bx, by) = (cx - w / 2.0, cy - h / 2.0);
+            let scale = (1.0 + (LIFT_GRID - 1.0) * f) * arrive;
+            let (bx, by, w, h) = Self::folder_tile_box((x, y), (sx, sy), scale, map);
             if self.zone == Zone::Folder {
                 let (top, bottom) = if clipped { (by.max(clip_top), (by + h).min(clip_bottom)) } else { (by, by + h) };
                 if top < bottom {
@@ -2693,7 +2701,7 @@ impl Home {
         if !in_lab {
             self.draw_status(d, status_alpha, clock_alpha + (1.0 - clock_alpha) * asleep, asleep, idle);
         }
-        self.draw_top(d, chrome_alpha, faded_in, now);
+        self.draw_top(d, chrome_alpha, now);
         if in_lab {
             return self.draw_toast(d, now);
         }
@@ -2970,6 +2978,21 @@ mod tests {
 
     fn app(id: &str) -> Shown {
         Shown { id: id.into(), title: id.into(), icon_file: None, glyph: None, color: None, inside: None }
+    }
+
+    #[test]
+    fn control_center_glass_uses_the_home_wallpaper_texture_and_frame_progress() {
+        let mut home = Home::new();
+        let old_blur = Tex { tex: 13, w: 320, h: 180 };
+        let start = 10_000;
+        let half = start + (WALLPAPER_FADE_MS / 2.0) as u32;
+        home.wallpaper_fade = Anim::still(0.0);
+        home.wallpaper_fade.go(1.0, WALLPAPER_FADE_MS, &EASE, start);
+        assert_eq!(home.glass_wallpaper_fade_at(half), None);
+        home.fading_from.glass = old_blur;
+        assert_eq!(home.glass_wallpaper_fade_at(start), Some((old_blur, 0.0)));
+        assert_eq!(home.glass_wallpaper_fade_at(half), Some((old_blur, home.wallpaper_fade.at(half))));
+        assert_eq!(home.glass_wallpaper_fade_at(start + WALLPAPER_FADE_MS as u32), None);
     }
 
     #[test]
@@ -3264,7 +3287,7 @@ mod tests {
     #[test]
     fn dock_expands_upward_and_zoom_keeps_its_clearance_without_shifting_the_tile_centre() {
         let old_bar_bottom = BAR_TILES_TOP - BAR_ABOVE_TILES + BAR_BASE_H;
-        let old_focused_bottom = BAR_TILES_TOP + TILE_H * (1.0 + LIFT_BAR) / 2.0 - LIFT_RISE * LIFT_BAR;
+        let old_focused_bottom = BAR_TILES_TOP + TILE_H * (1.0 + LIFT_BAR) / 2.0 - LEGACY_BAR_FOCUS_RISE * LIFT_BAR;
         for overlay in [false, true] {
             let mut home = hover_home(overlay, 0);
             let bottom = home.dock_bar_y(0) + BAR_H;
@@ -3283,12 +3306,53 @@ mod tests {
                 }
             }
         }
+    }
 
-        let grid = hover_home(false, 6);
-        let (row, _) = grid.place_of(6);
+    #[test]
+    fn home_grid_zoom_keeps_its_centre_but_a_carried_app_still_rises() {
+        let mut grid = hover_home(false, 6);
+        let (row, col) = grid.place_of(6);
+        let base_y = row_top(row) + grid.row_offset(row, 0) + TILE_H / 2.0;
         assert_eq!(tile_row_top(row), row_top(row));
-        let (_, y, _, h, _) = grid.tile_box(6, 0);
-        assert!((y + h / 2.0 - (row_top(row) + grid.row_offset(row, 0) + TILE_H / 2.0 - LIFT_RISE * LIFT_GRID)).abs() < 0.001);
+        for focus in [0.0, 0.5, 1.0] {
+            grid.tiles[6].motion.lift.set(focus);
+            let (x, y, w, h, _) = grid.tile_box(6, 0);
+            assert!((x + w / 2.0 - tile_centre(col)).abs() < 0.001);
+            assert!((y + h / 2.0 - base_y).abs() < 0.001);
+            assert!((h - TILE_H * (1.0 + (LIFT_GRID - 1.0) * focus)).abs() < 0.001);
+        }
+        grid.moving = Some(grid.tiles[6].app.id.clone());
+        let (x, y, w, h, _) = grid.tile_box(6, 0);
+        assert!((x + w / 2.0 - tile_centre(col)).abs() < 0.001);
+        assert!((y + h / 2.0 - (base_y - MOVING_RISE)).abs() < 0.001);
+        assert!((h - TILE_H * LIFT_MOVING).abs() < 0.001);
+    }
+
+    #[test]
+    fn live_tiles_zoom_around_their_centres_including_the_guide_tile() {
+        let (left, top) = (ROWS_EDGE + TILE_W + TILE_GAP, 600.0);
+        for focus in [0.0, 0.5, 1.0] {
+            let (x, y, w, h) = Home::live_tile_box(left, top, focus);
+            assert!((x + w / 2.0 - (left + TILE_W / 2.0)).abs() < 0.001);
+            assert!((y + h / 2.0 - (top + TILE_H / 2.0)).abs() < 0.001);
+            assert!((h - TILE_H * (1.0 + (LIFT_GRID - 1.0) * focus)).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn folder_focus_zoom_keeps_the_centre_even_during_the_reveal_and_scroll_transforms() {
+        let (sx, sy) = (0.75, 0.9);
+        let map = |x, y| (25.0 + x * sx, 30.0 + y * sy);
+        for (row, scroll, arrival) in [(0.0, 0.0, 0.65), (2.0, 1.0, 1.0)] {
+            let origin = (580.0, FOLDER_PANEL_TOP + FOLDER_HEADER_H + (row - scroll) * FOLDER_ROW_STEP + (1.0 - arrival) * 40.0);
+            let centre = map(origin.0 + FOLDER_TILE_W / 2.0, origin.1 + FOLDER_TILE_H / 2.0);
+            for focus in [0.0, 0.5, 1.0] {
+                let scale = arrival * (1.0 + (LIFT_GRID - 1.0) * focus);
+                let (x, y, w, h) = Home::folder_tile_box(origin, (sx, sy), scale, map);
+                assert!((x + w / 2.0 - centre.0).abs() < 0.001);
+                assert!((y + h / 2.0 - centre.1).abs() < 0.001);
+            }
+        }
     }
 
     #[test]

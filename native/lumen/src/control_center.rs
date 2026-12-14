@@ -85,6 +85,9 @@ const MAX_ROWS: usize = 10;
 const FILL_STOPS: [(f32, f32); 3] = [(0.0, 0.36), (0.45, 0.16), (1.0, 0.26)];
 const FILL_UNFOCUSED: f32 = 0.6;
 const FILL_RIM_INSET: f32 = 3.0;
+const ROW_LEFT_INSET: f32 = 20.0;
+const ROW_MARK_GAP: f32 = 14.0;
+const TILE_LABEL_RIGHT_INSET: f32 = 12.0;
 const FILL_RIM_LIGHT: f32 = 0.6;
 const FILL_RIM_DARK_SIDE: f32 = 0.3;
 const FILL_GLOW: (f32, f32) = (16.0, 0.1);
@@ -98,6 +101,7 @@ const GLASS_INK_SHADOW: [Shadow; 1] = [Shadow { drop: 1, blur: 8, strength: 0.35
 const CAPTION_SHADOW: [Shadow; 1] = [Shadow { drop: 2, blur: 10, strength: 0.6 }];
 const NAME: Style = Style { px: 22, weight: "600", spacing_em: 0.0, feature: "", ink: WHITE, shadows: &GLASS_INK_SHADOW };
 const SUB: Style = Style { weight: "400", ..NAME };
+const SIGNAL_TAG: Style = Style { px: 14, weight: "600", ..NAME };
 const NUMBER: Style = Style { weight: "500", ..NAME };
 const CAPTION: Style = Style { shadows: &CAPTION_SHADOW, ..NAME };
 
@@ -235,6 +239,40 @@ fn options(cell: Cell) -> Vec<(String, String)> {
     }
 }
 
+// Only the tile separates the video format from the mode; options keep the
+// canonical name and value from the TV. HDR Effect has no format prefix.
+fn picture_tile_parts(mode: &str) -> (&str, Option<&'static str>) {
+    let full = tvcontrols::picture_label(mode);
+    if let Some(name) = full.strip_prefix("Dolby Vision ") {
+        (name, Some("DV"))
+    } else if let Some(name) = full.strip_prefix("HDR ").filter(|_| mode != "hdrEffect") {
+        (name, Some("HDR"))
+    } else {
+        (full, None)
+    }
+}
+
+fn tile_label_candidate(label: &str, fits: impl FnOnce(&str) -> bool) -> &str {
+    let short = match label {
+        "Cinema Home" => "Cin Home",
+        "Game Optimizer" => "Game",
+        "Expert (bright room)" => "Expert 1",
+        "Expert (dark room)" => "Expert 2",
+        "Personalized" => "Personal",
+        "FILMMAKER" => "Filmmaker",
+        "HDR Effect" => "HDR FX",
+        "Clear Voice" => "Cl. Voice",
+        "AI Sound Pro" => "AI Pro",
+        "Unavailable" => "Locked",
+        _ => return label,
+    };
+    if fits(label) { label } else { short }
+}
+
+fn tile_label_budget(row_width: f32, mark_box: f32) -> f32 {
+    row_width - ROW_LEFT_INSET - mark_box - ROW_MARK_GAP - TILE_LABEL_RIGHT_INSET
+}
+
 fn option_y(at: usize, scale: f32) -> f32 {
     (at as f32 * (OPT_H + OPT_GAP) + OPT_H / 2.0) * scale
 }
@@ -252,6 +290,7 @@ struct Row<'a> {
     mark_box: f32,
     name: &'a str,
     sub: Option<String>,
+    signal_tag: Option<&'static str>,
     ink: [f32; 3],
 }
 
@@ -1175,7 +1214,7 @@ impl ControlCenter {
     }
 
     fn row_inside_with_label_alpha(d: &mut Draw, row: &Row, cx: f32, cy: f32, k: f32, alpha: f32, label_alpha: f32) {
-        let left = -row.width / 2.0 + 20.0;
+        let left = -row.width / 2.0 + ROW_LEFT_INSET;
         let (mx, glyph_alpha) = (cx + (left + row.mark_box / 2.0) * k, if row.ink == GLYPH_INK { GLYPH_ALPHA } else { 1.0 });
         match row.mark {
             Mark::Glyph(path, size) => Self::mark(d, path, size, mx, cy, k, row.ink, glyph_alpha * alpha),
@@ -1184,23 +1223,39 @@ impl ControlCenter {
                 d.inked_picture(picture, mx - s / 2.0, cy - s / 2.0, s, s, [1.0, 1.0, 1.0, GLYPH_ALPHA * alpha]);
             }
         }
-        let tx = cx + (left + row.mark_box + 14.0) * k;
-        let name_baseline = if row.sub.is_some() { -5.2 } else { 8.0 };
-        if let Some(text) = d.text(row.name, &NAME) {
-            text.draw_scaled(d, tx, cy + name_baseline * k, k, label_alpha);
+        if label_alpha <= 0.0 {
+            return;
         }
-        if let Some(text) = row.sub.as_deref().and_then(|sub| d.text(sub, &SUB)) {
-            text.draw_scaled(d, tx, cy + 21.2 * k, k, 0.7 * label_alpha);
+        let tx = cx + (left + row.mark_box + ROW_MARK_GAP) * k;
+        if let Some(sub) = row.sub.as_deref() {
+            let max_w = tile_label_budget(row.width, row.mark_box);
+            if let Some(text) = d.text_fit(row.name, &NAME, max_w) {
+                text.draw_scaled(d, tx, cy - 5.2 * k, k, label_alpha);
+            }
+            if let Some(tag) = row.signal_tag.and_then(|tag| d.text_fit(tag, &SIGNAL_TAG, row.mark_box)) {
+                // Keep the format under the icon instead of stealing width
+                // from either name. The icon stays centered in every mode.
+                tag.draw_scaled(d, mx - tag.advance * k / 2.0, cy + 32.0 * k, k, 0.8 * label_alpha);
+            }
+            let sub = tile_label_candidate(sub, |full| d.text(full, &SUB).is_some_and(|t| t.advance <= max_w));
+            if let Some(text) = d.text_fit(sub, &SUB, max_w) {
+                text.draw_scaled(d, tx, cy + 21.2 * k, k, 0.7 * label_alpha);
+            }
+        } else if let Some(text) = d.text(row.name, &NAME) {
+            text.draw_scaled(d, tx, cy + 8.0 * k, k, label_alpha);
         }
     }
 
     fn tile_row<'a>(&'a self, cell: Cell, values: &'a Controls) -> Row<'a> {
-        let (sub, on) = match cell {
-            Cell::Sound if values.sound_mode_available == Some(false) => ("Unavailable".into(), false),
-            Cell::Sound => (values.sound.as_deref().filter(|_| values.sound_mode_available == Some(true)).map_or("—", tvcontrols::sound_label).into(), false),
-            Cell::Picture => (values.picture.as_deref().map_or("—", tvcontrols::picture_label).into(), false),
-            Cell::Sleep => (values.sleep.as_deref().map_or_else(|| "—".into(), tvcontrols::sleep_label), values.sleep.as_deref().is_some_and(|minutes| minutes != "off")),
-            _ => (clock_label(&self.clock_format).to_string(), self.clock_format != "auto"),
+        let (sub, signal_tag, on) = match cell {
+            Cell::Sound if values.sound_mode_available == Some(false) => ("Unavailable".into(), None, false),
+            Cell::Sound => (values.sound.as_deref().filter(|_| values.sound_mode_available == Some(true)).map_or("—", tvcontrols::sound_label).into(), None, false),
+            Cell::Picture => {
+                let (name, tag) = values.picture.as_deref().map_or(("—", None), picture_tile_parts);
+                (name.to_string(), tag, false)
+            }
+            Cell::Sleep => (values.sleep.as_deref().map_or_else(|| "—".into(), tvcontrols::sleep_label), None, values.sleep.as_deref().is_some_and(|minutes| minutes != "off")),
+            _ => (clock_label(&self.clock_format).to_string(), None, self.clock_format != "auto"),
         };
         Row {
             width: 2.0 * UNIT + GAP,
@@ -1208,6 +1263,7 @@ impl ControlCenter {
             mark_box: 40.0,
             name: cell_label(cell),
             sub: Some(sub),
+            signal_tag,
             ink: if on { ACCENT_ON } else { GLYPH_INK },
         }
     }
@@ -1404,7 +1460,7 @@ impl ControlCenter {
                 self.pointer_hits.add(PointerTarget::Menu(j), [s.cx - s.hw, s.cy - s.hh, 2.0 * s.hw, 2.0 * s.hh], None);
             }
             let k = (s.hh / (OPT_H / 2.0)).min(s.hw / (CONTROLS_W / 2.0));
-            let row = Row { width: CONTROLS_W, mark: Mark::Glyph(list_glyph(cell), 34), mark_box: 34.0, name: label, sub: None, ink: if *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
+            let row = Row { width: CONTROLS_W, mark: Mark::Glyph(list_glyph(cell), 34), mark_box: 34.0, name: label, sub: None, signal_tag: None, ink: if *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
             Self::row_inside(d, &row, s.cx, s.cy, k, a);
         }
     }
@@ -1453,7 +1509,7 @@ impl ControlCenter {
             }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
             let icon = Self::input_icon(d, &input.icon);
-            let row = Row { width: INPUTS_W, mark: Mark::Picture(icon), mark_box: 40.0, name: &input.label, sub: None, ink: GLYPH_INK };
+            let row = Row { width: INPUTS_W, mark: Mark::Picture(icon), mark_box: 40.0, name: &input.label, sub: None, signal_tag: None, ink: GLYPH_INK };
             Self::row_inside(d, &row, cx, cy, k, seen * ink);
         }
     }
@@ -1603,6 +1659,22 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_tiles_shorten_labels_without_renaming_menu_choices() {
+        assert_eq!(picture_tile_parts("dolbyHdrCinemaBright"), ("Cinema Home", Some("DV")));
+        assert_eq!(picture_tile_parts("hdrCinemaBright"), ("Cinema Home", Some("HDR")));
+        assert_eq!(picture_tile_parts("hdrEffect"), ("HDR Effect", None));
+        assert_eq!(picture_tile_parts("cinema"), ("Cinema", None));
+        assert_eq!(picture_tile_parts("New mode"), ("New mode", None));
+        assert_eq!(tvcontrols::picture_label("dolbyHdrCinemaBright"), "Dolby Vision Cinema Home");
+        assert_eq!(tvcontrols::picture_label("hdrCinemaBright"), "HDR Cinema Home");
+        assert_eq!(tile_label_candidate("Cinema Home", |_| true), "Cinema Home");
+        assert_eq!(tile_label_candidate("Cinema Home", |_| false), "Cin Home");
+        assert_ne!(tile_label_candidate("Expert (bright room)", |_| false), tile_label_candidate("Expert (dark room)", |_| false));
+        assert_eq!(tile_label_candidate("A new TV-specific mode", |_| false), "A new TV-specific mode");
+        assert_eq!(tile_label_budget(2.0 * UNIT + GAP, 40.0), 112.0);
+    }
 
     #[test]
     fn a_disabled_sound_mode_cannot_open_or_apply_a_choice_in_either_controls_panel() {

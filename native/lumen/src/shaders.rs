@@ -278,6 +278,8 @@ void main() { gl_FragColor = vec4(u_ink.rgb, 1.0) * texture2D(u_tex, (v_px - u_b
 "#;
 
 pub const GLASS_FRAGMENT: &str = r#"uniform sampler2D u_glass;
+uniform sampler2D u_prev_glass;
+uniform float u_wall_fade;
 uniform float u_shadow_strength;
 uniform vec4 u_box;
 uniform vec4 u_look;
@@ -290,7 +292,11 @@ uniform vec2 u_side;
 uniform vec2 u_depth;
 uniform vec4 u_glass_uv;
 vec3 glass_sample(vec2 uv) {
-  return texture2D(u_glass, uv * u_glass_uv.xy + u_glass_uv.zw).rgb;
+  vec2 at = uv * u_glass_uv.xy + u_glass_uv.zw;
+  if (u_wall_fade <= 0.0) return texture2D(u_prev_glass, at).rgb;
+  vec3 current = texture2D(u_glass, at).rgb;
+  if (u_wall_fade >= 1.0) return current;
+  return mix(texture2D(u_prev_glass, at).rgb, current, u_wall_fade);
 }
 void main() {
   vec2 hs = u_box.zw * 0.5;

@@ -58,8 +58,8 @@ const GRID_GAP: f32 = 40.0;
 const GRID_STEP: f32 = TILE_H + 22.0 + 18.0 * 2.4 + GRID_GAP;
 const GRID_END_ROOM: f32 = 30.0;
 const LIFT: f32 = 1.14;
-const LIFT_RISE: f32 = 7.5;
 const LIFTED: f32 = 1.2;
+const MOVING_RISE: f32 = 6.0;
 const LIFT_ROOM: f32 = 22.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_LIFT: [f32; 3] = [26.0, 40.0, 0.46];
@@ -73,7 +73,8 @@ const WP_THUMB_W: f32 = 360.0;
 const WP_THUMB_H: f32 = 203.0;
 const WP_COL_STEP: f32 = 360.0 + 66.67;
 const WP_ROW_STEP: f32 = 203.0 + 70.0;
-const WP_ROW_END: f32 = WP_THUMB_H + 14.0 + 22.0 * 1.2;
+const WP_TITLE_GAP: f32 = 14.0;
+const WP_ROW_END: f32 = WP_THUMB_H + WP_TITLE_GAP + 22.0 * 1.2;
 const WP_GRID_MS: u32 = 250;
 const KEY_W: f32 = 72.0;
 const KEY_H: f32 = 64.0;
@@ -273,6 +274,20 @@ pub struct SettingsScreen {
     thumbs: Thumbs,
     drop_tiles: bool,
     reduce_motion: bool,
+}
+
+fn scaled_tile_box((x, y): (f32, f32), (width, height): (f32, f32), scale: f32) -> (f32, f32, f32, f32) {
+    let (w, h) = (width * scale, height * scale);
+    (x + width / 2.0 - w / 2.0, y + height / 2.0 - h / 2.0, w, h)
+}
+
+fn grid_tile_box(x: f32, y: f32, focus: f32, moving: bool) -> (f32, f32, f32, f32) {
+    let (scale, rise) = if moving { (LIFTED, MOVING_RISE) } else { (1.0 + (LIFT - 1.0) * focus, 0.0) };
+    scaled_tile_box((x, y - rise), (TILE_W, TILE_H), scale)
+}
+
+fn wallpaper_tile_box(x: f32, y: f32, focus: f32) -> (f32, f32, f32, f32) {
+    scaled_tile_box((x, y), (WP_THUMB_W, WP_THUMB_H), 1.0 + 0.1 * focus)
 }
 
 fn baseline(top: f32, line: f32, px: f32) -> f32 {
@@ -1877,9 +1892,7 @@ impl SettingsScreen {
             let tile_alpha = alpha * if !self.reordering && !checked { 0.75 } else { 1.0 };
             let is_lifted = lifted == Some(i);
             let lift = if self.static_grid_focus { 0.0 } else { f };
-            let (scale, rise) = if is_lifted { (LIFTED, 6.0) } else { (1.0 + (LIFT - 1.0) * lift, LIFT_RISE * lift) };
-            let (w, h) = (TILE_W * scale, TILE_H * scale);
-            let (bx, by) = (x + TILE_W / 2.0 - w / 2.0, y + TILE_H / 2.0 - rise - h / 2.0);
+            let (bx, by, w, h) = grid_tile_box(x, y, lift, is_lifted);
             if alpha > 0.05 {
                 self.pointer_hits.add(PointerTarget::Grid(i), [bx, by, w, h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
             }
@@ -2008,8 +2021,7 @@ impl SettingsScreen {
             }
             let f = self.lift_of(i, now);
             let scale = 1.0 + 0.1 * f;
-            let (w, h) = (WP_THUMB_W * scale, WP_THUMB_H * scale);
-            let (tx, ty) = (x + WP_THUMB_W / 2.0 - w / 2.0, y + WP_THUMB_H / 2.0 - 6.0 * f - h / 2.0);
+            let (tx, ty, w, h) = wallpaper_tile_box(x, y, f);
             if alpha > 0.05 {
                 self.pointer_hits.add(PointerTarget::Wallpaper(i), [tx, ty, w, h], Some([top - 20.0, top + WP_VIEW_H]));
             }
@@ -2045,7 +2057,7 @@ impl SettingsScreen {
             }
             let style = if Some(i) == focused { &WP_TITLE_FOCUS } else { &WP_TITLE };
             let title = self.fit(d, &entry.title, style, WP_THUMB_W);
-            self.write(d, &title, style, x, baseline(y + WP_THUMB_H + 14.0, 22.0 * 1.2, 22.0), alpha);
+            self.write(d, &title, style, x, baseline(y + WP_THUMB_H + WP_TITLE_GAP, 22.0 * 1.2, 22.0), alpha);
         }
         unclip();
     }
@@ -2204,6 +2216,33 @@ mod tests {
         assert_eq!(row_window(30, 29, 1, 1), 30 - LIST_ROWS_IN_VIEW);
         assert_eq!(row_window(5, 4, 0, 1), 0);
         assert_eq!(row_window(30, 2, 2, 0), 2); // Back preserves the parent's viewport.
+    }
+
+    #[test]
+    fn settings_grid_focus_scales_in_place_and_pickup_still_rises() {
+        let (left, top) = (GRID_LEFT, CONTENT_TOP + GRID_PAD);
+        let (cx, cy) = (left + TILE_W / 2.0, top + TILE_H / 2.0);
+        for focus in [0.0, 0.5, 1.0] {
+            let (x, y, w, h) = grid_tile_box(left, top, focus, false);
+            assert!((x + w / 2.0 - cx).abs() < 0.001);
+            assert!((y + h / 2.0 - cy).abs() < 0.001);
+            assert!(y + h < top + TILE_H + 22.0, "the zoom stays clear of the label area");
+        }
+        let (x, y, w, h) = grid_tile_box(left, top, 1.0, true);
+        assert!((x + w / 2.0 - cx).abs() < 0.001);
+        assert!((y + h / 2.0 - (cy - MOVING_RISE)).abs() < 0.001);
+        assert!((h - TILE_H * LIFTED).abs() < 0.001);
+    }
+
+    #[test]
+    fn wallpaper_tiles_zoom_in_place_and_leave_room_before_the_title() {
+        let (left, top) = (GRID_LEFT, CONTENT_TOP);
+        for focus in [0.0, 0.5, 1.0] {
+            let (x, y, w, h) = wallpaper_tile_box(left, top, focus);
+            assert!((x + w / 2.0 - (left + WP_THUMB_W / 2.0)).abs() < 0.001);
+            assert!((y + h / 2.0 - (top + WP_THUMB_H / 2.0)).abs() < 0.001);
+            assert!(top + WP_THUMB_H + WP_TITLE_GAP - (y + h) > 3.0);
+        }
     }
 
     #[test]
