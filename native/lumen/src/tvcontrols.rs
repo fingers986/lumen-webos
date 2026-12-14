@@ -67,10 +67,22 @@ pub fn picture_label(mode: &str) -> &str {
         "filmMaker" => "FILMMAKER",
         "expert1" => "Expert (bright room)",
         "expert2" => "Expert (dark room)",
+        "personalized" => "Personalized",
         "hdrEffect" => "HDR Effect",
+        "hdrPersonalized" => "HDR Personalized",
+        "hdrVivid" => "HDR Vivid",
         "hdrStandard" => "HDR Standard",
+        "hdrEco" => "HDR Eco",
+        "hdrCinemaBright" => "HDR Cinema Home",
         "hdrCinema" => "HDR Cinema",
-        "hdrGame" => "HDR Game",
+        "hdrGame" => "HDR Game Optimizer",
+        "hdrFilmMaker" => "HDR FILMMAKER",
+        "dolbyHdrPersonalized" => "Dolby Vision Personalized",
+        "dolbyHdrVivid" => "Dolby Vision Vivid",
+        "dolbyHdrStandard" => "Dolby Vision Standard",
+        "dolbyHdrCinemaBright" => "Dolby Vision Cinema Home",
+        "dolbyHdrCinema" => "Dolby Vision Cinema",
+        "dolbyHdrGame" => "Dolby Vision Game Optimizer",
         other => other,
     }
 }
@@ -291,10 +303,6 @@ fn set(key: &str, value: &str, then: impl FnOnce(Result<(), String>) + Send + 's
     } else {
         then(Ok(()));
     }
-}
-
-pub fn set_picture_mode(mode: &str, then: impl FnOnce(Result<(), String>) + Send + 'static) {
-    set("pictureMode", mode, then);
 }
 
 pub fn set_sound_mode(mode: &str, then: impl FnOnce(Result<(), String>) + Send + 'static) {

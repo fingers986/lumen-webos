@@ -22,4 +22,6 @@ jobs:
           cargo test --locked control_center::tests:: -- --test-threads=1
           cargo test --locked tvcontrols::tests:: -- --test-threads=1
           cargo test --locked control_cache::tests:: -- --test-threads=1
-          cargo test --locked root::tests::lg_quick_settings_uses_the_system_ui_launcher
+          cargo test --locked root::tests:: -- --test-threads=1
+          cargo test --locked remote_holds_for_lifting_and_opening_the_menu_both_fire_at_300ms
+          cargo test --locked hold_context_target_distinguishes_reordering_from_a_focused_folder_app

@@ -2,10 +2,10 @@ use crate::anim::{Anim, Spring, EASE};
 use crate::liquid::Bead;
 use crate::look::Look;
 use crate::draw::{decoded, Draw, Glass, Shape, Style};
-use crate::gfx::{Tex, DESIGN_W};
+use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{pill_left, Key};
 use crate::inputs::{self, Input};
-use crate::root::{PICTURE_MODES, SOUND_MODES};
+use crate::root::{self, PictureChoices, PictureSignal, PICTURE_MODES, SOUND_MODES};
 use crate::text::Shadow;
 use crate::tvcontrols::{self, Controls};
 use serde_json::{json, Value};
@@ -234,9 +234,11 @@ fn options(cell: Cell) -> Vec<(String, String)> {
     }
 }
 
-fn option_y(at: usize) -> f32 {
-    at as f32 * (OPT_H + OPT_GAP) + OPT_H / 2.0
+fn option_y(at: usize, scale: f32) -> f32 {
+    (at as f32 * (OPT_H + OPT_GAP) + OPT_H / 2.0) * scale
 }
+
+type PictureRequest = Arc<Mutex<Option<Result<PictureChoices, String>>>>;
 
 enum Mark {
     Glyph(&'static str, i32),
@@ -254,6 +256,9 @@ struct Row<'a> {
 
 struct Menu {
     cell: Cell,
+    options: Vec<(String, String)>,
+    picture_signal: Option<PictureSignal>,
+    option_scale: f32,
     index: usize,
     chosen: usize,
     beads: Vec<Bead>,
@@ -377,6 +382,7 @@ pub struct ControlCenter {
     pointer_bounds: crate::pointer::Bounds,
     sound_mode_check_at: Option<u32>,
     open_pending: Option<(u32, f32)>,
+    picture_request: Option<PictureRequest>,
     kind: Kind,
     grid: Grid,
     corner: (f32, f32),
@@ -453,6 +459,7 @@ impl ControlCenter {
             pointer_bounds: crate::pointer::Bounds::default(),
             sound_mode_check_at: None,
             open_pending: None,
+            picture_request: None,
             kind,
             grid: GRID,
             corner: (RIGHT_EDGE, PANEL_TOP),
@@ -604,6 +611,7 @@ impl ControlCenter {
         }
         let changed = self.focused_bead() != before;
         if changed {
+            self.picture_request = None;
             self.lift_focused(before, now);
         }
         changed
@@ -718,11 +726,21 @@ impl ControlCenter {
     }
 
     fn controls_key(&mut self, key: Key, now: u32, values: &Controls) -> Outcome {
+        if self.picture_request.is_some() {
+            match key {
+                Key::Ok => return Outcome::Stay,
+                Key::Back => {
+                    self.picture_request = None;
+                    return Outcome::Stay;
+                }
+                _ => self.picture_request = None,
+            }
+        }
         if self.menu.as_ref().is_some_and(|m| m.ends_at.is_some()) {
             return Outcome::Stay;
         }
         if let Some(menu) = self.menu.as_mut() {
-            let count = options(menu.cell).len();
+            let count = menu.options.len();
             return match key {
                 Key::Back => self.close_menu(false, now),
                 Key::Ok => self.close_menu(true, now),
@@ -783,6 +801,10 @@ impl ControlCenter {
     }
 
     fn press(&mut self, cell: Cell, now: u32) -> Outcome {
+        if cell == Cell::Picture && cfg!(feature = "webos") {
+            self.request_picture_menu();
+            return Outcome::Stay;
+        }
         let values = tvcontrols::values();
         if !Self::value_ready(cell, &values) {
             return Outcome::Stay;
@@ -840,11 +862,59 @@ impl ControlCenter {
         }
     }
 
+    fn request_picture_menu(&mut self) {
+        if self.picture_request.is_some() {
+            return;
+        }
+        let result = Arc::new(Mutex::new(None));
+        self.picture_request = Some(Arc::clone(&result));
+        root::picture_choices(move |reply| {
+            if let Ok(mut result) = result.lock() {
+                *result = Some(reply);
+            }
+            crate::wake();
+        });
+    }
+
+    fn reveal_picture_menu(&mut self, now: u32) {
+        let result = self.picture_request.as_ref().and_then(|slot| slot.lock().ok().and_then(|mut reply| reply.take()));
+        let Some(result) = result else { return };
+        self.picture_request = None;
+        if self.closing || self.menu.is_some() || cell_at(self.grid, self.row, self.x).0 != Cell::Picture {
+            return;
+        }
+        match result {
+            Ok(choices) => self.open_picture_menu(choices, now),
+            Err(why) => crate::toast(why, true),
+        }
+    }
+
+    fn open_picture_menu(&mut self, choices: PictureChoices, now: u32) {
+        let list = choices.modes.into_iter().map(|mode| {
+            let label = tvcontrols::picture_label(&mode).to_string();
+            (mode, label)
+        }).collect();
+        tvcontrols::patch(|c| c.picture = Some(choices.current.clone()));
+        self.show_menu(Cell::Picture, list, &choices.current, Some(choices.signal), now);
+    }
+
     fn open_menu(&mut self, cell: Cell, now: u32) {
+        let current = self.chosen(cell, &tvcontrols::values());
+        self.show_menu(cell, options(cell), &current, None, now);
+    }
+
+    fn show_menu(&mut self, cell: Cell, list: Vec<(String, String)>, chosen_value: &str, picture_signal: Option<PictureSignal>, now: u32) {
         let l = self.look.clone();
-        let list = options(cell);
         let n = list.len();
-        let chosen_value = self.chosen(cell, &tvcontrols::values());
+        if n == 0 {
+            return;
+        }
+        let option_scale = if picture_signal.is_some() {
+            // A TV may expose more modes than the old fixed list. Keep all
+            // offered rows (and their hit areas) inside the panel.
+            let available = DESIGN_H - self.corner.1 - 28.0;
+            (available / (n as f32 * (OPT_H + OPT_GAP) * FOCUS_LIFT)).min(1.0)
+        } else { 1.0 };
         let chosen = list.iter().position(|o| o.0 == chosen_value).unwrap_or(0);
         let (x, y, w, h) = cell_box(self.grid, cell);
         let home = [x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0];
@@ -867,7 +937,7 @@ impl ControlCenter {
         }
         let far = chosen.max(n - 1 - chosen).max(1) as f32;
         let list_ms = l.cc_menu_ms * (n as f32 / 4.0).sqrt();
-        let target = [CONTROLS_W / 2.0, option_y(chosen), CONTROLS_W / 2.0, OPT_H / 2.0];
+        let target = [CONTROLS_W / 2.0, option_y(chosen, option_scale), CONTROLS_W / 2.0, OPT_H * option_scale / 2.0];
         for (s, to) in tile.iter_mut().zip(target) {
             s.to_after(60.0, to, l.cc_menu_ms, l.cc_menu_bounce, now);
         }
@@ -883,16 +953,15 @@ impl ControlCenter {
         let mut ink = Spring::still(0.0);
         ink.to_after(140.0 + l.cc_menu_stagger * 2.0, 1.0, 220.0, 0.0, now);
         let beads = (0..n).map(|i| Bead::still(if i == chosen { 1.0 } else { 0.0 })).collect();
-        self.menu = Some(Menu { cell, index: chosen, chosen, beads, arrive, tile, home, ink, tile_ink, recede, return_focus: None, ends_at: None });
+        self.menu = Some(Menu { cell, options: list, picture_signal, option_scale, index: chosen, chosen, beads, arrive, tile, home, ink, tile_ink, recede, return_focus: None, ends_at: None });
     }
 
     fn close_menu(&mut self, pick: bool, now: u32) -> Outcome {
-        let Some((cell, index)) = self.menu.as_ref().filter(|m| m.ends_at.is_none()).map(|m| (m.cell, m.index)) else { return Outcome::Stay };
-        let list = options(cell);
-        let outcome = match list.get(index) {
-            Some((value, _)) if pick => self.apply(cell, value),
-            _ => Outcome::Stay,
-        };
+        let Some(menu) = self.menu.as_ref().filter(|m| m.ends_at.is_none()) else { return Outcome::Stay };
+        let (cell, index) = (menu.cell, menu.index);
+        let selection = if pick { menu.options.get(index).map(|(value, _)| value.clone()) } else { None };
+        let signal = menu.picture_signal.clone();
+        let outcome = selection.map_or(Outcome::Stay, |value| self.apply(cell, &value, signal));
         let l = self.look.clone();
         let parent = cell_index(self.grid, cell);
         // The menu option and the tile that opened the menu have separate
@@ -935,7 +1004,7 @@ impl ControlCenter {
         outcome
     }
 
-    fn apply(&mut self, cell: Cell, value: &str) -> Outcome {
+    fn apply(&mut self, cell: Cell, value: &str, picture_signal: Option<PictureSignal>) -> Outcome {
         let values = tvcontrols::values();
         if !Self::value_ready(cell, &values) || value == self.chosen(cell, &values) {
             return Outcome::Stay;
@@ -956,15 +1025,28 @@ impl ControlCenter {
                 Outcome::Stay
             }
             Cell::Picture => {
-                let before = values.picture;
-                tvcontrols::patch(|c| c.picture = Some(value.clone()));
-                tvcontrols::invalidate_backlight(generation);
-                tvcontrols::set_picture_mode(&value, move |done| {
-                    if done.is_err() && tvcontrols::patch_for(generation, |c| c.picture = before) {
-                        toast_later("Couldn't change the picture mode");
-                    }
-                    tvcontrols::read_backlight_for(generation);
-                });
+                if !cfg!(feature = "webos") {
+                    tvcontrols::patch(|c| c.picture = Some(value));
+                } else if let Some(signal) = picture_signal {
+                    root::set_picture_choice(signal, value, move |done| {
+                        if tvcontrols::generation() != generation {
+                            return;
+                        }
+                        if let Err(why) = done {
+                            crate::toast(why, true);
+                        }
+                        // A signal change can happen while the list is up.
+                        // Show the actual readback, never the rejected selection.
+                        root::get_setting("pictureMode", move |read| {
+                            if let Ok(current) = read {
+                                if !current.is_empty() && tvcontrols::patch_for(generation, |c| c.picture = Some(current)) {
+                                    tvcontrols::invalidate_backlight(generation);
+                                    tvcontrols::read_backlight_for(generation);
+                                }
+                            }
+                        });
+                    });
+                }
                 Outcome::Stay
             }
             Cell::Sleep => {
@@ -1011,6 +1093,7 @@ impl ControlCenter {
         }
         self.look = look.clone();
         self.closing = true;
+        self.picture_request = None;
         if self.open_pending.take().is_some() {
             self.shown.set(0.0);
             self.drawn_at_rest = true;
@@ -1239,7 +1322,7 @@ impl ControlCenter {
     fn draw_list(&mut self, d: &mut Draw, left: f32, top: f32, place: &Place, shown: f32, values: &Controls, now: u32) {
         let Some(menu) = self.menu.as_ref() else { return };
         let cell = menu.cell;
-        let list = options(cell);
+        let list = &menu.options;
         let chosen_value = self.chosen(cell, values);
         let tile = menu.tile.map(|s| s.at(now));
         let rects: Vec<(f32, f32, f32, f32, f32)> = (0..list.len())
@@ -1249,7 +1332,7 @@ impl ControlCenter {
                 }
                 let v = menu.arrive[j].at(now);
                 let lerp = |a: f32, b: f32| a + (b - a) * v;
-                (tile[0] + (CONTROLS_W / 2.0 - tile[0]) * v.clamp(0.0, 1.0), lerp(tile[1], option_y(j)), lerp(tile[2], CONTROLS_W / 2.0).max(0.0), lerp(tile[3], OPT_H / 2.0).max(0.0), (v * 6.0).clamp(0.0, 1.0))
+                (tile[0] + (CONTROLS_W / 2.0 - tile[0]) * v.clamp(0.0, 1.0), lerp(tile[1], option_y(j, menu.option_scale)), lerp(tile[2], CONTROLS_W / 2.0).max(0.0), lerp(tile[3], OPT_H * menu.option_scale / 2.0).max(0.0), (v * 6.0).clamp(0.0, 1.0))
             })
             .collect();
         let shapes: Vec<Shape> = rects
@@ -1374,6 +1457,7 @@ impl ControlCenter {
             self.look = d.look.clone();
         }
         self.settle(now);
+        self.reveal_picture_menu(now);
         match self.kind {
             Kind::Controls => self.draw_controls(d, now),
             Kind::Inputs(_) => self.draw_inputs(d, now),
@@ -1405,7 +1489,7 @@ impl ControlCenter {
             Kind::Controls => {
                 let focused = match &self.menu {
                     Some(menu) => {
-                        let label = options(menu.cell).get(menu.index).map(|o| o.1.clone()).unwrap_or_default();
+                        let label = menu.options.get(menu.index).map(|o| o.1.clone()).unwrap_or_default();
                         json!({"part": "option", "label": label, "index": menu.index, "in": cell_label(menu.cell)})
                     }
                     None => json!({"part": "control", "label": cell_label(cell_at(self.grid, self.row, self.x).0), "row": self.row}),
@@ -1490,10 +1574,53 @@ mod tests {
             assert!(panel.pointer_hit(45.0, 45.0).is_none());
             assert_eq!(panel.react(Key::Ok, 0), Outcome::Stay);
             assert!(panel.menu.is_none());
-            assert_eq!(panel.apply(Cell::Sound, "music"), Outcome::Stay);
+            assert_eq!(panel.apply(Cell::Sound, "music", None), Outcome::Stay);
             assert_eq!(tvcontrols::values().sound, previous.sound);
         }
         tvcontrols::patch(|values| *values = previous);
+    }
+
+    #[test]
+    fn picture_popup_uses_only_the_received_modes_and_starts_on_the_live_mode() {
+        let before = tvcontrols::values();
+        for grid in [GRID, QUICK_GRID] {
+            for (range, list) in [
+                ("sdr", ["vivid", "normal"]),
+                ("hdr", ["hdrVivid", "hdrCinema"]),
+                ("dolbyHdr", ["dolbyHdrVivid", "dolbyHdrCinema"]),
+            ] {
+                let mut p = panel();
+                p.grid = grid;
+                p.go_to(0, 2);
+                p.picture_request = Some(Arc::new(Mutex::new(Some(Ok(PictureChoices {
+                    signal: PictureSignal { input: "default".into(), range: range.into() },
+                    current: list[1].into(),
+                    modes: list.iter().map(|v| v.to_string()).collect(),
+                })))));
+                p.reveal_picture_menu(1000);
+                let menu = p.menu.as_ref().unwrap();
+                assert_eq!(menu.options.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(), list);
+                assert_eq!(menu.index, 1);
+                assert_eq!(tvcontrols::values().picture.as_deref(), Some(list[1]));
+            }
+        }
+        tvcontrols::patch(|values| *values = before);
+    }
+
+    #[test]
+    fn leaving_picture_before_readback_does_not_open_a_menu_later() {
+        let mut p = panel();
+        p.go_to(0, 2);
+        let slot = Arc::new(Mutex::new(None));
+        p.picture_request = Some(Arc::clone(&slot));
+        p.react(Key::Down, 100);
+        *slot.lock().unwrap() = Some(Ok(PictureChoices {
+            signal: PictureSignal { input: "default".into(), range: "hdr".into() },
+            current: "hdrCinema".into(), modes: vec!["hdrCinema".into()],
+        }));
+        p.reveal_picture_menu(300);
+        assert!(p.menu.is_none());
+        assert_eq!(p.row, 1);
     }
 
     #[test]
