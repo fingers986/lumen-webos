@@ -394,6 +394,10 @@ impl Draw {
     }
 
     pub fn liquid_glass(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32) {
+        self.liquid_glass_transition(shapes, drops, merge, list_merge, None);
+    }
+
+    pub fn liquid_glass_transition(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32, previous: Option<(Tex, f32)>) {
         let shown: Vec<&Shape> = shapes.iter().filter(|s| s.alpha > 0.004 && s.hw > 0.5 && s.hh > 0.5).take(shaders::LIQUID_SHAPES).collect();
         if shown.is_empty() {
             return;
@@ -424,6 +428,9 @@ impl Draw {
         }
         let p = &self.p.liquid;
         p.bind(0, c"u_glass", self.glass_backdrop.tex);
+        let (previous, fade) = previous.unwrap_or((self.glass_backdrop, 1.0));
+        p.bind(1, c"u_prev_glass", previous.tex);
+        p.set1(c"u_wall_fade", fade);
         p.set4v(c"u_box", &boxes);
         p.set4v(c"u_drop", &drop);
         p.set4v(c"u_kind", &kind);
@@ -457,6 +464,33 @@ impl Draw {
         let picture = self.gfx.upload_rgba(&line.rgba, line.w, line.h);
         self.keep(key, picture);
         picture
+    }
+
+    pub fn wallpaper_mix(&self, [wall, veil]: [Tex; 2], [old_wall, old_veil]: [Tex; 2], fade: f32, veiled: f32) {
+        let p = &self.p.backdrop;
+        p.bind(0, c"u_wall", wall.tex);
+        p.bind(1, c"u_veil", veil.tex);
+        p.bind(2, c"u_old_wall", old_wall.tex);
+        p.bind(3, c"u_old_veil", old_veil.tex);
+        p.set2(c"u_mix", fade, veiled);
+        self.gfx.quad(p, 0.0, 0.0, DESIGN_W, DESIGN_H);
+    }
+
+    /// Retain the picture that was being shown when a new wallpaper arrives.
+    pub fn keep_wallpaper_source(&self, previous: &mut Tex, current: &mut Tex, fade: f32) {
+        if previous.tex != 0 && fade <= 0.0 {
+            self.gfx.free(current);
+        } else if previous.tex != 0 && current.tex != 0 && fade < 1.0 {
+            let frozen = self.gfx.blank(current.w, current.h);
+            self.gfx.stretched_over(&frozen);
+            self.wallpaper_mix([*current; 2], [*previous; 2], fade, 0.0);
+            self.gfx.free(previous);
+            self.gfx.free(current);
+            *previous = frozen;
+        } else {
+            self.gfx.free(previous);
+            *previous = std::mem::take(current);
+        }
     }
 
     pub fn copy_whole(&self, from: Tex, scale_x: f32, scale_y: f32, offset_x: f32, offset_y: f32) {

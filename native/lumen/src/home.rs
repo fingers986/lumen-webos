@@ -261,6 +261,26 @@ struct Move {
     name: &'static str,
 }
 
+#[derive(Default)]
+struct FadingWallpaper {
+    sharp: Tex,
+    glass: Tex,
+    veil: Tex,
+}
+
+impl FadingWallpaper {
+    fn clear(&mut self, d: &Draw) {
+        for texture in [&mut self.sharp, &mut self.glass, &mut self.veil] {
+            d.gfx.free(texture);
+            *texture = Tex::default();
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes()
+    }
+}
+
 pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
@@ -285,7 +305,7 @@ pub struct Home {
     folder_index: usize,
     folder_motion: FolderMotion,
     sharp: Tex,
-    fading_from: Tex,
+    fading_from: FadingWallpaper,
     wallpaper_fade: Anim,
     pub night: bool,
     pub print: bool,
@@ -540,7 +560,7 @@ impl Home {
             folder_index: 0,
             folder_motion: FolderMotion::shut(),
             sharp: Tex::default(),
-            fading_from: Tex::default(),
+            fading_from: FadingWallpaper::default(),
             wallpaper_fade: Anim::still(1.0),
             night: false,
             print: false,
@@ -618,12 +638,17 @@ impl Home {
     pub fn set_wallpaper(&mut self, d: &mut Draw, wallpaper: &Decoded, fade: bool, now: u32) {
         let mut raw = d.gfx.upload_rgba(&wallpaper.rgba, wallpaper.w, wallpaper.h);
         unsafe { glDisable(GL_BLEND) }
-        d.gfx.free(&mut self.fading_from);
         if fade && self.sharp.tex != 0 && !self.reduce_motion {
-            self.fading_from = self.sharp;
+            let visible = self.wallpaper_fade.at(now);
+            // If a second picture arrives mid-fade, start from the visible mix,
+            // not from either endpoint. This extra blending happens only on a retarget.
+            d.keep_wallpaper_source(&mut self.fading_from.sharp, &mut self.sharp, visible);
+            d.keep_wallpaper_source(&mut self.fading_from.glass, &mut self.glass, visible);
+            d.keep_wallpaper_source(&mut self.fading_from.veil, &mut self.veil, visible);
             self.wallpaper_fade = Anim::still(0.0);
             self.wallpaper_fade.go(1.0, WALLPAPER_FADE_MS, &EASE, now);
         } else {
+            self.fading_from.clear(d);
             d.gfx.free(&mut self.sharp);
             self.wallpaper_fade = Anim::still(1.0);
         }
@@ -1631,10 +1656,16 @@ impl Home {
         d.p.tile.set1(c"u_turn", 0.0);
     }
 
-    fn bar_uniforms(&self, d: &Draw, program: &crate::gfx::Program, gloss: Tex, plate: (f32, f32, f32, f32), veiled: f32) {
+    fn bar_uniforms(&self, d: &Draw, program: &crate::gfx::Program, gloss: Tex, plate: (f32, f32, f32, f32), veiled: f32, fade: f32) {
         program.bind(0, c"u_glass", self.glass.tex);
         program.bind(1, c"u_veil", self.veil.tex);
         program.bind(2, c"u_gloss", gloss.tex);
+        let from = &self.fading_from;
+        let glass = if from.glass.tex != 0 { from.glass } else { self.glass };
+        let veil = if from.veil.tex != 0 { from.veil } else { self.veil };
+        program.bind(4, c"u_prev_glass", glass.tex);
+        program.bind(5, c"u_prev_veil", veil.tex);
+        program.set1(c"u_wall_fade", fade);
         program.set1(c"u_t", veiled);
         program.set4(c"u_plate", plate.0, plate.1, plate.2, plate.3);
         program.set3(c"u_tone", [d.look.saturate, d.look.brighten, d.look.tint]);
@@ -1643,7 +1674,7 @@ impl Home {
         program.set3(c"u_mag", [BAR_X + BAR_W / 2.0, plate.1 + plate.3 / 2.0, d.magnify()]);
     }
 
-    fn draw_bar(&self, d: &Draw, lens: Tex, gloss: Tex, bar_y: f32, veiled: f32, now: u32) {
+    fn draw_bar(&self, d: &Draw, lens: Tex, gloss: Tex, bar_y: f32, veiled: f32, fade: f32, now: u32) {
         let (px, py) = (BAR_X - PLATE_MARGIN, bar_y - PLATE_MARGIN);
         let (pw, ph) = (BAR_W + 2.0 * PLATE_MARGIN, BAR_H + 2.0 * PLATE_MARGIN);
         let inset = self.bar_made_with.max(22.0) + 1.0;
@@ -1656,12 +1687,12 @@ impl Home {
                 glDisable(GL_BLEND);
             }
         }
-        self.bar_uniforms(d, &d.p.bar_middle, gloss, (px, py, pw, ph), veiled);
+        self.bar_uniforms(d, &d.p.bar_middle, gloss, (px, py, pw, ph), veiled, fade);
         d.gfx.quad(&d.p.bar_middle, ix, iy, iw, ih);
 
         unsafe { glEnable(GL_BLEND) }
         let rim = &d.p.bar_rim;
-        self.bar_uniforms(d, rim, gloss, (px, py, pw, ph), veiled);
+        self.bar_uniforms(d, rim, gloss, (px, py, pw, ph), veiled, fade);
         rim.bind(3, c"u_lens", lens.tex);
         rim.set2(c"u_bend", d.bend(), d.look.fringe);
         d.gfx.quad(rim, px, py, pw, iy - py);
@@ -1914,7 +1945,7 @@ impl Home {
         self.top[self.panel_pill].take_back(r, wait, look, now);
     }
 
-    fn draw_top(&mut self, d: &mut Draw, alpha: f32, now: u32) {
+    fn draw_top(&mut self, d: &mut Draw, alpha: f32, fade: f32, now: u32) {
         self.panel_went(&d.look, now);
         if alpha <= 0.0 {
             return;
@@ -1922,7 +1953,8 @@ impl Home {
         let focus: Vec<f32> = (0..TOP_ITEMS.len()).map(|at| self.pill_focus(at, now)).collect();
         let shapes: Vec<_> = (0..TOP_ITEMS.len()).map(|at| self.top[at].shape(self.pill_rect(at, focus[at], now), focus[at], alpha, now)).collect();
         let drops = [self.top_bridge.map(|b| b.drop_at(now)).unwrap_or_default(), self.top_fall.map(|f| f.drop_at(now)).unwrap_or_default()];
-        d.liquid_glass(&shapes, &drops, d.look.cc_merge, 3.0);
+        let previous = (self.fading_from.glass.tex != 0).then_some((self.fading_from.glass, fade));
+        d.liquid_glass_transition(&shapes, &drops, d.look.cc_merge, 3.0, previous);
         let label = self.top_label.at(now).clamp(0.0, 1.0);
         for (at, (_, text, glyph)) in TOP_ITEMS.iter().enumerate() {
             let f = focus[at];
@@ -2147,24 +2179,18 @@ impl Home {
             glDisable(GL_BLEND);
         }
         let faded_in = self.wallpaper_fade.at(now);
-        if faded_in >= 1.0 && self.fading_from.tex != 0 {
-            d.gfx.free(&mut self.fading_from);
+        if faded_in >= 1.0 {
+            self.fading_from.clear(d);
         }
         if self.sharp.tex == 0 {
-        } else if veiled <= 0.0 && self.fading_from.tex != 0 {
-            d.p.backdrop.bind(0, c"u_wall", self.fading_from.tex);
-            d.p.backdrop.bind(1, c"u_veil", self.sharp.tex);
-            d.p.backdrop.set1(c"u_t", faded_in);
-            d.gfx.quad(&d.p.backdrop, 0.0, 0.0, DESIGN_W, DESIGN_H);
+        } else if self.fading_from.sharp.tex != 0 {
+            d.wallpaper_mix([self.sharp, self.veil], [self.fading_from.sharp, self.fading_from.veil], faded_in, veiled);
         } else if veiled <= 0.0 {
             d.copy_whole(self.sharp, 1.0, 1.0, 0.0, 0.0);
         } else if veiled >= 1.0 {
             d.copy_whole(self.veil, 1.0, 1.0, 0.0, 0.0);
         } else {
-            d.p.backdrop.bind(0, c"u_wall", self.sharp.tex);
-            d.p.backdrop.bind(1, c"u_veil", self.veil.tex);
-            d.p.backdrop.set1(c"u_t", veiled);
-            d.gfx.quad(&d.p.backdrop, 0.0, 0.0, DESIGN_W, DESIGN_H);
+            d.wallpaper_mix([self.sharp, self.veil], [self.sharp, self.veil], 1.0, veiled);
         }
 
         unsafe {
@@ -2182,7 +2208,7 @@ impl Home {
         let rows = self.row_count();
         for row in (0..rows).rev() {
             if row == 0 && self.sharp.tex != 0 {
-                self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES - shift + asleep * SLEEP_DROP, veiled, now);
+                self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES - shift + asleep * SLEEP_DROP, veiled, faded_in, now);
                 unsafe { glEnable(GL_BLEND) }
             }
             let in_row = |at: &usize| place(*at, self.bar_count, self.cols).0 == row;
@@ -2201,7 +2227,7 @@ impl Home {
         if !in_lab {
             self.draw_status(d, status_alpha, clock_alpha + (1.0 - clock_alpha) * asleep, asleep);
         }
-        self.draw_top(d, status_alpha, now);
+        self.draw_top(d, status_alpha, faded_in, now);
         if in_lab {
             return self.draw_toast(d, now);
         }
@@ -2230,7 +2256,7 @@ impl Home {
             glClear(GL_COLOR_BUFFER_BIT);
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
-        self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES + self.sleep.at(now) * SLEEP_DROP, 0.0, now);
+        self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES + self.sleep.at(now) * SLEEP_DROP, 0.0, 1.0, now);
         unsafe { glEnable(GL_BLEND) }
         let last = (self.focus < self.bar_count).then_some(self.focus);
         for at in (0..self.bar_count).filter(|&at| Some(at) != last).chain(last) {

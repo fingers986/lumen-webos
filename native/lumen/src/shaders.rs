@@ -59,8 +59,23 @@ void main() {
 
 pub const BACKDROP_FRAGMENT: &str = r#"uniform sampler2D u_wall;
 uniform sampler2D u_veil;
-uniform float u_t;
-void main() { gl_FragColor = vec4(mix(texture2D(u_wall, v_uv).rgb, texture2D(u_veil, v_uv).rgb, u_t), 1.0); }
+uniform sampler2D u_old_wall;
+uniform sampler2D u_old_veil;
+uniform vec2 u_mix;
+void main() {
+  vec3 current;
+  if (u_mix.y <= 0.0) current = texture2D(u_wall, v_uv).rgb;
+  else if (u_mix.y >= 1.0) current = texture2D(u_veil, v_uv).rgb;
+  else current = mix(texture2D(u_wall, v_uv).rgb, texture2D(u_veil, v_uv).rgb, u_mix.y);
+  if (u_mix.x < 1.0) {
+    vec3 old;
+    if (u_mix.y <= 0.0) old = texture2D(u_old_wall, v_uv).rgb;
+    else if (u_mix.y >= 1.0) old = texture2D(u_old_veil, v_uv).rgb;
+    else old = mix(texture2D(u_old_wall, v_uv).rgb, texture2D(u_old_veil, v_uv).rgb, u_mix.y);
+    current = mix(old, current, u_mix.x);
+  }
+  gl_FragColor = vec4(current, 1.0);
+}
 "#;
 
 pub const LENS_FRAGMENT: &str = r#"uniform vec4 u_bar;
@@ -114,13 +129,23 @@ void main() {
 pub const BAR_MIDDLE_FRAGMENT: &str = r#"uniform sampler2D u_glass;
 uniform sampler2D u_veil;
 uniform sampler2D u_gloss;
+uniform sampler2D u_prev_glass;
+uniform sampler2D u_prev_veil;
 uniform float u_t;
+uniform float u_wall_fade;
 uniform vec4 u_plate;
 uniform vec3 u_tone;
 vec3 behind(vec2 uv) {
-  if (u_t <= 0.0) return texture2D(u_glass, uv).rgb;
-  if (u_t >= 1.0) return texture2D(u_veil, uv).rgb;
-  return mix(texture2D(u_glass, uv).rgb, texture2D(u_veil, uv).rgb, u_t);
+  vec3 current;
+  if (u_t <= 0.0) current = texture2D(u_glass, uv).rgb;
+  else if (u_t >= 1.0) current = texture2D(u_veil, uv).rgb;
+  else current = mix(texture2D(u_glass, uv).rgb, texture2D(u_veil, uv).rgb, u_t);
+  if (u_wall_fade >= 1.0) return current;
+  vec3 old;
+  if (u_t <= 0.0) old = texture2D(u_prev_glass, uv).rgb;
+  else if (u_t >= 1.0) old = texture2D(u_prev_veil, uv).rgb;
+  else old = mix(texture2D(u_prev_glass, uv).rgb, texture2D(u_prev_veil, uv).rgb, u_t);
+  return mix(old, current, u_wall_fade);
 }
 uniform float u_frost;
 uniform vec3 u_mag;
@@ -140,13 +165,23 @@ void main() { gl_FragColor = glazed(behind(v_uv + (u_mag.xy - v_px) * u_mag.z / 
 pub const BAR_RIM_FRAGMENT: &str = r#"uniform sampler2D u_glass;
 uniform sampler2D u_veil;
 uniform sampler2D u_gloss;
+uniform sampler2D u_prev_glass;
+uniform sampler2D u_prev_veil;
 uniform float u_t;
+uniform float u_wall_fade;
 uniform vec4 u_plate;
 uniform vec3 u_tone;
 vec3 behind(vec2 uv) {
-  if (u_t <= 0.0) return texture2D(u_glass, uv).rgb;
-  if (u_t >= 1.0) return texture2D(u_veil, uv).rgb;
-  return mix(texture2D(u_glass, uv).rgb, texture2D(u_veil, uv).rgb, u_t);
+  vec3 current;
+  if (u_t <= 0.0) current = texture2D(u_glass, uv).rgb;
+  else if (u_t >= 1.0) current = texture2D(u_veil, uv).rgb;
+  else current = mix(texture2D(u_glass, uv).rgb, texture2D(u_veil, uv).rgb, u_t);
+  if (u_wall_fade >= 1.0) return current;
+  vec3 old;
+  if (u_t <= 0.0) old = texture2D(u_prev_glass, uv).rgb;
+  else if (u_t >= 1.0) old = texture2D(u_prev_veil, uv).rgb;
+  else old = mix(texture2D(u_prev_glass, uv).rgb, texture2D(u_prev_veil, uv).rgb, u_t);
+  return mix(old, current, u_wall_fade);
 }
 uniform float u_frost;
 uniform vec3 u_mag;
@@ -346,6 +381,13 @@ pub const LIQUID_SHAPES: usize = 8;
 
 pub const LIQUID_FRAGMENT: &str = r#"#define N 8
 uniform sampler2D u_glass;
+uniform sampler2D u_prev_glass;
+uniform float u_wall_fade;
+vec3 glass_sample(vec2 uv) {
+  vec3 current = texture2D(u_glass, uv).rgb;
+  if (u_wall_fade >= 1.0) return current;
+  return mix(texture2D(u_prev_glass, uv).rgb, current, u_wall_fade);
+}
 uniform float u_shadow_strength;
 uniform vec4 u_box[N];
 uniform vec4 u_drop[N];
@@ -433,14 +475,14 @@ void main() {
   vec2 n = normalize(vec2(field(v_px + vec2(e, 0.0)) - field(v_px - vec2(e, 0.0)), field(v_px + vec2(0.0, e)) - field(v_px - vec2(0.0, e))) + 1e-5);
   vec2 p = v_px - centre;
   vec3 seen;
-  if (u_bend.x == 0.0 && u_shape.y == 0.0) seen = texture2D(u_glass, v_uv).rgb;
+  if (u_bend.x == 0.0 && u_shape.y == 0.0) seen = glass_sample(v_uv);
   else {
     float bezel = min(u_bend.z, 0.5 * min(hs.x, hs.y));
     float side = abs(n.x);
     float edge_in = clamp(1.0 + d / (bezel * mix(1.0, u_side.x, side)), 0.0, 1.0);
     float lift = 1.0 - pow(max(1.0 - pow(edge_in, u_shape.x), 0.0), 1.0 / u_shape.x);
     vec2 off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * bezel / u_bend.z - p * u_shape.y) / vec2(1920.0, 1080.0);
-    seen = vec3(texture2D(u_glass, v_uv + off * (1.0 + u_bend.y)).r, texture2D(u_glass, v_uv + off).g, texture2D(u_glass, v_uv + off * (1.0 - u_bend.y)).b);
+    seen = vec3(glass_sample(v_uv + off * (1.0 + u_bend.y)).r, glass_sample(v_uv + off).g, glass_sample(v_uv + off * (1.0 - u_bend.y)).b);
   }
   float grey = dot(seen, vec3(0.299, 0.587, 0.114));
   seen = clamp(mix(vec3(grey), seen, u_tone.x) * u_tone.y, 0.0, 1.0);
