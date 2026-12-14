@@ -69,6 +69,7 @@ const QUICK_TOP: f32 = 64.0;
 const CONTROLS_W: f32 = 4.0 * UNIT + 3.0 * GAP;
 const INPUTS_W: f32 = 3.0 * UNIT + 2.0 * GAP;
 const CAPTION_H: f32 = 30.0;
+const CONTROL_READ_WAIT_MS: u32 = 450;
 const SOUND_MODE_CHECK_MS: u32 = 2_000;
 const OPT_H: f32 = 72.0;
 const OPT_GAP: f32 = 12.0;
@@ -262,7 +263,21 @@ struct Menu {
     ink: Spring,
     tile_ink: Spring,
     recede: Vec<Spring>,
+    return_focus: Option<Anim>,
     ends_at: Option<u32>,
+}
+
+impl Menu {
+    fn lift_and_focus(&self, index: usize, now: u32) -> (f32, f32) {
+        let f = self.beads[index].lift.at(now);
+        if index != self.chosen {
+            return (1.0 + (PRESS_LIFT - 1.0) * f, f);
+        }
+        let tile = self.tile_ink.at(now).clamp(0.0, 1.0);
+        let focus = self.return_focus.as_ref().map_or(f, |focus| focus.at(now));
+        let lift = PRESS_LIFT + (FOCUS_LIFT - PRESS_LIFT) * tile;
+        (1.0 + (lift - 1.0) * focus, focus)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -361,6 +376,7 @@ pub struct ControlCenter {
     pointer_hits: crate::pointer::Hits<PointerTarget>,
     pointer_bounds: crate::pointer::Bounds,
     sound_mode_check_at: Option<u32>,
+    open_pending: Option<(u32, f32)>,
     kind: Kind,
     grid: Grid,
     corner: (f32, f32),
@@ -396,14 +412,17 @@ impl ControlCenter {
     pub fn new(kind: Kind, clock_format: &str, look: &Look, wait: f32, origin_x: f32, now: u32) -> ControlCenter {
         let mut panel = ControlCenter::fresh(kind, clock_format, look);
         panel.origin = (origin_x, crate::home::CC_LANDING_Y);
-        panel.pour(wait, now);
         match &panel.kind {
-            Kind::Controls => {
-                tvcontrols::read_all();
-                panel.sound_mode_check_at = cfg!(feature = "webos").then_some(now.wrapping_add(SOUND_MODE_CHECK_MS));
+            Kind::Controls if cfg!(feature = "webos") => {
+                tvcontrols::open();
+                panel.open_pending = Some((now.wrapping_add(CONTROL_READ_WAIT_MS), wait));
+                panel.shown.set(0.0);
+                panel.ink.set(0.0);
             }
+            Kind::Controls => panel.pour(wait, now),
             Kind::Inputs(ids) => {
                 let (ids, shown) = (ids.clone(), panel.inputs.clone());
+                panel.pour(wait, now);
                 inputs::read(move |read| match read {
                     Ok(all) => {
                         if let Ok(mut shown) = shown.lock() {
@@ -433,6 +452,7 @@ impl ControlCenter {
             pointer_hits: crate::pointer::Hits::new(),
             pointer_bounds: crate::pointer::Bounds::default(),
             sound_mode_check_at: None,
+            open_pending: None,
             kind,
             grid: GRID,
             corner: (RIGHT_EDGE, PANEL_TOP),
@@ -462,10 +482,29 @@ impl ControlCenter {
     pub fn quick(look: &Look, now: u32) -> ControlCenter {
         let mut panel = ControlCenter::new(Kind::Controls, "auto", look, 0.0, DESIGN_W - QUICK_RIGHT_EDGE - BUTTON / 2.0, now);
         panel.grid = QUICK_GRID;
-        panel.quick_backdrop = Some(QuickBackdrop::opening(now));
+        if panel.open_pending.is_none() {
+            panel.quick_backdrop = Some(QuickBackdrop::opening(now));
+        }
         panel.corner = (QUICK_RIGHT_EDGE, QUICK_TOP);
         panel.origin = (DESIGN_W - QUICK_RIGHT_EDGE - BUTTON / 2.0, QUICK_TOP);
         panel
+    }
+
+    pub(crate) fn open_wait_ms(&mut self, now: u32) -> Option<u32> {
+        let (deadline, wait) = self.open_pending?;
+        let left = deadline.wrapping_sub(now) as i32;
+        let quick = self.grid == QUICK_GRID;
+        if left > 0 && !tvcontrols::values().ready(!quick) {
+            return Some(left as u32);
+        }
+        self.open_pending = None;
+        self.drawn_at_rest = false;
+        self.pour(wait, now);
+        if quick {
+            self.quick_backdrop = Some(QuickBackdrop::opening(now));
+        }
+        self.sound_mode_check_at = Some(now.wrapping_add(SOUND_MODE_CHECK_MS));
+        None
     }
 
     fn pour(&mut self, wait: f32, now: u32) {
@@ -577,6 +616,9 @@ impl ControlCenter {
     }
 
     fn react(&mut self, key: Key, now: u32) -> Outcome {
+        if self.open_pending.is_some() {
+            return if key == Key::Back { Outcome::Close } else { Outcome::Stay };
+        }
         self.settle(now);
         let before = self.focused_bead();
         let outcome = match self.kind {
@@ -798,7 +840,7 @@ impl ControlCenter {
         let mut ink = Spring::still(0.0);
         ink.to_after(140.0 + l.cc_menu_stagger * 2.0, 1.0, 220.0, 0.0, now);
         let beads = (0..n).map(|i| Bead::still(if i == chosen { 1.0 } else { 0.0 })).collect();
-        self.menu = Some(Menu { cell, index: chosen, chosen, beads, arrive, tile, home, ink, tile_ink, recede, ends_at: None });
+        self.menu = Some(Menu { cell, index: chosen, chosen, beads, arrive, tile, home, ink, tile_ink, recede, return_focus: None, ends_at: None });
     }
 
     fn close_menu(&mut self, pick: bool, now: u32) -> Outcome {
@@ -809,6 +851,12 @@ impl ControlCenter {
             _ => Outcome::Stay,
         };
         let l = self.look.clone();
+        let parent = cell_index(self.grid, cell);
+        // The menu option and the tile that opened the menu have separate
+        // focus. Return the morph to the still-focused parent from whichever
+        // option held focus, without shrinking it at the hand-off.
+        let parent_focus = if Self::cell_enabled(cell, &tvcontrols::values()) { 1.0 } else { 0.0 };
+        self.beads[parent].lift.set(parent_focus);
         let Some(menu) = self.menu.as_mut() else { return outcome };
         let wait = if pick {
             menu.beads[index].press(l.row_press_depth, &l, now);
@@ -834,10 +882,13 @@ impl ControlCenter {
             s.to_after(wait, to, l.cc_return_ms, l.cc_menu_bounce, now);
         }
         menu.tile_ink.to_after(wait + 120.0, 1.0, 200.0, 0.0, now);
+        let mut focus = Anim::still(menu.beads[menu.chosen].lift.at(now));
+        focus.go(parent_focus, (wait + l.cc_return_ms * 0.65).max(1.0), &EASE, now);
+        menu.return_focus = Some(focus);
         for (i, s) in menu.recede.iter_mut().enumerate() {
             s.to_after(wait + 40.0 + i as f32 * 14.0, 0.0, 320.0, l.cc_cell_wobble, now);
         }
-        menu.ends_at = Some(now.wrapping_add((wait + rows_done.max(l.cc_return_ms) + 200.0) as u32));
+        menu.ends_at = Some(now.wrapping_add((wait + (rows_done.max(l.cc_return_ms) + 200.0).max(320.0)) as u32));
         outcome
     }
 
@@ -917,6 +968,11 @@ impl ControlCenter {
         }
         self.look = look.clone();
         self.closing = true;
+        if self.open_pending.take().is_some() {
+            self.shown.set(0.0);
+            self.drawn_at_rest = true;
+            return;
+        }
         let l = &self.look;
         if let Some(backdrop) = self.quick_backdrop.as_mut() {
             backdrop.close(l.cc_close_ms, now);
@@ -1154,9 +1210,8 @@ impl ControlCenter {
             .enumerate()
             .map(|(j, &(cx, cy, hw, hh, a))| {
                 let bead = &menu.beads[j];
-                let f = bead.lift.at(now);
                 let p = bead.press.at(now);
-                let lift = if j == menu.chosen && menu.tile_ink.at(now) > 0.5 { 1.0 + (FOCUS_LIFT - 1.0) * f } else { 1.0 + (PRESS_LIFT - 1.0) * f };
+                let (lift, f) = menu.lift_and_focus(j, now);
                 let (x, y) = place.at(left + cx, top + cy);
                 Shape { cx: x, cy: y, hw: hw * lift * (1.0 + p * 0.45) * place.sx, hh: hh * lift * (1.0 - p) * place.sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }
             })
@@ -1177,7 +1232,7 @@ impl ControlCenter {
         let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
         let tile_shape = shapes[menu.chosen];
         if tile_ink > 0.0 {
-            let k = place.ink() * (tile_shape.hh / (UNIT / 2.0)).min(tile_shape.hw / (cell_box(self.grid, cell).2 / 2.0));
+            let k = (tile_shape.hh / (UNIT / 2.0)).min(tile_shape.hw / (cell_box(self.grid, cell).2 / 2.0));
             Self::row_inside(d, &self.tile_row(cell, values), tile_shape.cx, tile_shape.cy, k, tile_ink * shown);
         }
         if ink <= 0.0 {
@@ -1264,6 +1319,10 @@ impl ControlCenter {
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
         self.pointer_hits.clear();
         self.pointer_bounds = crate::pointer::Bounds::default();
+        if self.open_pending.is_some() {
+            self.drawn_at_rest = true;
+            return;
+        }
         if self.look != d.look {
             self.look = d.look.clone();
         }
@@ -1540,6 +1599,47 @@ mod tests {
         let early = 1000 + 200 + (look.cc_open_ms * 0.4) as u32;
         assert!(panel.rows_in[0].at(early) > panel.rows_in[3].at(early));
         assert!(panel.opened(3000) > 0.99);
+    }
+
+    #[test]
+    fn no_data_keeps_the_backdrop_and_panel_hidden_until_the_deadline() {
+        let look = Look::defaults();
+        let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
+        panel.grid = QUICK_GRID;
+        panel.open_pending = Some((1450, 0.0));
+        panel.shown.set(0.0);
+        assert_eq!(panel.quick_backdrop_alpha_for_frame(1200), 0.0);
+        assert_eq!(panel.react(Key::Ok, 1200), Outcome::Stay);
+        assert_eq!(panel.react(Key::Back, 1200), Outcome::Close);
+        panel.close(1200, &look);
+        assert!(panel.closed(1200));
+        assert!(!panel.quick_backdrop_waiting_for_clear_frame());
+    }
+
+    #[test]
+    fn a_moved_option_collapses_into_the_already_focused_parent() {
+        for grid in [GRID, QUICK_GRID] {
+            for finish in [Key::Back, Key::Ok] {
+                let mut p = panel();
+                p.grid = grid;
+                press(&mut p, &[Key::Right], 100);
+                p.open_menu(Cell::Picture, 900);
+                press(&mut p, &[Key::Down], 1800);
+                let menu = p.menu.as_ref().unwrap();
+                assert_ne!(menu.index, menu.chosen);
+                assert!(menu.beads[menu.chosen].lift.at(2500) < 0.05);
+                p.react(finish, 2500);
+                let menu = p.menu.as_ref().unwrap();
+                let end = menu.ends_at.unwrap();
+                let (lift, focus) = menu.lift_and_focus(menu.chosen, end);
+                assert!((lift - FOCUS_LIFT).abs() < 0.001);
+                assert!((focus - 1.0).abs() < 0.001);
+                p.settle(end);
+                let focused = cell_index(p.grid, Cell::Picture);
+                assert_eq!(p.focused_bead(), (0, focused));
+                assert_eq!(p.beads[focused].lift.at(end), 1.0);
+            }
+        }
     }
 
     #[test]

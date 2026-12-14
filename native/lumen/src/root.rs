@@ -495,6 +495,19 @@ pub fn sound_mode_access(then: impl FnOnce(Result<bool, String>) + Send + 'stati
     run(Some(sound_mode_access_command()), 6000, move |out| then(out.and_then(|text| sound_mode_access_in_reply(&text))));
 }
 
+// Same vendor query as the live Sound Mode guard, with a shorter timeout
+// for the optional background snapshot. If direct access is unavailable,
+// use the root path already used by both panels.
+pub fn sound_mode_access_fast(then: impl FnOnce(Result<bool, String>) + Send + 'static) {
+    const URI: &str = "luna://com.webos.settingsservice/getSystemSettingDesc";
+    bus::call(URI, json!({"category": "sound", "keys": ["soundMode"]}), 500, move |reply| {
+        match reply.and_then(|reply| sound_mode_access_in_reply(&reply.to_string())) {
+            Ok(access) => then(Ok(access)),
+            Err(_) => run(Some(sound_mode_access_command()), 750, move |out| then(out.and_then(|text| sound_mode_access_in_reply(&text)))),
+        }
+    });
+}
+
 pub fn get_setting(key: &'static str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
     run(get_setting_command(key), 6000, move |out| then(out.and_then(|text| setting_in_reply(key, &text))));
 }

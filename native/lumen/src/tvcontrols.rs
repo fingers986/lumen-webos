@@ -126,7 +126,7 @@ fn backlight_level(text: &str) -> Option<i32> {
     text.parse::<i32>().ok().filter(|level| (0..=100).contains(level))
 }
 
-fn sleep_readback(text: &str) -> Option<String> {
+pub(crate) fn sleep_readback(text: &str) -> Option<String> {
     if text == "off" || text == "0" {
         Some("off".into())
     } else if text.parse::<u32>().is_ok() {
@@ -196,7 +196,15 @@ pub fn read_sound_mode_access() {
     });
 }
 
-pub fn read_all() {
+impl Controls {
+    pub fn ready(&self, show_sleep: bool) -> bool {
+        self.picture.is_some() && self.backlight.is_some() && self.eye_comfort.is_some()
+            && (self.sound_mode_available == Some(false) || (self.sound_mode_available == Some(true) && self.sound.is_some()))
+            && (!show_sleep || self.sleep.is_some())
+    }
+}
+
+pub fn open() {
     if !ON_TV {
         return;
     }
@@ -204,6 +212,19 @@ pub fn read_all() {
         let Ok(mut last) = LAST.lock() else { return };
         last.begin()
     };
+    crate::control_cache::read(move |snapshot| {
+        if let Some(snapshot) = snapshot {
+            patch_for(generation, |c| *c = snapshot);
+        } else if self::generation() == generation {
+            read_all_for(generation);
+        }
+    });
+}
+
+fn read_all_for(generation: u64) {
+    if !ON_TV {
+        return;
+    }
     read_sound_mode_access();
     root::get_setting("pictureMode", move |mode| {
         if let Some(mode) = mode.ok().filter(|mode| !mode.is_empty()) {
