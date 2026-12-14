@@ -922,6 +922,12 @@ impl App {
                         self.sleep_then_saver();
                         self.redraw = true;
                     }
+                    "quick-settings" => root::open_lg_quick_settings(|result| {
+                        if let Err(why) = result {
+                            note!("open LG Quick Settings: {}", why);
+                            post(|app| app.home.toast("Couldn't open LG Quick Settings", true, ticks()));
+                        }
+                    }),
                     "settings" => self.open("com.palm.app.settings".to_string()),
                     other => self.home.toast(&format!("{other} is not built yet"), false, ticks()),
                 }

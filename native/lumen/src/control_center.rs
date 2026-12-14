@@ -474,7 +474,18 @@ impl ControlCenter {
     }
 
     fn cell_enabled(cell: Cell, values: &Controls) -> bool {
-        cell != Cell::Sound || values.sound_mode_available
+        cell != Cell::Sound || values.sound_mode_available == Some(true)
+    }
+
+    fn value_ready(cell: Cell, values: &Controls) -> bool {
+        match cell {
+            Cell::Picture => values.picture.is_some(),
+            Cell::Sound => values.sound_mode_available == Some(true) && values.sound.is_some(),
+            Cell::Backlight => values.backlight.is_some(),
+            Cell::Eye => values.eye_comfort.is_some(),
+            Cell::Sleep => values.sleep.is_some(),
+            _ => true, // Clock is local; the remaining buttons are actions.
+        }
     }
 
     pub(crate) fn backdrop_at(&self, x: f32, y: f32) -> bool {
@@ -624,8 +635,9 @@ impl ControlCenter {
             Key::Ok => self.press(cell, now),
             Key::Left | Key::Right if cell == Cell::Backlight => {
                 let by = if key == Key::Left { -BACKLIGHT_STEP } else { BACKLIGHT_STEP };
-                let level = (tvcontrols::values().backlight + by).clamp(0, 100);
-                tvcontrols::patch(|c| c.backlight = level);
+                let Some(backlight) = tvcontrols::values().backlight else { return Outcome::Stay };
+                let level = (backlight + by).clamp(0, 100);
+                tvcontrols::patch(|c| c.backlight = Some(level));
                 backlight_soon(level);
                 Outcome::Stay
             }
@@ -654,16 +666,18 @@ impl ControlCenter {
     }
 
     fn press(&mut self, cell: Cell, now: u32) -> Outcome {
-        if !Self::cell_enabled(cell, &tvcontrols::values()) {
+        let values = tvcontrols::values();
+        if !Self::value_ready(cell, &values) {
             return Outcome::Stay;
         }
         match cell {
             Cell::Eye => {
-                let on = !tvcontrols::values().eye_comfort;
-                tvcontrols::patch(|c| c.eye_comfort = on);
+                let Some(before) = values.eye_comfort else { return Outcome::Stay };
+                let on = !before;
+                let generation = tvcontrols::generation();
+                tvcontrols::patch(|c| c.eye_comfort = Some(on));
                 tvcontrols::set_eye_comfort(on, move |done| {
-                    if done.is_err() {
-                        tvcontrols::patch(|c| c.eye_comfort = !on);
+                    if done.is_err() && tvcontrols::patch_for(generation, |c| c.eye_comfort = Some(before)) {
                         toast_later("Couldn't change Eye Comfort");
                     }
                 });
@@ -674,6 +688,7 @@ impl ControlCenter {
                 Outcome::Stay
             }
             Cell::Art => Outcome::Action("art"),
+            Cell::Settings if self.grid == GRID => Outcome::Action("quick-settings"),
             Cell::Settings => Outcome::Action("settings"),
             Cell::ScreenOff => {
                 tvcontrols::screen_off(|done| {
@@ -701,9 +716,9 @@ impl ControlCenter {
 
     fn chosen(&self, cell: Cell, values: &Controls) -> String {
         match cell {
-            Cell::Sound => values.sound.clone(),
-            Cell::Picture => values.picture.clone(),
-            Cell::Sleep => values.sleep.clone(),
+            Cell::Sound => values.sound.clone().unwrap_or_default(),
+            Cell::Picture => values.picture.clone().unwrap_or_default(),
+            Cell::Sleep => values.sleep.clone().unwrap_or_default(),
             _ => self.clock_format.clone(),
         }
     }
@@ -796,38 +811,41 @@ impl ControlCenter {
 
     fn apply(&mut self, cell: Cell, value: &str) -> Outcome {
         let values = tvcontrols::values();
-        if !Self::cell_enabled(cell, &values) || value == self.chosen(cell, &values) {
+        if !Self::value_ready(cell, &values) || value == self.chosen(cell, &values) {
             return Outcome::Stay;
         }
         let value = value.to_string();
+        let generation = tvcontrols::generation();
         match cell {
             Cell::Sound => {
                 let before = values.sound;
-                tvcontrols::patch(|c| c.sound = value.clone());
+                tvcontrols::patch(|c| c.sound = Some(value.clone()));
                 tvcontrols::set_sound_mode(&value, move |done| {
-                    if done.is_err() {
-                        tvcontrols::patch(|c| c.sound = before);
-                        if tvcontrols::values().sound_mode_available {
-                            toast_later("This TV didn't accept that sound mode");
-                        }
+                    if done.is_err() && tvcontrols::patch_for(generation, |c| {
+                        if c.sound_mode_available == Some(true) { c.sound = before }
+                    }) && tvcontrols::values().sound_mode_available == Some(true) {
+                        toast_later("This TV didn't accept that sound mode");
                     }
                 });
                 Outcome::Stay
             }
             Cell::Picture => {
-                tvcontrols::patch(|c| c.picture = value.clone());
-                tvcontrols::set_picture_mode(&value, |done| match done {
-                    Ok(()) => tvcontrols::read_backlight(),
-                    Err(_) => toast_later("Couldn't change the picture mode"),
+                let before = values.picture;
+                tvcontrols::patch(|c| c.picture = Some(value.clone()));
+                tvcontrols::invalidate_backlight(generation);
+                tvcontrols::set_picture_mode(&value, move |done| {
+                    if done.is_err() && tvcontrols::patch_for(generation, |c| c.picture = before) {
+                        toast_later("Couldn't change the picture mode");
+                    }
+                    tvcontrols::read_backlight_for(generation);
                 });
                 Outcome::Stay
             }
             Cell::Sleep => {
                 let before = values.sleep;
-                tvcontrols::patch(|c| c.sleep = value.clone());
+                tvcontrols::patch(|c| c.sleep = Some(value.clone()));
                 tvcontrols::set_sleep_timer(&value, move |done| {
-                    if done.is_err() {
-                        tvcontrols::patch(|c| c.sleep = before);
+                    if done.is_err() && tvcontrols::patch_for(generation, |c| c.sleep = before) {
                         toast_later("Couldn't set the sleep timer");
                     }
                 });
@@ -939,10 +957,10 @@ impl ControlCenter {
 
     fn tile_row<'a>(&'a self, cell: Cell, values: &'a Controls) -> Row<'a> {
         let (sub, on) = match cell {
-            Cell::Sound if !values.sound_mode_available => ("Unavailable".into(), false),
-            Cell::Sound => (tvcontrols::sound_label(&values.sound).to_string(), false),
-            Cell::Picture => (tvcontrols::picture_label(&values.picture).to_string(), false),
-            Cell::Sleep => (tvcontrols::sleep_label(&values.sleep), values.sleep != "off"),
+            Cell::Sound if values.sound_mode_available == Some(false) => ("Unavailable".into(), false),
+            Cell::Sound => (values.sound.as_deref().filter(|_| values.sound_mode_available == Some(true)).map_or("—", tvcontrols::sound_label).into(), false),
+            Cell::Picture => (values.picture.as_deref().map_or("—", tvcontrols::picture_label).into(), false),
+            Cell::Sleep => (values.sleep.as_deref().map_or_else(|| "—".into(), tvcontrols::sleep_label), values.sleep.as_deref().is_some_and(|minutes| minutes != "off")),
             _ => (clock_label(&self.clock_format).to_string(), self.clock_format != "auto"),
         };
         Row {
@@ -969,19 +987,22 @@ impl ControlCenter {
             Cell::Sound | Cell::Picture | Cell::Clock | Cell::Sleep => Self::row_inside_with_label_alpha(d, &self.tile_row(cell, values), cx, cy, k, ink, label_ink),
             Cell::Backlight => {
                 let (_, _, bw, bh) = cell_box(self.grid, cell);
-                let fill = backlight_fill(d, bw, bh, values.backlight);
-                d.picture(fill, cx - w / 2.0, cy - h / 2.0, w, h, (FILL_UNFOCUSED + (1.0 - FILL_UNFOCUSED) * f) * ink);
+                if let Some(level) = values.backlight {
+                    let fill = backlight_fill(d, bw, bh, level);
+                    d.picture(fill, cx - w / 2.0, cy - h / 2.0, w, h, (FILL_UNFOCUSED + (1.0 - FILL_UNFOCUSED) * f) * ink);
+                }
                 let left = -bw / 2.0 + 22.0;
                 Self::mark(d, SUN, 34, cx + (left + 17.0) * k, cy, k, GLYPH_INK, GLYPH_ALPHA * ink);
                 if let Some(text) = d.text(cell_label(cell), &NAME) {
                     text.draw_scaled(d, cx + (left + 34.0 + 12.0) * k, cy + 8.0 * k, k, label_ink);
                 }
-                if let Some(text) = d.text(&values.backlight.to_string(), &NUMBER) {
+                let level = values.backlight.map_or_else(|| "—".into(), |level| level.to_string());
+                if let Some(text) = d.text(&level, &NUMBER) {
                     text.draw_scaled(d, cx + (bw / 2.0 - 26.0) * k - text.advance * k, cy + 8.0 * k, k, label_ink);
                 }
             }
             _ => {
-                let on = cell == Cell::Eye && values.eye_comfort;
+                let on = cell == Cell::Eye && values.eye_comfort == Some(true);
                 Self::mark(d, circle_glyph(cell), 44, cx, cy, k, if on { ACCENT_ON } else { GLYPH_INK }, if on { ink } else { GLYPH_ALPHA * ink });
             }
         }
@@ -994,7 +1015,12 @@ impl ControlCenter {
         let cell = cell_at(self.grid, self.row, self.x).0;
         let text = match cell {
             Cell::Restart if self.restart_asked => "Press OK again",
-            Cell::Eye => if values.eye_comfort { "Eye Comfort: On" } else { "Eye Comfort: Off" },
+            Cell::Eye => match values.eye_comfort {
+                Some(true) => "Eye Comfort: On",
+                Some(false) => "Eye Comfort: Off",
+                None => "Eye Comfort",
+            },
+            Cell::Settings if self.grid == GRID => "Quick Settings",
             Cell::Settings | Cell::Art | Cell::ScreenOff | Cell::Restart => cell_label(cell),
             _ => return None,
         };
@@ -1304,7 +1330,7 @@ mod tests {
     fn a_disabled_sound_mode_cannot_open_or_apply_a_choice_in_either_controls_panel() {
         let look = Look::defaults();
         let previous = tvcontrols::values();
-        tvcontrols::patch(|values| values.sound_mode_available = false);
+        tvcontrols::patch(|values| values.sound_mode_available = Some(false));
         for grid in [GRID, QUICK_GRID] {
             let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
             panel.grid = grid;
@@ -1317,6 +1343,34 @@ mod tests {
             assert_eq!(tvcontrols::values().sound, previous.sound);
         }
         tvcontrols::patch(|values| *values = previous);
+    }
+
+    #[test]
+    fn neither_controls_panel_shows_missing_tv_values_as_defaults() {
+        for grid in [GRID, QUICK_GRID] {
+            let mut panel = panel();
+            panel.grid = grid;
+            let mut values = Controls::default();
+            for cell in [Cell::Sound, Cell::Picture, Cell::Sleep] {
+                assert_eq!(panel.tile_row(cell, &values).sub.as_deref(), Some("—"));
+                assert!(!ControlCenter::value_ready(cell, &values));
+            }
+            assert!(!ControlCenter::value_ready(Cell::Backlight, &values));
+            assert!(!ControlCenter::value_ready(Cell::Eye, &values));
+            assert!(ControlCenter::value_ready(Cell::Clock, &values));
+            assert!(ControlCenter::value_ready(Cell::Settings, &values));
+            let eye_row = grid.iter().position(|cells| cells.iter().any(|&(c, _)| c == Cell::Eye)).unwrap();
+            let eye_index = grid[eye_row].iter().position(|&(c, _)| c == Cell::Eye).unwrap();
+            panel.go_to(eye_row, start_of(grid, eye_row, eye_index));
+            assert_eq!(panel.caption(&values), Some((Cell::Eye, "Eye Comfort")));
+            values.sound_mode_available = Some(false);
+            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("Unavailable"));
+            values.sound_mode_available = Some(true);
+            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("—"));
+            assert!(!ControlCenter::value_ready(Cell::Sound, &values));
+            values.sound = Some("standard".into());
+            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("Standard"));
+        }
     }
 
     #[test]
@@ -1470,15 +1524,29 @@ mod tests {
         let (outgoing, opacity) = p.animated_caption(&values, 565).unwrap();
         assert_eq!(outgoing, "Screensaver");
         assert!(opacity > 0.0 && opacity < 1.0);
-        assert_eq!(p.animated_caption(&values, 621), Some(("All settings", 0.0)));
-        assert_eq!(p.animated_caption(&values, 900), Some(("All settings", 1.0)));
+        assert_eq!(p.animated_caption(&values, 621), Some(("Quick Settings", 0.0)));
+        assert_eq!(p.animated_caption(&values, 900), Some(("Quick Settings", 1.0)));
 
         press(&mut p, &[Key::Up], 910);
-        assert_eq!(p.animated_caption(&values, 910), Some(("All settings", 1.0)));
+        assert_eq!(p.animated_caption(&values, 910), Some(("Quick Settings", 1.0)));
         let (outgoing, opacity) = p.animated_caption(&values, 965).unwrap();
-        assert_eq!(outgoing, "All settings");
+        assert_eq!(outgoing, "Quick Settings");
         assert!(opacity > 0.0 && opacity < 1.0);
         assert_eq!(p.animated_caption(&values, 1_021), None);
+    }
+
+    #[test]
+    fn home_control_center_opens_lg_quick_settings_without_changing_the_overlay_tile() {
+        for (grid, caption, action) in [(GRID, "Quick Settings", "quick-settings"), (QUICK_GRID, "All settings", "settings")] {
+            let mut p = panel();
+            p.grid = grid;
+            let (row, col) = grid.iter().enumerate().find_map(|(row, cells)| {
+                cells.iter().position(|&(cell, _)| cell == Cell::Settings).map(|col| (row, col))
+            }).unwrap();
+            p.go_to(row, start_of(grid, row, col));
+            assert_eq!(p.caption(&tvcontrols::values()), Some((Cell::Settings, caption)));
+            assert_eq!(p.react(Key::Ok, 0), Outcome::Action(action));
+        }
     }
 
     #[test]
