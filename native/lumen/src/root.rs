@@ -512,6 +512,113 @@ pub fn get_setting(key: &'static str, then: impl FnOnce(Result<String, String>) 
     run(get_setting_command(key), 6000, move |out| then(out.and_then(|text| setting_in_reply(key, &text))));
 }
 
+const GET_VALUES: &str = "luna://com.webos.settingsservice/getSystemSettingValues";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PictureSignal {
+    pub(crate) input: String,
+    pub(crate) range: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PictureChoices {
+    pub signal: PictureSignal,
+    pub current: String,
+    pub modes: Vec<String>,
+}
+
+fn picture_code(value: &Value) -> Option<String> {
+    value.as_str()
+        .filter(|s| (1..=80).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        .map(str::to_owned)
+}
+
+fn current_picture(reply: &Value) -> Option<(PictureSignal, String)> {
+    let d = &reply["dimension"];
+    let signal = PictureSignal { input: picture_code(&d["input"])?, range: picture_code(&d["dynamicRange"])? };
+    let mode = picture_code(&reply["settings"]["pictureMode"])?;
+    Some((signal, mode))
+}
+
+fn available_picture_modes(reply: &Value) -> Option<Vec<String>> {
+    // LG returns codes for every signal, with context-specific flags.
+    let modes = reply["values"]["arrayExt"].as_array()?;
+    let mut visible = Vec::new();
+    for row in modes {
+        if row["visible"].as_bool() == Some(true) && row["active"].as_bool() == Some(true) {
+            if let Some(mode) = picture_code(&row["value"]) {
+                if !visible.contains(&mode) {
+                    visible.push(mode);
+                }
+            }
+        }
+    }
+    (!visible.is_empty()).then_some(visible)
+}
+
+fn picture_read(uri: &'static str, payload: Value, then: impl FnOnce(bus::Reply) + Send + 'static) {
+    let command = luna_command(uri, payload.clone());
+    bus::call(uri, payload, 400, move |reply| match reply {
+        Ok(reply) => then(Ok(reply)),
+        Err(_) => run(Some(command), 1500, move |out| then(out.and_then(|text| bus::answered(&text)))),
+    });
+}
+
+fn picture_signal(then: impl FnOnce(Result<(PictureSignal, String), String>) + Send + 'static) {
+    picture_read(GET_SETTINGS, json!({"category": "picture", "keys": ["pictureMode"]}), move |reply| {
+        then(reply.and_then(|reply| current_picture(&reply).ok_or_else(|| "Could not read the current picture signal".into())));
+    });
+}
+
+fn scoped_picture_choices(before: PictureSignal, after: PictureSignal, current: String, modes: Vec<String>) -> Result<PictureChoices, String> {
+    if before != after {
+        return Err("Picture signal changed. Reopen Picture Mode.".into());
+    }
+    Ok(PictureChoices { signal: after, current, modes })
+}
+
+pub(crate) fn picture_choices(then: impl FnOnce(Result<PictureChoices, String>) + Send + 'static) {
+    picture_signal(move |before| {
+        let (before, _) = match before { Ok(signal) => signal, Err(why) => return then(Err(why)) };
+        picture_read(GET_VALUES, json!({"category": "picture", "key": "pictureMode"}), move |reply| {
+            let modes = match reply.and_then(|r| available_picture_modes(&r).ok_or_else(|| "No picture modes available".into())) {
+                Ok(modes) => modes,
+                Err(why) => return then(Err(why)),
+            };
+            picture_signal(move |after| {
+                then(after.and_then(|(after, current)| scoped_picture_choices(before, after, current, modes)));
+            });
+        });
+    });
+}
+
+fn picture_choice_payload(opened: &PictureSignal, live: &PictureChoices, value: &str) -> Result<Value, String> {
+    if opened != &live.signal {
+        return Err("Picture signal changed. Reopen Picture Mode.".into());
+    }
+    if !live.modes.iter().any(|mode| mode == value) {
+        return Err("That picture mode is no longer available".into());
+    }
+    // Target this profile even if the television changes signal between the
+    // recheck and applying the setting. Never write this code to a new profile.
+    Ok(json!({"category": "picture", "settings": {"pictureMode": value},
+        "dimension": {"input": opened.input, "dynamicRange": opened.range}}))
+}
+
+pub(crate) fn set_picture_choice(opened: PictureSignal, value: String, then: impl FnOnce(Result<(), String>) + Send + 'static) {
+    picture_choices(move |live| {
+        let payload = match live.and_then(|live| picture_choice_payload(&opened, &live, &value)) {
+            Ok(payload) => payload,
+            Err(why) => return then(Err(why)),
+        };
+        run(Some(luna_command(SET_SETTINGS, payload)), 6000, move |reply| {
+            then(reply.and_then(|text| bus::answered(&text)).and_then(|value| {
+                if value["returnValue"].as_bool() == Some(true) { Ok(()) } else { Err("Couldn't change the picture mode".into()) }
+            }));
+        });
+    });
+}
+
 pub fn set_setting(key: &str, value: &str, then: impl FnOnce(Result<(), String>) + Send + 'static) {
     let refused = format!("the TV refused {key}={value}");
     run(set_setting_command(key, value), 6000, move |out| {
@@ -593,6 +700,36 @@ pub fn append_log(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_mode_list_uses_the_tvs_visible_active_codes_without_guessing() {
+        let modes = |visible, off| json!({"values":{"arrayExt":[
+            {"value":visible,"visible":true,"active":true},
+            {"value":off,"visible":false,"active":true},
+            {"value":"unavailable","visible":true,"active":false},
+            {"value":visible,"visible":true,"active":true},
+            {"value":"with spaces","visible":true,"active":true}
+        ]}});
+        for (yes, hidden) in [("normal", "hdrStandard"), ("hdrCinemaBright", "normal"), ("dolbyHdrCinema", "hdrCinema")] {
+            assert_eq!(available_picture_modes(&modes(yes, hidden)), Some(vec![yes.to_string()]));
+        }
+        assert!(available_picture_modes(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn picture_mode_write_does_not_cross_input_or_dynamic_range() {
+        let read = |input, range, mode| current_picture(&json!({"dimension":{"input":input,"dynamicRange":range},"settings":{"pictureMode":mode}})).unwrap();
+        let (sdr, normal) = read("default", "sdr", "normal");
+        let (hdr, cinema) = read("default", "hdr", "hdrCinema");
+        let (hdmi, _) = read("hdmi1", "hdr", "hdrCinema");
+        assert!(scoped_picture_choices(sdr.clone(), hdr.clone(), normal, vec!["normal".into()]).is_err());
+        let active = scoped_picture_choices(hdr.clone(), hdr.clone(), cinema, vec!["hdrVivid".into(),"hdrCinema".into()]).unwrap();
+        assert!(picture_choice_payload(&sdr, &active, "hdrVivid").is_err());
+        assert!(picture_choice_payload(&hdmi, &active, "hdrVivid").is_err());
+        assert!(picture_choice_payload(&hdr, &active, "dolbyHdrCinema").is_err());
+        let payload = picture_choice_payload(&hdr, &active, "hdrVivid").unwrap();
+        assert_eq!(payload, json!({"category":"picture","dimension":{"input":"default","dynamicRange":"hdr"},"settings":{"pictureMode":"hdrVivid"}}));
+    }
 
     #[test]
     fn the_open_apps_are_read_from_the_app_managers_running_list() {
