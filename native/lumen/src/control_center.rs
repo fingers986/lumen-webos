@@ -494,9 +494,11 @@ impl ControlCenter {
         let (deadline, wait) = self.open_pending?;
         let left = deadline.wrapping_sub(now) as i32;
         let quick = self.grid == QUICK_GRID;
-        if left > 0 && !tvcontrols::values().ready(!quick) {
+        let values = tvcontrols::values();
+        if left > 0 && !values.ready(!quick) {
             return Some(left as u32);
         }
+        self.initial_control_focus(&values);
         self.open_pending = None;
         self.drawn_at_rest = false;
         self.pour(wait, now);
@@ -622,7 +624,7 @@ impl ControlCenter {
         self.settle(now);
         let before = self.focused_bead();
         let outcome = match self.kind {
-            Kind::Controls => self.controls_key(key, now),
+            Kind::Controls => self.controls_key(key, now, &tvcontrols::values()),
             Kind::Inputs(_) => self.inputs_key(key, now),
         };
         self.lift_focused(before, now);
@@ -683,7 +685,39 @@ impl ControlCenter {
         self.restart_asked = false;
     }
 
-    fn controls_key(&mut self, key: Key, now: u32) -> Outcome {
+    fn enabled_column(&self, row: usize, x: usize, values: &Controls) -> Option<usize> {
+        self.grid[row].iter()
+            .scan(0, |start, &(cell, width)| {
+                let left = *start;
+                *start += width;
+                Some((cell, left, *start - 1))
+            })
+            .filter(|&(cell, _, _)| Self::cell_enabled(cell, values))
+            .map(|(_, left, right)| x.clamp(left, right))
+            .min_by_key(|col| x.abs_diff(*col))
+    }
+
+    fn move_off_disabled(&mut self, values: &Controls) -> bool {
+        if self.menu.is_some() || Self::cell_enabled(cell_at(self.grid, self.row, self.x).0, values) {
+            return false;
+        }
+        if let Some(x) = self.enabled_column(self.row, self.x, values) {
+            self.go_to(self.row, x);
+            return true;
+        }
+        false
+    }
+
+    fn initial_control_focus(&mut self, values: &Controls) {
+        if self.move_off_disabled(values) {
+            let at = self.focused_bead().1;
+            for (i, bead) in self.beads.iter_mut().enumerate() {
+                bead.lift.set(if i == at { 1.0 } else { 0.0 });
+            }
+        }
+    }
+
+    fn controls_key(&mut self, key: Key, now: u32, values: &Controls) -> Outcome {
         if self.menu.as_ref().is_some_and(|m| m.ends_at.is_some()) {
             return Outcome::Stay;
         }
@@ -703,6 +737,11 @@ impl ControlCenter {
                 _ => Outcome::Stay,
             };
         }
+        // If Sound became unavailable since the last frame, OK from the old
+        // tile must not activate the tile that is about to gain focus.
+        if self.move_off_disabled(values) && key == Key::Ok {
+            return Outcome::Stay;
+        }
         let (cell, start) = cell_at(self.grid, self.row, self.x);
         match key {
             Key::Back => Outcome::Close,
@@ -718,8 +757,13 @@ impl ControlCenter {
             Key::Left | Key::Right => {
                 let cells = self.grid[self.row];
                 let i = cells.iter().position(|c| c.0 == cell).unwrap_or(0);
-                let j = if key == Key::Left { i.saturating_sub(1) } else { (i + 1).min(cells.len() - 1) };
-                if j != i {
+                let enabled = |j: &usize| Self::cell_enabled(cells[*j].0, values);
+                let j = if key == Key::Left {
+                    (0..i).rev().find(enabled)
+                } else {
+                    (i + 1..cells.len()).find(enabled)
+                };
+                if let Some(j) = j {
                     self.go_to(self.row, start_of(self.grid, self.row, j));
                 }
                 Outcome::Stay
@@ -727,12 +771,11 @@ impl ControlCenter {
             Key::Up if self.row == 0 => Outcome::Close,
             Key::Down if self.row == self.grid.len() - 1 && self.grid == GRID => self.double_down(now),
             Key::Down if self.row == self.grid.len() - 1 => Outcome::Stay,
-            Key::Up => {
-                self.go_to(self.row - 1, start);
-                Outcome::Stay
-            }
-            Key::Down => {
-                self.go_to(self.row + 1, start);
+            Key::Up | Key::Down => {
+                let row = if key == Key::Up { self.row - 1 } else { self.row + 1 };
+                if let Some(x) = self.enabled_column(row, start, values) {
+                    self.go_to(row, x);
+                }
                 Outcome::Stay
             }
             Key::Digit(_) => Outcome::Stay,
@@ -1135,6 +1178,10 @@ impl ControlCenter {
         if self.menu.as_ref().is_some_and(|m| !Self::cell_enabled(m.cell, &values)) {
             self.close_menu(false, now);
         }
+        let before = self.focused_bead();
+        if !self.closing && self.move_off_disabled(&values) {
+            self.lift_focused(before, now);
+        }
         let place = self.place(now);
         let (shown, ink) = (self.opened(now), self.ink.at(now).clamp(0.0, 1.0));
         let label_ink = self.label_ink(now);
@@ -1447,6 +1494,50 @@ mod tests {
             assert_eq!(tvcontrols::values().sound, previous.sound);
         }
         tvcontrols::patch(|values| *values = previous);
+    }
+
+    #[test]
+    fn dpad_skips_locked_sound_on_both_grids_and_starts_on_picture() {
+        let locked = Controls { sound_mode_available: Some(false), ..Controls::default() };
+        let unlocked = Controls { sound_mode_available: Some(true), ..Controls::default() };
+        for grid in [GRID, QUICK_GRID] {
+            let mut p = panel();
+            p.grid = grid;
+            let selected = |p: &ControlCenter| cell_at(p.grid, p.row, p.x).0;
+            p.initial_control_focus(&locked);
+            assert_eq!(selected(&p), Cell::Picture);
+            assert_eq!(p.beads[cell_index(grid, Cell::Picture)].lift.at(0), 1.0);
+            assert_eq!(p.controls_key(Key::Left, 1, &locked), Outcome::Stay);
+            assert_eq!(selected(&p), Cell::Picture);
+            p.go_to(1, 0);
+            p.controls_key(Key::Up, 2, &locked);
+            assert_eq!(selected(&p), Cell::Picture);
+
+            // Output becomes eligible again: focus stays on Picture until
+            // the user moves it. If Sound locks under the cursor, move once.
+            assert!(!p.move_off_disabled(&unlocked));
+            assert_eq!(selected(&p), Cell::Picture);
+            p.controls_key(Key::Left, 3, &unlocked);
+            assert_eq!(selected(&p), Cell::Sound);
+            assert_eq!(p.controls_key(Key::Ok, 4, &locked), Outcome::Stay);
+            assert_eq!(selected(&p), Cell::Picture);
+            assert!(p.menu.is_none());
+        }
+    }
+
+    #[test]
+    fn sound_menu_closes_before_focus_moves_to_picture_on_an_output_change() {
+        let locked = Controls { sound_mode_available: Some(false), ..Controls::default() };
+        for grid in [GRID, QUICK_GRID] {
+            let mut p = panel();
+            p.grid = grid;
+            p.open_menu(Cell::Sound, 1);
+            assert!(!p.move_off_disabled(&locked));
+            p.close_menu(false, 1000);
+            p.settle(p.menu.as_ref().unwrap().ends_at.unwrap());
+            assert!(p.move_off_disabled(&locked));
+            assert_eq!(cell_at(grid, p.row, p.x).0, Cell::Picture);
+        }
     }
 
     #[test]
