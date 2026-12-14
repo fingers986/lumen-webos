@@ -565,6 +565,39 @@ impl Draw {
         self.gfx.quad(&self.p.picture, to[0], to[1], to[2], to[3]);
     }
 
+    fn draw_blur_pass(&self, from: Tex, into: &Tex, step: (f32, f32), mul: f32) {
+        self.gfx.stretched_over(into);
+        self.p.blur.bind(0, c"u_tex", from.tex);
+        self.p.blur.set2(c"u_step", step.0, step.1);
+        self.p.blur.set1(c"u_mul", mul);
+        self.gfx.quad(&self.p.blur, 0.0, 0.0, DESIGN_W, DESIGN_H);
+    }
+
+    pub(crate) fn soften_panel_scene(&self, scene: Tex, filter: &mut [Tex; 2]) -> Option<Tex> {
+        if scene.tex == 0 {
+            return None;
+        }
+        let (w, h) = ((scene.w / 2).max(1), (scene.h / 2).max(1));
+        for target in filter.iter_mut() {
+            if target.tex == 0 || (target.w, target.h) != (w, h) {
+                self.gfx.free(target);
+                *target = self.gfx.blank(w, h);
+            }
+            if target.tex == 0 {
+                return None;
+            }
+        }
+        // The source is half the screen wide and full height. Both
+        // passes preserve its UV orientation and leave the main target intact.
+        const STEP_PX: f32 = 3.5;
+        unsafe { glDisable(GL_BLEND) };
+        self.draw_blur_pass(scene, &filter[0], (STEP_PX / (DESIGN_W * 0.5), 0.0), 1.0);
+        self.draw_blur_pass(filter[0], &filter[1], (0.0, STEP_PX / DESIGN_H), 1.0);
+        self.gfx.into_screen();
+        unsafe { glEnable(GL_BLEND) };
+        Some(filter[1])
+    }
+
     pub fn blurred(&self, from: Tex, halvings: i32, passes: i32, reach: f32, mul: f32) -> Tex {
         let mut current = Tex::default();
         let mut source = from;
@@ -582,11 +615,7 @@ impl Draw {
         let mut other = self.gfx.blank(current.w, current.h);
         for pass in 0..passes {
             for (into, from, step, mul) in [(&other, &current, (reach / current.w as f32, 0.0), 1.0), (&current, &other, (0.0, reach / current.h as f32), if pass == passes - 1 { mul } else { 1.0 })] {
-                self.gfx.stretched_over(into);
-                self.p.blur.bind(0, c"u_tex", from.tex);
-                self.p.blur.set2(c"u_step", step.0, step.1);
-                self.p.blur.set1(c"u_mul", mul);
-                self.gfx.quad(&self.p.blur, 0.0, 0.0, DESIGN_W, DESIGN_H);
+                self.draw_blur_pass(*from, into, step, mul);
             }
         }
         self.gfx.free(&mut other);

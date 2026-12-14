@@ -590,6 +590,7 @@ pub struct Home {
     menu: Menu,
     menu_backdrop: Tex,
     panel_grid_backdrop: Tex,
+    panel_grid_filter: [Tex; 2],
     folder: Option<(String, Vec<Tile>)>,
     folder_index: usize,
     folder_scroll: Anim,
@@ -868,6 +869,7 @@ impl Home {
             menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
             menu_backdrop: Tex::default(),
             panel_grid_backdrop: Tex::default(),
+            panel_grid_filter: [Tex::default(); 2],
             folder: None,
             folder_index: 0,
             folder_scroll: Anim::still(0.0),
@@ -1005,14 +1007,24 @@ impl Home {
 
     pub(crate) fn panel_grid_scene(&mut self, d: &Draw, now: u32, controls: bool) -> Option<(Tex, [f32; 4])> {
         if !controls || !self.panel_shows_app_grid(now) {
-            d.gfx.free(&mut self.panel_grid_backdrop);
+            self.release_panel_grid_scene(d);
             return None;
         }
         // The right half covers the control rows, their opening path and menu
         // glass with room for lens distortion. Copy from the Home framebuffer
         // before the panel draws itself. This does not reach other webOS apps.
         let uv = d.gfx.capture_screen(&mut self.panel_grid_backdrop, [DESIGN_W * 0.5, 0.0, DESIGN_W * 0.5, DESIGN_H])?;
-        Some((self.panel_grid_backdrop, uv))
+        // The ordinary glasses sample a preblurred wallpaper. Apply the
+        // same ordering to the grid: soften the live copy, then refract it.
+        let filtered = d.soften_panel_scene(self.panel_grid_backdrop, &mut self.panel_grid_filter)?;
+        Some((filtered, uv))
+    }
+
+    fn release_panel_grid_scene(&mut self, d: &Draw) {
+        d.gfx.free(&mut self.panel_grid_backdrop);
+        for texture in &mut self.panel_grid_filter {
+            d.gfx.free(texture);
+        }
     }
 
     pub(crate) fn glass_home_veil_at(&self, now: u32) -> Option<(Tex, Tex, f32)> {
@@ -1035,6 +1047,7 @@ impl Home {
 
     pub fn backdrop_bytes(&self) -> usize {
         self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes() + self.menu_backdrop.bytes() + self.panel_grid_backdrop.bytes()
+            + self.panel_grid_filter.iter().map(Tex::bytes).sum::<usize>()
     }
 
     pub fn look_changed(&mut self, d: &mut Draw) {
@@ -2255,7 +2268,7 @@ impl Home {
         self.tile_hover = TileHover::Navigation;
         self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.menu_backdrop);
-        d.gfx.free(&mut self.panel_grid_backdrop);
+        self.release_panel_grid_scene(d);
         d.let_go(|key| !key.starts_with("icon:"));
     }
 
