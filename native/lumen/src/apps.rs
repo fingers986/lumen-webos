@@ -1,6 +1,9 @@
 use serde_json::Value;
 
-pub const HIDDEN_IDS: [&str; 2] = ["com.samrenfrew.lumen.native", "google.assistant.promo"];
+pub const HIDDEN_IDS: [&str; 4] = [
+    "com.samrenfrew.lumen.native", "google.assistant.promo",
+    "com.fingers986.lumen.shortcut.settings", "com.fingers986.lumen.shortcut.home",
+];
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Icon {

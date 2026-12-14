@@ -4,9 +4,9 @@
 #    come up, opens the launcher instead (polling, because luna-send buffers a subscription's output when it is piped). The launcher's own
 #    "LG Home" button touches /tmp/allow_lg_home first, so LG Home can still be opened on purpose (it then stays until you leave it).
 #  - After the TV wakes (power state back to Active, or a gap in this loop's once-a-second ticks, which means it was suspended) and after a boot:
-#    opens Lumen as soon as the screen is on, whatever the TV opened: every switch-on opens Lumen. An app opened by hand since the wake stays. resume.sh acts first, at "Prepare Resume";
-#    this is the fallback. During a wake the loop ticks every 0.5 s and retries each tick until Lumen has stayed in front for WAKE_SETTLE
-#    seconds, or WAKE_SECS have passed; after that, apps are left alone. Only while Settings > Home and Power opens Lumen at power-on
+#    resume.sh acts first, at "Prepare Resume". This is the fallback once the screen is on.
+#    Retry only until Lumen first reaches the foreground, the user chooses an app or input, or the wake window expires.
+#    After that, the foreground app is left alone until the next wake. Only while Settings > Home and Power opens Lumen at power-on
 #    (home-setup.sh power-on on leaves POWERON_SUM); also switched off by /var/lib/homehook/no-wake-launch.
 #  - About a minute after a boot, if no Lumen build is open, starts Lumen hidden (a preload launch), so the first Home press after a boot into
 #    Live TV is warm, not a cold start. Switching off (power state "Active Standby") closes every app but Live TV, so the same is done 10 s
@@ -60,7 +60,7 @@ NOWAKE_FLAG=/var/lib/homehook/no-wake-launch
 POWERON_SUM=/var/lib/homehook/bootd-override.md5   # written by home-setup.sh power-on on, removed by power-on off
 APPS_HOME=/usr/palm/applications/$LGHOME   # mounted over by home-setup.sh native-home on (the stand-in)
 WAKE_SECS=30
-WAKE_SETTLE=3
+WAKE_LOG=/tmp/homehook.log
 NOPRELOAD_FLAG=/var/lib/homehook/no-boot-preload
 RECENT=/var/lib/homehook/recent
 BL_SCHEDULE=/var/lib/homehook/backlight-schedule
@@ -82,6 +82,12 @@ IMMICH_CONFIG=/var/lib/homehook/immich.json
 GEAR=/var/lib/homehook/gear.sh
 LIVETV=com.webos.app.livetv
 KEYBINDS=/home/root/.config/lginputhook/keybinds.json
+MAHTA_KEYS=/var/lib/homehook/mahta-shortcuts
+MAHTA_BACKUP=/var/lib/homehook/mahta-shortcut-bindings.json
+MAHTA_SYNC=/var/lib/homehook/mahta-keys.py
+MAHTA_APP=org.kevinlworthington.lginputhook
+MAHTA_SETTINGS=com.fingers986.lumen.shortcut.settings
+MAHTA_HOME=com.fingers986.lumen.shortcut.home
 MANUAL_OPEN=/media/developer/lumen/manual-open
 last_side_binds=""
 prev=""
@@ -94,7 +100,6 @@ saverapp=""
 pwprev=""
 lastme=""
 pwlast=""
-mesince=0
 launchpid=0
 tick=$(date +%s)
 wakeuntil=$((tick + 90))   # a boot counts as a wake; LG Home may take a while to come up
@@ -164,31 +169,45 @@ stop_preload() {
 
 # remembers an app that came to the front in $RECENT (plain app ids only; Lumen, Frame and LG Home are left out)
 note_recent() {
-  case "$1" in ''|$LGHOME|$FRAME) return ;; esac
+  case "$1" in ''|$LGHOME|$FRAME|$MAHTA_SETTINGS|$MAHTA_HOME) return ;; esac
   for id in $ME; do [ "$1" = "$id" ] && return; done
   printf '%s' "$1" | grep -qE '^[A-Za-z0-9._-]+$' || return
   { echo "$1"; [ -f "$RECENT" ] && grep -vxF "$1" "$RECENT"; } | head -n 8 > "$RECENT.tmp" && mv "$RECENT.tmp" "$RECENT"
 }
 
 # rewrites the LIST (787) and GUIDE (362) binds for $1 = live (both open the guide, GUIDE on its Full guide) or away (GUIDE opens Lumen's Guide, LIST unbound), keeping
-# every other bind; the file is written only when it changes
+# every other bind. If Overlay Guide is off, release both of its keys to the TV.
 guide_binds() {
-  python3 - "$KEYBINDS" "$1" "$GUIDE" "$(me_target)" "$OVERLAY" <<'PY' 2>>/tmp/homehook.log
+  [ "$GUIDE" = none ] && set -- off
+  python3 - "$KEYBINDS" "$1" "$GUIDE" "$(me_target)" "$OVERLAY" "$ME" <<'PY' 2>>/tmp/homehook.log
 import json, sys
-path, mode, guide, lumen, overlay = sys.argv[1:6]
+path, mode, guide, lumen, overlay, home_apps = sys.argv[1:7]
 try:
     with open(path) as f: binds = json.load(f)
-except Exception:
+except FileNotFoundError:
     binds = {}
+if not isinstance(binds, dict):
+    sys.exit("keybinds: expected a JSON object; left unchanged")
 want = dict(binds)
-if mode == 'live':
+
+def open_lumen_guide(app):
+    return {'action': 'exec', 'command': 'luna-send -n 1 luna://com.webos.applicationManager/launch \'{"id":"%s","params":{"view":"guide"}}\'' % app}
+
+if mode == 'off':
+    old_guides = (overlay, 'com.samrenfrew.lumen.native.guide', 'com.samrenfrew.lumen.guide')
+    for key in ('787', '362'):
+        current = want.get(key)
+        if (isinstance(current, dict) and current.get('action') == 'launch' and current.get('id') in old_guides
+            or key == '362' and any(current == open_lumen_guide(app) for app in home_apps.split())):
+            want.pop(key, None)
+elif mode == 'live':
     asked = {'mode': 'guide'} if guide == overlay else {}
     want['787'] = {'action': 'launch', 'id': guide, 'params': asked} if asked else {'action': 'launch', 'id': guide}
     want['362'] = {'action': 'launch', 'id': guide, 'params': dict(asked, view='full')}
 else:
     want.pop('787', None)
     if lumen:
-        want['362'] = {'action': 'exec', 'command': 'luna-send -n 1 luna://com.webos.applicationManager/launch \'{"id":"%s","params":{"view":"guide"}}\'' % lumen}
+        want['362'] = open_lumen_guide(lumen)
     else:
         want.pop('362', None)
 if want != binds:
@@ -216,25 +235,36 @@ guide_follow() {
 # app is in front at the press. (A bind rewritten as the app in front changed was stale for a few seconds, and the gear then opened
 # Lumen over the app.) Home (773) opens the installed Lumen build, and is left to the TV when none is: a bind naming an uninstalled
 # Lumen made Home do nothing. With Lumen Overlay installed, Home runs home.sh instead, which opens the Dock over other apps, unless
-# its Dock is switched off. Every other bind is kept; the file is written only when it changes.
+# its Dock is switched off. Turning the Overlay Dock off releases the Overlay's Home bind;
+# it does not change an independently configured Home app.
 gear_bind() {
   pick_side_apps
   quick=""; [ -d "$APPS/$QUICK" ] && [ -f "$GEAR" ] && quick=$GEAR
   homekey=""; [ -d "$APPS/$OVERLAY" ] && [ -f "$HOMEKEY" ] && [ ! -f "$OVERLAY_OFF-dock-off" ] && homekey=$HOMEKEY
-  python3 - "$KEYBINDS" "$quick" "$(me_target)" "$homekey" <<'PY' 2>>/tmp/homehook.log
+  overlay_installed=0; [ -d "$APPS/$OVERLAY" ] && overlay_installed=1
+  python3 - "$KEYBINDS" "$quick" "$(me_target)" "$homekey" "$overlay_installed" "$GEAR" "$HOMEKEY" <<'PY' 2>>/tmp/homehook.log
 import json, os, sys
-path, gear, lumen, homekey = sys.argv[1:5]
+path, gear, lumen, homekey, overlay, gear_script, dock_script = sys.argv[1:8]
 try:
     with open(path) as f: binds = json.load(f)
-except Exception:
+except FileNotFoundError:
     binds = {}
+if not isinstance(binds, dict):
+    sys.exit("keybinds: expected a JSON object; left unchanged")
 want = dict(binds)
+
+def script(path):
+    return {'action': 'exec', 'command': 'sh ' + path}
+
 if gear:
-    want['139'] = {'action': 'exec', 'command': 'sh ' + gear}
-else:
+    want['139'] = script(gear)
+elif want.get('139') == script(gear_script):
     want.pop('139', None)
 if lumen and homekey:
-    want['773'] = {'action': 'exec', 'command': 'sh ' + homekey}
+    want['773'] = script(homekey)
+elif overlay == '1':
+    if want.get('773') == script(dock_script):
+        want.pop('773', None)
 elif lumen:
     want['773'] = {'action': 'launch', 'id': lumen}
 else:
@@ -331,6 +361,25 @@ quick_start() {
 
 # Re-read the key bindings when a side app is enabled, installed or removed
 # without a foreground change. Do not launch an overlay to refresh its keys.
+# Opt-in only. Once chosen, Off restores the two saved bindings without
+# handing them back to the legacy writer. Guide/LIST are not touched in this lane.
+mahta_owns_shortcuts() {
+  [ -f "$MAHTA_KEYS" ] || [ -s "$MAHTA_BACKUP" ]
+}
+
+mahta_wants_shortcuts() {
+  mahta_quick=0
+  mahta_dock=0
+  [ "$(cat "$MAHTA_KEYS" 2>/dev/null)" = on ] &&
+    [ -r "$APPS/$MAHTA_APP/appinfo.json" ] && [ -r "$APPS/$OVERLAY/appinfo.json" ] || return 0
+  if [ "$QUICK" = "$OVERLAY" ] && [ -r "$GEAR" ] && [ -r "$APPS/$MAHTA_SETTINGS/appinfo.json" ]; then
+    mahta_quick=1
+  fi
+  if [ -r "$HOMEKEY" ] && [ ! -f "$OVERLAY_OFF-dock-off" ] && [ -r "$APPS/$MAHTA_HOME/appinfo.json" ]; then
+    mahta_dock=1
+  fi
+}
+
 side_bind_state() {
   for id in "$GUIDE" "$QUICK" "$OVERLAY"; do
     [ -d "$APPS/$id" ] && printf '%s:' "$id" || printf 'none:'
@@ -372,6 +421,22 @@ wake_open() {
   ( r=$(luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$target\"}" </dev/null 2>&1)
     echo "$(date +%T) wake: open $target over ${1:-nothing}: $r" >> /tmp/homehook.log ) &
   launchpid=$!
+}
+
+# The first foreground Home completes this wake, even if the user immediately
+# leaves it. A manual launch also ends the whole wake window, not just one retry.
+wake_follow() {
+  [ "$now" -lt "$wakeuntil" ] && wake_wanted && [ "$pwstate" = Active ] || return 0
+  if [ -n "$front" ]; then
+    wakeuntil=0
+    echo "$(date +%T) wake: Lumen reached foreground; automatic Home finished" >> "$WAKE_LOG"
+  elif opened_from_lumen "" || opened_by_hand "$app"; then
+    wakeuntil=0
+    echo "$(date +%T) wake: manual app or input launch; automatic Home stopped" >> "$WAKE_LOG"
+  elif [ "$app" != "$LGHOME" ] || ! grep -q " $APPS_HOME " /proc/mounts; then
+    # The mounted stand-in for LG Home opens Lumen itself.
+    wake_open "$app"
+  fi
 }
 
 # minutes since midnight for "HH:MM" (a leading zero stripped, so 08 and 09 are not read as octal)
@@ -499,38 +564,39 @@ while true; do
     wakeuntil=$((now + WAKE_SECS)); last=0; wakefrom=$(date -u +%Y%m%d%H%M%S); wake_epoch=$now
     quickat=$((now + QUICK_WAKE_SECS))
     echo "$(date +%T) wake (gap ${gap}s, power $pwstate)" >> /tmp/homehook.log
-    # before the foreground query: right after a wake each query can take seconds
-    wake_wanted && [ "$pwstate" = Active ] && wake_open ""
     stop_preload
   fi
   pick_side_apps
   out=$(luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{}' </dev/null 2>/dev/null)
   front=$(me_in_front "$out") && lastme=$front
   app=$(printf '%s' "$out" | sed -n 's/.*"appId":"\([^"]*\)".*/\1/p')
-  side_binds=$(side_bind_state)
+  wake_follow
+  mahta_mode=0
+  if mahta_owns_shortcuts; then
+    mahta_mode=1
+    mahta_wants_shortcuts
+    side_binds="mahta:$mahta_quick:$mahta_dock"
+    if [ "$side_binds" != "$last_side_binds" ] &&
+      python3 "$MAHTA_SYNC" "$KEYBINDS" "$MAHTA_BACKUP" "$mahta_quick" "$mahta_dock" 2>>/tmp/homehook.log; then
+      last_side_binds=$side_binds
+    fi
+  else
+    side_binds=$(side_bind_state)
+  fi
   if [ -n "$app" ] && [ "$app" != "$prevapp" ]; then
-    guide_follow "$app" "$prevapp"; gear_bind; quick_start "$app in front"
-    prevapp=$app; note_recent "$app"; blsoon=$((now + 3)); last_side_binds=$side_binds
-  elif [ -n "$app" ] && [ "$side_binds" != "$last_side_binds" ]; then
+    if [ "$mahta_mode" = 0 ]; then
+      guide_follow "$app" "$prevapp"
+      gear_bind
+      last_side_binds=$side_binds
+    fi
+    quick_start "$app in front"
+    prevapp=$app; note_recent "$app"; blsoon=$((now + 3))
+  elif [ "$mahta_mode" = 0 ] && [ -n "$app" ] && [ "$side_binds" != "$last_side_binds" ]; then
     if [ "$app" = "$LIVETV" ] && [ -d "$APPS/$GUIDE" ]; then guide_binds live; else guide_binds away; fi
     gear_bind
     last_side_binds=$side_binds
   fi
   if [ "$quickat" -gt 0 ] && [ "$now" -ge "$quickat" ]; then quickat=0; [ "$pwstate" = Active ] && quick_start "after a wake"; fi
-  # wake: Lumen in front as soon as the screen is on, whatever the TV opened
-  if [ -n "$front" ]; then [ "$mesince" -eq 0 ] && mesince=$now; else mesince=0; fi
-  if [ "$now" -lt "$wakeuntil" ] && wake_wanted && [ "$pwstate" = Active ]; then
-    if [ -n "$front" ]; then
-      # settled: the TV can still put its own app over Lumen in the first seconds, so the wake ends only once Lumen has stayed up
-      [ $((now - mesince)) -ge "$WAKE_SETTLE" ] && wakeuntil=0
-    elif [ "$app" != "$LGHOME" ] || ! grep -q " $APPS_HOME " /proc/mounts; then
-      # LG Home's id is the stand-in while the takeover is mounted, and the stand-in opens Lumen itself
-      if opened_by_hand "$app"; then
-        wakeuntil=0
-        echo "$(date +%T) wake: $app was opened by hand, left in front" >> /tmp/homehook.log
-      else wake_open "$app"; fi
-    fi
-  fi
   case "$out" in
     *'"appId":"'$LGHOME'"'*)
       # LG Home is in front. Unless the launcher's own LG Home button just asked for it, send it to the launcher, and keep trying (every 3 s) until it

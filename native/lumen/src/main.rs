@@ -76,6 +76,7 @@ const PLAIN_H: i32 = 216;
 const BOOT_WINDOW_MS: u128 = 5000;
 const HOME_DOCK_IDLE_MS: u32 = 30_000;
 const APP_LIST_REFRESH_MS: u32 = 15_000;
+const TILE_CONTEXT_HOLD_MS: u32 = 300;
 const SHOT_SETTLED_MS: u32 = 100_000;
 const FIXED_UNIX_NOW: u64 = 1_795_555_020;
 const SHOT_MAY_DIFFER_BY: i32 = 8;
@@ -123,6 +124,7 @@ enum PointerClick {
 struct PointerPress {
     target: PointerClick,
     start: (f32, f32),
+    current: (f32, f32),
     button: u8,
     at: u32,
 }
@@ -130,6 +132,10 @@ struct PointerPress {
 const MAX_TAP_DRIFT: f32 = 18.0;
 
 impl PointerPress {
+    fn new(target: PointerClick, start: (f32, f32), button: u8, at: u32) -> Self {
+        Self { target, start, current: start, button, at }
+    }
+
     fn near(&self, point: (f32, f32)) -> bool {
         (self.start.0 - point.0).hypot(self.start.1 - point.1) <= MAX_TAP_DRIFT
     }
@@ -137,6 +143,12 @@ impl PointerPress {
     fn releases_on(&self, target: Option<PointerClick>, point: (f32, f32), button: u8) -> bool {
         self.button == button && self.near(point) && Some(self.target) == target
     }
+}
+
+// None means the hold has reached its threshold and should fire now.
+fn hold_time_left(since: u32, now: u32, threshold: u32) -> Option<u32> {
+    let left = threshold.saturating_sub(now.wrapping_sub(since));
+    (left > 0).then_some(left)
 }
 
 struct HomeOrderPreview {
@@ -1168,8 +1180,12 @@ impl App {
             return;
         }
         let (dx, dy) = self.pointer_coords(x, y);
-        if self.pointer_press.is_some_and(|press| !press.near((dx, dy))) {
-            self.pointer_press = None;
+        if let Some(press) = self.pointer_press.as_mut() {
+            if press.near((dx, dy)) {
+                press.current = (dx, dy);
+            } else {
+                self.pointer_press = None;
+            }
         }
         if let Some(saver) = self.saver.as_mut() {
             self.redraw |= saver.pointer_move(dx, dy, ticks());
@@ -1251,7 +1267,32 @@ impl App {
         if !matches!(target, PointerClick::Saver(_)) {
             self.pointer_moved(x, y);
         }
-        self.pointer_press = Some(PointerPress { target, start, button, at });
+        self.pointer_press = Some(PointerPress::new(target, start, button, at));
+    }
+
+    fn pointer_hold_threshold(&self, target: home::HomePointerTarget) -> Option<u32> {
+        Some(match self.home.pointer_hold_action(target)? {
+            home::PointerHold::Lift => home::HOLD_MS,
+            home::PointerHold::Menu => TILE_CONTEXT_HOLD_MS,
+        })
+    }
+
+    fn pointer_hold_wait_ms(&mut self, now: u32) -> Option<u32> {
+        let press = self.pointer_press.filter(|press| press.button == 1)?;
+        let PointerClick::Home(target) = press.target else { return None };
+        let threshold = self.pointer_hold_threshold(target)?;
+        if !press.releases_on(self.pointer_target(press.current, now), press.current, 1) {
+            return None;
+        }
+        if let Some(left) = hold_time_left(press.at, now, threshold) {
+            return Some(left);
+        }
+        if self.home.pointer_hold(&self.draw, target, now) {
+            // Release must not drop the newly lifted tile or activate a menu item.
+            self.pointer_press = None;
+            self.redraw = true;
+        }
+        None
     }
 
     fn pointer_up(&mut self, x: i32, y: i32, button: u8) {
@@ -1262,14 +1303,17 @@ impl App {
         if !press.releases_on(self.pointer_target(point, now), point, button) {
             return;
         }
-        if button == 3 || now.wrapping_sub(press.at) >= home::HOLD_MS {
-            if matches!(press.target, PointerClick::Home(_))
-                && self.home.pointer_context(&self.draw, dx, dy, now)
+        if button == 3 {
+            self.redraw |= matches!(press.target, PointerClick::Home(_))
+                && self.home.pointer_context(&self.draw, dx, dy, now);
+            return;
+        }
+        // If the event loop got down/up together, still handle a completed hold once.
+        if let PointerClick::Home(target) = press.target {
+            if self.pointer_hold_threshold(target).is_some_and(|threshold| hold_time_left(press.at, now, threshold).is_none())
+                && self.home.pointer_hold(&self.draw, target, now)
             {
                 self.redraw = true;
-                return;
-            }
-            if button == 3 {
                 return;
             }
         }
@@ -1326,28 +1370,20 @@ impl App {
         self.hold_context = if self.screen.is_none() { self.home.hold_context_target() } else { None };
     }
 
+    fn home_hold_context_current(&self, target: &(bool, String)) -> bool {
+        !self.hidden && !self.on_its_own() && self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
+            && self.saver.is_none() && self.saver_at.is_none() && self.lab.is_none()
+            && self.home.hold_context_target().as_ref() == Some(target)
+    }
+
     fn ok_up(&mut self) {
-        let Some(since) = self.held_since else { return };
-        if let Some(target) = self.hold_context.take() {
-            self.held_since = None;
-            // A hold must not move from its original tile to another target.
-            if self.hidden || self.on_its_own() || self.screen.is_some() || self.panel.is_some() || self.guide.is_some()
-                || self.saver.is_some() || self.saver_at.is_some() || self.lab.is_some() || self.home.hold_context_target() != Some(target) {
-                return;
-            }
-            let now = ticks();
-            if now.wrapping_sub(since) >= home::HOLD_MS {
-                self.touched_at = now;
-                self.home_idle_since = None;
-                self.home.hold(&self.draw, now);
-                self.redraw = true;
-                return;
-            }
-            return self.key(Key::Ok);
+        if self.held_since.is_none() {
+            return;
         }
-        self.hold_wait_ms();
+        self.hold_wait_ms(ticks());
         self.held_since = None;
-        if !self.hold_fired {
+        let target = self.hold_context.take();
+        if !self.hold_fired && target.as_ref().is_none_or(|target| self.home_hold_context_current(target)) {
             self.key(Key::Ok);
         }
     }
@@ -1393,23 +1429,32 @@ impl App {
         Some(idle_ms - left_alone)
     }
 
-    fn hold_wait_ms(&mut self) -> Option<u32> {
+    fn hold_wait_ms(&mut self, now: u32) -> Option<u32> {
         let since = self.held_since?;
-        if self.hold_fired || self.hold_context.is_some() {
+        if self.hold_fired {
             return None;
         }
-        let held = ticks().wrapping_sub(since);
-        if held >= home::HOLD_MS {
-            self.hold_fired = true;
-            self.redraw = true;
+        let threshold = if self.hold_context.is_some() { TILE_CONTEXT_HOLD_MS } else { home::HOLD_MS };
+        if let Some(left) = hold_time_left(since, now, threshold) {
+            return Some(left);
+        }
+        self.hold_fired = true;
+        self.redraw = true;
+        if let Some(target) = self.hold_context.as_ref() {
+            // Do not retarget a press if focus or the surface changed while holding.
+            if self.home_hold_context_current(target) {
+                self.touched_at = now;
+                self.home_idle_since = None;
+                self.home.hold(&self.draw, now);
+            }
+        } else {
             match self.screen.as_mut() {
-                Some(screen) => screen.hold(ticks()),
-                None if self.home.hold_context_target().is_none() => self.home.hold(&self.draw, ticks()),
+                Some(screen) => screen.hold(now),
+                None if self.home.hold_context_target().is_none() => self.home.hold(&self.draw, now),
                 None => {}
             }
-            return None;
         }
-        Some(home::HOLD_MS - held)
+        None
     }
 
     fn relaunched(&mut self, parameters: Value) {
@@ -2086,13 +2131,15 @@ fn run() -> i32 {
         }
         app.change_wallpaper_if_due();
         app.live_tick();
-        let hold_wait = app.hold_wait_ms();
+        let now = ticks();
+        let hold_wait = app.hold_wait_ms(now);
+        let pointer_hold_wait = app.pointer_hold_wait_ms(now);
         let idle_saver_wait = app.idle_wait_ms();
         let idle_dock_wait = app.home_dock_wait_ms(ticks());
         let app_list_wait = app.launch_points_wait_ms(ticks());
         let sound_mode_wait = if app.hidden { None } else { app.panel.as_mut().and_then(|panel| panel.sound_mode_wait_ms(ticks())) };
         app.preview_tick(ticks());
-        let hold_wait = hold_wait.into_iter().chain(app.guide_wait_ms()).chain(idle_saver_wait)
+        let hold_wait = hold_wait.into_iter().chain(pointer_hold_wait).chain(app.guide_wait_ms()).chain(idle_saver_wait)
             .chain(idle_dock_wait).chain(app_list_wait).chain(app.preview.wait_ms(ticks())).chain(sound_mode_wait).chain(side_wait).min();
         if !app.boot_written && first_frame_shown && app.began.elapsed().as_millis() >= BOOT_WINDOW_MS {
             app.write_boot_line();
@@ -2190,7 +2237,9 @@ mod tests {
         }
         let settings = Settings::parse(r#"{"appIds":["b","a","temporarily-unavailable"],"folders":[{"name":"Tools","appIds":["already-in-folder"]}]}"#).unwrap();
         let before = apps(&["a", "b", "hidden-by-user"]);
-        let after = apps(&["brand-new", "b", "hidden-by-user", "a", "already-in-folder", "brand-new", side_apps::OVERLAY_APP_ID]);
+        let after = apps(&["brand-new", "b", "hidden-by-user", "a", "already-in-folder", "brand-new",
+            side_apps::OVERLAY_APP_ID, "com.fingers986.lumen.shortcut.settings", "com.fingers986.lumen.shortcut.home"]);
+        assert!(!after.iter().any(|app| app.id.starts_with("com.fingers986.lumen.shortcut.")));
         assert_eq!(append_installed_apps(&before, &after, &settings).unwrap(), ["b", "a", "temporarily-unavailable", "brand-new"]);
         assert_eq!(append_installed_apps(&after, &after, &settings), None);
         assert_eq!(append_installed_apps(&[], &after, &settings), None);
@@ -2215,8 +2264,22 @@ mod tests {
     }
 
     #[test]
+    fn context_menu_opens_at_300ms_without_changing_the_reorder_threshold() {
+        let since = 500;
+        assert_eq!(hold_time_left(since, since, TILE_CONTEXT_HOLD_MS), Some(300));
+        assert_eq!(hold_time_left(since, since + 299, TILE_CONTEXT_HOLD_MS), Some(1));
+        assert_eq!(hold_time_left(since, since + 300, TILE_CONTEXT_HOLD_MS), None);
+        assert_eq!(hold_time_left(since, since + 300, home::HOLD_MS), Some(300));
+        assert_eq!(hold_time_left(since, since + 599, home::HOLD_MS), Some(1));
+        assert_eq!(hold_time_left(since, since + 600, home::HOLD_MS), None);
+        let since = u32::MAX - 150;
+        assert_eq!(hold_time_left(since, 148, TILE_CONTEXT_HOLD_MS), Some(1));
+        assert_eq!(hold_time_left(since, 149, TILE_CONTEXT_HOLD_MS), None);
+    }
+
+    #[test]
     fn cursor_release_only_activates_the_original_target_and_not_a_drag() {
-        let press = PointerPress { target: PointerClick::Panel(control_center::PointerTarget::Cell(1, 2)), start: (200.0, 112.0), button: 1, at: 5 };
+        let press = PointerPress::new(PointerClick::Panel(control_center::PointerTarget::Cell(1, 2)), (200.0, 112.0), 1, 5);
         assert!(press.releases_on(Some(press.target), (201.0, 120.0), 1));
         assert!(!press.releases_on(Some(PointerClick::Panel(control_center::PointerTarget::Cell(1, 3))), (205.0, 115.0), 1));
         assert!(!press.releases_on(None, (205.0, 115.0), 1));
@@ -2227,7 +2290,7 @@ mod tests {
     #[test]
     fn dismissing_on_the_backdrop_requires_a_tap_outside_the_same_overlay() {
         let target = PointerClick::Backdrop(Some(side_apps::Side::Quick));
-        let press = PointerPress { target, start: (500.0, 300.0), button: 1, at: 5 };
+        let press = PointerPress::new(target, (500.0, 300.0), 1, 5);
         assert!(press.releases_on(Some(target), (502.0, 302.0), 1));
         assert!(!press.releases_on(None, (502.0, 302.0), 1)); // Gap inside the panel.
         assert!(!press.releases_on(Some(PointerClick::Panel(control_center::PointerTarget::Cell(0, 0))), (502.0, 302.0), 1));
@@ -2237,7 +2300,7 @@ mod tests {
 
     #[test]
     fn clicking_an_open_panel_shortcut_cannot_activate_an_option_instead() {
-        let press = PointerPress { target: PointerClick::PanelDismiss, start: (1750.0, 116.0), button: 1, at: 5 };
+        let press = PointerPress::new(PointerClick::PanelDismiss, (1750.0, 116.0), 1, 5);
         assert!(press.releases_on(Some(PointerClick::PanelDismiss), (1750.0, 116.0), 1));
         assert!(!press.releases_on(Some(PointerClick::Panel(control_center::PointerTarget::Input(0))), (1750.0, 120.0), 1));
         assert!(!press.releases_on(None, (1750.0, 120.0), 1));

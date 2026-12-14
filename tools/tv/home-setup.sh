@@ -26,6 +26,7 @@
 #   sh home-setup.sh overlay <feature> on|off
 #                                       switches one of Lumen Overlay's features (guide, quick, saver, dock; docs/plans/one-overlay.md) on or
 #                                       off. Writes only the flag watch.sh reads (overlay-<feature>-off); nothing is installed or removed.
+#   sh home-setup.sh mahta-keys on|off  opt in to Settings and Home via Mahta, or restore their previous bindings.
 #   sh home-setup.sh retire-side        uninstalls the old side apps (Lumen Guide, Quick Settings and Screensaver), once Lumen Overlay is
 #                                       installed. The guard does it too.
 #   sh home-setup.sh guard              run at each boot (and each TV scripts restart) by 60-homehook: undoes the mounts if no Lumen
@@ -495,6 +496,22 @@ overlay_feature () {
   say "overlay $1: $2"
 }
 
+mahta_keys () {
+  case "$1" in
+    on)
+      for id in org.kevinlworthington.lginputhook "$OVERLAY" com.fingers986.lumen.shortcut.settings com.fingers986.lumen.shortcut.home; do
+        installed "$id" || { say "Mahta shortcuts: $id is not installed; nothing changed"; return 1; }
+      done
+      [ -r "$HH/mahta-keys.py" ] || { say "Mahta shortcuts: update TV scripts first"; return 1; }
+      ;;
+    off) ;;
+    *) echo "usage: mahta-keys on|off"; return 2 ;;
+  esac
+  printf '%s\n' "$1" > "$HH/mahta-shortcuts.new" &&
+    mv -f "$HH/mahta-shortcuts.new" "$HH/mahta-shortcuts" || return 1
+  say "Mahta shortcuts: $1; applies on the next Lumen watcher check"
+}
+
 case "$1" in
   check) do_check ;;
   status) do_status ;;
@@ -505,6 +522,7 @@ case "$1" in
   retire-web) retire_web ;;
   retire-side) retire_side ;;
   overlay) overlay_feature "$2" "$3" ;;
+  mahta-keys) mahta_keys "$2" ;;
   lg-home) lg_home ;;
   lg-home-return) lg_home_return ;;
   guard) do_guard ;;
