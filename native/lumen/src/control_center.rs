@@ -84,7 +84,6 @@ const BACKLIGHT_DELAY_MS: u64 = 300;
 const MAX_ROWS: usize = 10;
 const FILL_STOPS: [(f32, f32); 3] = [(0.0, 0.36), (0.45, 0.16), (1.0, 0.26)];
 const FILL_UNFOCUSED: f32 = 0.6;
-const FILL_RIM_INSET: f32 = 3.0;
 const ROW_LEFT_INSET: f32 = 20.0;
 const ROW_MARK_GAP: f32 = 14.0;
 const TILE_LABEL_RIGHT_INSET: f32 = 12.0;
@@ -1196,8 +1195,12 @@ impl ControlCenter {
         (left + width * 0.6, top + r as f32 * step + (1.0 - v) * -26.0 * (r as f32 + 1.0), k)
     }
 
+    fn cell_glass(cx: f32, cy: f32, w: f32, h: f32, f: f32, alpha: f32) -> Glass {
+        Glass { x: cx - w / 2.0, y: cy - h / 2.0, w, h, radius: h / 2.0, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha }
+    }
+
     fn glass(d: &Draw, cx: f32, cy: f32, w: f32, h: f32, f: f32, alpha: f32) {
-        d.glass_bent(&Glass { x: cx - w / 2.0, y: cy - h / 2.0, w, h, radius: h / 2.0, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha }, d.look.cc_glass_depth, d.look.cc_glass_bend);
+        d.glass_bent(&Self::cell_glass(cx, cy, w, h, f, alpha), d.look.cc_glass_depth, d.look.cc_glass_bend);
     }
 
     fn mark(d: &mut Draw, path: &'static str, size: i32, cx: f32, cy: f32, k: f32, ink: [f32; 3], alpha: f32) {
@@ -1269,7 +1272,8 @@ impl ControlCenter {
         if alpha <= 0.004 {
             return;
         }
-        Self::glass(d, cx, cy, w, h, f, alpha);
+        let glass = Self::cell_glass(cx, cy, w, h, f, alpha);
+        d.glass_bent(&glass, d.look.cc_glass_depth, d.look.cc_glass_bend);
         let ink = ink * alpha;
         let label_ink = label_ink * alpha;
         if ink <= 0.0 && label_ink <= 0.0 {
@@ -1280,11 +1284,8 @@ impl ControlCenter {
             Cell::Backlight => {
                 let (_, _, bw, bh) = cell_box(self.grid, cell);
                 if let Some(level) = values.backlight {
-                    // The fill is inside the glass rim, not a second
-                    // full-size capsule painted over the focus border.
-                    let fill = backlight_fill(d, bw - 2.0 * FILL_RIM_INSET, bh - 2.0 * FILL_RIM_INSET, level);
-                    let [x, y, width, height] = backlight_fill_bounds(cx, cy, w, h, k);
-                    d.picture(fill, x, y, width, height, (FILL_UNFOCUSED + (1.0 - FILL_UNFOCUSED) * f) * ink);
+                    let fill = backlight_fill(d, bw, bh, level);
+                    d.picture_in_glass(fill, &glass, (FILL_UNFOCUSED + (1.0 - FILL_UNFOCUSED) * f) * ink);
                 }
                 let left = -bw / 2.0 + 22.0;
                 Self::mark(d, SUN, 34, cx + (left + 17.0) * k, cy, k, GLYPH_INK, GLYPH_ALPHA * ink);
@@ -1595,11 +1596,6 @@ impl ControlCenter {
     }
 }
 
-fn backlight_fill_bounds(cx: f32, cy: f32, w: f32, h: f32, scale: f32) -> [f32; 4] {
-    let inset = (FILL_RIM_INSET * scale).min(w.min(h) * 0.2);
-    [cx - w / 2.0 + inset, cy - h / 2.0 + inset, w - 2.0 * inset, h - 2.0 * inset]
-}
-
 fn backlight_fill(d: &mut Draw, w: f32, h: f32, percent: i32) -> Tex {
     let key = format!("shape:backlight:{percent}");
     if let Some(picture) = d.pictures.find(&key) {
@@ -1614,7 +1610,6 @@ fn backlight_fill(d: &mut Draw, w: f32, h: f32, percent: i32) -> Tex {
 
 fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
     let (w, h) = (pw as f32, ph as f32);
-    let r = h / 2.0;
     let filled = (w * part).round();
     let stop = |t: f32| {
         let i = FILL_STOPS.windows(2).position(|s| t <= s[1].0).unwrap_or(FILL_STOPS.len() - 2);
@@ -1625,12 +1620,8 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
     for y in 0..ph {
         for x in 0..pw {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let dx = (fx - w / 2.0).abs() - (w / 2.0 - r);
-            let dist = (dx.max(0.0).powi(2) + (fy - h / 2.0).powi(2)).sqrt() - r;
-            let inside = (0.5 - dist).clamp(0.0, 1.0);
-            if inside <= 0.0 {
-                continue;
-            }
+            // Keep the original fill artwork unmasked. Its rounded edge
+            // is drawn with the live glass geometry, not stretched from this texture.
             let (white, black) = if fx < filled {
                 let t = ((fx / filled.max(1.0)) + fy / h) / 2.0;
                 let edge = |d: f32| (1.0 - d / (1.5 * px)).clamp(0.0, 1.0);
@@ -1644,8 +1635,8 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
                 let shadow = if filled <= 0.0 { 0.0 } else { FILL_SHADOW.2 * (1.0 - ((past + spread / 2.0) / spread).clamp(0.0, 1.0)) };
                 (0.0, shadow)
             };
-            let a = (white + black * (1.0 - white)) * inside;
-            let v = (white * inside * 255.0).round() as u8;
+            let a = white + black * (1.0 - white);
+            let v = (white * 255.0).round() as u8;
             rgba[(y * pw + x) * 4..][..4].copy_from_slice(&[v, v, v, (a * 255.0).round() as u8]);
         }
     }
@@ -2029,19 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn brightness_fill_keeps_room_for_the_rim_through_focus_and_panel_growth() {
-        for (w, h, scale) in [(306.0, 90.0, 1.0), (336.6, 99.0, 1.1), (250.0, 25.0, 0.5)] {
-            let [x, y, width, height] = backlight_fill_bounds(460.0, 240.0, w, h, scale);
-            assert!((x + width / 2.0 - 460.0).abs() < 0.001);
-            assert!((y + height / 2.0 - 240.0).abs() < 0.001);
-            assert!(width > 0.0 && width < w);
-            assert!(height > 0.0 && height < h);
-            assert!((x - (460.0 - w / 2.0) - FILL_RIM_INSET * scale).abs() < 0.001);
-        }
-    }
-
-    #[test]
-    fn the_backlight_fill_ends_at_its_value_and_stays_inside_the_bar() {
+    fn the_unmasked_backlight_art_keeps_the_original_fill_and_shadow() {
         let (w, h) = (300, 90);
         let pixels = backlight_fill_pixels(w, h, 0.5, 1.0);
         let white = |x: usize, y: usize| pixels[(y * w + x) * 4];
@@ -2050,7 +2029,7 @@ mod tests {
         assert_eq!(white(160, 45), 0);
         assert!(cover(155, 45) > 0, "the fill throws a shadow past its end");
         assert_eq!(cover(250, 45), 0);
-        assert_eq!(cover(0, 0), 0, "the bar's round end is left clear");
+        assert!(cover(0, 0) > 0, "the live glass, not the texture, masks the round end");
     }
 
     fn panel() -> ControlCenter {

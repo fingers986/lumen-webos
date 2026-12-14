@@ -271,6 +271,18 @@ uniform float u_alpha;
 void main() { gl_FragColor = texture2D(u_tex, (v_px - u_box.xy) / u_box.zw) * u_alpha; }
 "#;
 
+pub const GLASS_PICTURE_FRAGMENT: &str = r#"uniform sampler2D u_tex;
+uniform vec4 u_box;
+uniform float u_radius;
+uniform float u_alpha;
+void main() {
+  vec2 hs = u_box.zw * 0.5;
+  float d = rr(v_px - (u_box.xy + hs), hs, min(u_radius, min(hs.x, hs.y)));
+  float coverage = clamp(0.5 - d, 0.0, 1.0);
+  gl_FragColor = texture2D(u_tex, (v_px - u_box.xy) / u_box.zw) * (coverage * u_alpha);
+}
+"#;
+
 pub const INK_FRAGMENT: &str = r#"uniform sampler2D u_tex;
 uniform vec4 u_box;
 uniform vec4 u_ink;

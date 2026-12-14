@@ -23,6 +23,7 @@ pub struct Programs {
     pub shine: Program,
     pub tile: Program,
     pub picture: Program,
+    glass_picture: Program,
     pub glass: Program,
     pub liquid: Program,
     pub ink: Program,
@@ -176,6 +177,7 @@ impl Draw {
             shine: Program::new("shine", shaders::SHINE_FRAGMENT),
             tile: Program::new("tile", shaders::TILE_FRAGMENT),
             picture: Program::new("picture", shaders::PICTURE_FRAGMENT),
+            glass_picture: Program::new("glass picture", shaders::GLASS_PICTURE_FRAGMENT),
             glass: Program::new("glass", shaders::GLASS_FRAGMENT),
             liquid: Program::new("liquid", shaders::LIQUID_FRAGMENT),
             ink: Program::new("ink", shaders::INK_FRAGMENT),
@@ -526,6 +528,16 @@ impl Draw {
         self.p.picture.set4(c"u_box", x, y, w, h);
         self.p.picture.set1(c"u_alpha", alpha);
         self.gfx.quad(&self.p.picture, x, y, w, h);
+    }
+
+    pub fn picture_in_glass(&self, picture: Tex, g: &Glass, alpha: f32) {
+        let p = &self.p.glass_picture;
+        p.bind(0, c"u_tex", picture.tex);
+        p.set4(c"u_box", g.x, g.y, g.w, g.h);
+        p.set1(c"u_radius", g.radius);
+        p.set1(c"u_alpha", alpha);
+        // Include the same half-pixel AA coverage beyond the edges as glass.
+        self.gfx.quad(p, g.x - 1.0, g.y - 1.0, g.w + 2.0, g.h + 2.0);
     }
 
     pub fn picture_part(&self, picture: Tex, from: [f32; 4], to: [f32; 4], alpha: f32) {
