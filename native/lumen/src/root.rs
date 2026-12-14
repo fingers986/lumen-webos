@@ -570,6 +570,43 @@ fn picture_signal(then: impl FnOnce(Result<(PictureSignal, String), String>) + S
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LivePicture {
+    pub signal: Option<PictureSignal>,
+    pub mode: String,
+    pub backlight: Option<i32>,
+    pub eye_comfort: Option<bool>,
+}
+
+const PICTURE_KEYS: [&str; 3] = ["pictureMode", "backlight", "eyeComfortMode"];
+
+fn read_live_picture(reply: &Value) -> Option<LivePicture> {
+    let v = &reply["settings"];
+    let mode = picture_code(&v["pictureMode"])?;
+    let backlight = v["backlight"].as_i64().or_else(|| v["backlight"].as_str()?.parse().ok())
+        .filter(|level| (0..=100).contains(level)).map(|level| level as i32);
+    let eye_comfort = v["eyeComfortMode"].as_bool().or_else(|| match v["eyeComfortMode"].as_str() {
+        Some("on" | "true") => Some(true),
+        Some("off" | "false") => Some(false),
+        _ => None,
+    });
+    Some(LivePicture { signal: current_picture(reply).map(|(scope, _)| scope), mode, backlight, eye_comfort })
+}
+
+pub(crate) fn live_picture(then: impl FnOnce(Option<LivePicture>) + Send + 'static) {
+    picture_read(GET_SETTINGS, json!({"category": "picture", "keys": PICTURE_KEYS}), move |reply| {
+        then(reply.ok().and_then(|reply| read_live_picture(&reply)));
+    });
+}
+
+pub(crate) fn observe_picture(then: impl Fn() + Send + 'static) {
+    bus::subscribe(GET_SETTINGS, json!({"category": "picture", "keys": PICTURE_KEYS, "subscribe": true}), move |reply| {
+        if reply.is_ok() {
+            then();
+        }
+    });
+}
+
 fn scoped_picture_choices(before: PictureSignal, after: PictureSignal, current: String, modes: Vec<String>) -> Result<PictureChoices, String> {
     if before != after {
         return Err("Picture signal changed. Reopen Picture Mode.".into());
@@ -700,6 +737,17 @@ pub fn append_log(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_picture_reads_the_complete_current_bank_or_marks_unknown_values() {
+        let live = read_live_picture(&json!({"dimension":{"input":"default","dynamicRange":"hdr"},
+            "settings":{"pictureMode":"hdrCinema","backlight":"76","eyeComfortMode":"off"}})).unwrap();
+        assert_eq!(live, LivePicture {
+            signal: Some(PictureSignal { input: "default".into(), range: "hdr".into() }),
+            mode: "hdrCinema".into(), backlight: Some(76), eye_comfort: Some(false),
+        });
+        assert!(read_live_picture(&json!({"settings":{"backlight":"80"}})).is_none());
+    }
 
     #[test]
     fn picture_mode_list_uses_the_tvs_visible_active_codes_without_guessing() {

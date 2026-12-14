@@ -509,6 +509,14 @@ fn tile_row_top(row: usize) -> f32 {
     row_top(row) - if row == 0 { BAR_TILE_RAISE } else { 0.0 }
 }
 
+fn open_dot_row_y(row: usize) -> f32 {
+    if row == 0 {
+        (BAR_TOP + tile_row_top(0)) / 2.0
+    } else {
+        row_top(row) - BAR_ABOVE_TILES / 2.0
+    }
+}
+
 fn grid_shift_bounds(row: usize) -> (f32, f32) {
     if row == 0 {
         return (0.0, 0.0);
@@ -2191,7 +2199,7 @@ impl Home {
                 continue;
             }
             let col = self.place_of(at).1;
-            let (cx, cy) = (tile_centre(col) + self.pull_x(row, now), row_top(row) + self.row_offset(row, now) - BAR_ABOVE_TILES / 2.0);
+            let (cx, cy) = (tile_centre(col) + self.pull_x(row, now), open_dot_row_y(row) + self.row_offset(row, now));
             d.fill(cx - OPEN_DOT / 2.0 - 3.0, cy - OPEN_DOT / 2.0 - 3.0, OPEN_DOT + 6.0, OPEN_DOT + 6.0, OPEN_DOT / 2.0 + 3.0, [0.0, 0.0, 0.0, 0.2 * shown]);
             d.fill(cx - OPEN_DOT / 2.0, cy - OPEN_DOT / 2.0, OPEN_DOT, OPEN_DOT, OPEN_DOT / 2.0, [1.0, 1.0, 1.0, 0.92 * shown]);
         }
@@ -3244,6 +3252,13 @@ mod tests {
         home.focus = at;
         home.settle(0);
         home
+    }
+
+    #[test]
+    fn dock_open_indicator_is_centred_in_the_gap_above_the_resting_tile() {
+        let dot = open_dot_row_y(0);
+        assert!(((dot - BAR_TOP) - (tile_row_top(0) - dot)).abs() < 0.001);
+        assert_eq!(open_dot_row_y(1), row_top(1) - BAR_ABOVE_TILES / 2.0);
     }
 
     #[test]
