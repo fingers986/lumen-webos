@@ -1,0 +1,21 @@
+name: Test Lumen Control Center close
+on:
+  push:
+    branches: ["test/control-center-close-text"]
+permissions:
+  contents: read
+jobs:
+  host-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native host dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -q libcurl4-openssl-dev libfreetype-dev libharfbuzz-dev libsdl2-dev libsdl2-image-dev libgles-dev
+      - name: Verify Control Center close and focus behavior
+        working-directory: native/lumen
+        run: cargo test --locked control_center::tests:: -- --test-threads=1
