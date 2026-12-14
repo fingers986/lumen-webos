@@ -69,6 +69,7 @@ const QUICK_TOP: f32 = 64.0;
 const CONTROLS_W: f32 = 4.0 * UNIT + 3.0 * GAP;
 const INPUTS_W: f32 = 3.0 * UNIT + 2.0 * GAP;
 const CAPTION_H: f32 = 30.0;
+const SOUND_MODE_CHECK_MS: u32 = 2_000;
 const OPT_H: f32 = 72.0;
 const OPT_GAP: f32 = 12.0;
 const FOCUS_LIFT: f32 = 1.1;
@@ -325,6 +326,7 @@ pub struct ControlCenter {
     focus_caption: CaptionFade,
     pointer_hits: crate::pointer::Hits<PointerTarget>,
     pointer_bounds: crate::pointer::Bounds,
+    sound_mode_check_at: Option<u32>,
     kind: Kind,
     grid: Grid,
     corner: (f32, f32),
@@ -361,7 +363,10 @@ impl ControlCenter {
         panel.origin = (origin_x, crate::home::CC_LANDING_Y);
         panel.pour(wait, now);
         match &panel.kind {
-            Kind::Controls => tvcontrols::read_all(),
+            Kind::Controls => {
+                tvcontrols::read_all();
+                panel.sound_mode_check_at = cfg!(feature = "webos").then_some(now.wrapping_add(SOUND_MODE_CHECK_MS));
+            }
             Kind::Inputs(ids) => {
                 let (ids, shown) = (ids.clone(), panel.inputs.clone());
                 inputs::read(move |read| match read {
@@ -391,6 +396,7 @@ impl ControlCenter {
             focus_caption: CaptionFade::new(),
             pointer_hits: crate::pointer::Hits::new(),
             pointer_bounds: crate::pointer::Bounds::default(),
+            sound_mode_check_at: None,
             kind,
             grid: GRID,
             corner: (RIGHT_EDGE, PANEL_TOP),
@@ -447,6 +453,24 @@ impl ControlCenter {
         !self.closing && shortcut == Some(opening_button)
     }
 
+    pub(crate) fn sound_mode_wait_ms(&mut self, now: u32) -> Option<u32> {
+        if self.closing {
+            return None;
+        }
+        let due = self.sound_mode_check_at?;
+        let left = due.wrapping_sub(now) as i32;
+        if left > 0 {
+            return Some(left as u32);
+        }
+        tvcontrols::read_sound_mode_access();
+        self.sound_mode_check_at = Some(now.wrapping_add(SOUND_MODE_CHECK_MS));
+        Some(SOUND_MODE_CHECK_MS)
+    }
+
+    fn cell_enabled(cell: Cell, values: &Controls) -> bool {
+        cell != Cell::Sound || values.sound_mode_available
+    }
+
     pub(crate) fn backdrop_at(&self, x: f32, y: f32) -> bool {
         !self.closing && self.pointer_bounds.is_outside(x, y)
     }
@@ -457,8 +481,8 @@ impl ControlCenter {
         }
         let at = self.pointer_hits.at(x, y)?;
         match at {
-            PointerTarget::Cell(..) if self.menu.is_none() => Some(at),
-            PointerTarget::Menu(_) if self.menu.as_ref().is_some_and(|m| m.ends_at.is_none()) => Some(at),
+            PointerTarget::Cell(row, col) if self.menu.is_none() && Self::cell_enabled(cell_at(self.grid, row, col).0, &tvcontrols::values()) => Some(at),
+            PointerTarget::Menu(_) if self.menu.as_ref().is_some_and(|m| m.ends_at.is_none() && Self::cell_enabled(m.cell, &tvcontrols::values())) => Some(at),
             PointerTarget::Input(_) => Some(at),
             _ => None,
         }
@@ -469,7 +493,7 @@ impl ControlCenter {
             return false;
         }
         let before = self.focused_bead();
-        match self.pointer_hits.at(x, y) {
+        match self.pointer_hit(x, y) {
             Some(PointerTarget::Cell(row, col)) if self.menu.is_none() => {
                 if self.row != row || cell_at(self.grid, row, self.x).1 != col {
                     self.go_to(row, col);
@@ -624,6 +648,9 @@ impl ControlCenter {
     }
 
     fn press(&mut self, cell: Cell, now: u32) -> Outcome {
+        if !Self::cell_enabled(cell, &tvcontrols::values()) {
+            return Outcome::Stay;
+        }
         match cell {
             Cell::Eye => {
                 let on = !tvcontrols::values().eye_comfort;
@@ -763,7 +790,7 @@ impl ControlCenter {
 
     fn apply(&mut self, cell: Cell, value: &str) -> Outcome {
         let values = tvcontrols::values();
-        if value == self.chosen(cell, &values) {
+        if !Self::cell_enabled(cell, &values) || value == self.chosen(cell, &values) {
             return Outcome::Stay;
         }
         let value = value.to_string();
@@ -774,7 +801,9 @@ impl ControlCenter {
                 tvcontrols::set_sound_mode(&value, move |done| {
                     if done.is_err() {
                         tvcontrols::patch(|c| c.sound = before);
-                        toast_later("This TV didn't accept that sound mode");
+                        if tvcontrols::values().sound_mode_available {
+                            toast_later("This TV didn't accept that sound mode");
+                        }
                     }
                 });
                 Outcome::Stay
@@ -894,6 +923,7 @@ impl ControlCenter {
 
     fn tile_row<'a>(&'a self, cell: Cell, values: &'a Controls) -> Row<'a> {
         let (sub, on) = match cell {
+            Cell::Sound if !values.sound_mode_available => ("Unavailable".into(), false),
             Cell::Sound => (tvcontrols::sound_label(&values.sound).to_string(), false),
             Cell::Picture => (tvcontrols::picture_label(&values.picture).to_string(), false),
             Cell::Sleep => (tvcontrols::sleep_label(&values.sleep), values.sleep != "off"),
@@ -960,6 +990,9 @@ impl ControlCenter {
 
     fn draw_controls(&mut self, d: &mut Draw, now: u32) {
         let values = tvcontrols::values();
+        if self.menu.as_ref().is_some_and(|m| !Self::cell_enabled(m.cell, &values)) {
+            self.close_menu(false, now);
+        }
         let place = self.place(now);
         let (shown, ink) = (self.shown.at(now).clamp(0.0, 1.0), self.ink.at(now).clamp(0.0, 1.0));
         let (left, top) = (DESIGN_W - self.corner.0 - CONTROLS_W, self.corner.1);
@@ -974,8 +1007,9 @@ impl ControlCenter {
                 let (x, y, w, h) = cell_box(self.grid, cell);
                 let at = cell_index(self.grid, cell);
                 let bead = &self.beads[at];
-                let f = bead.lift.at(now);
-                let p = bead.press.at(now);
+                let enabled = Self::cell_enabled(cell, &values);
+                let f = if enabled { bead.lift.at(now) } else { 0.0 };
+                let p = if enabled { bead.press.at(now) } else { 0.0 };
                 let lift = 1.0 + (FOCUS_LIFT - 1.0) * f;
                 let (mut sx, mut sy, mut alpha) = (lift * (1.0 + p * 0.45), lift * (1.0 - p), shown);
                 if let Some(menu) = &self.menu {
@@ -992,11 +1026,12 @@ impl ControlCenter {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 if alpha > 0.05 {
                     self.pointer_bounds.add(rect);
-                    if self.menu.is_none() {
+                    if enabled && self.menu.is_none() {
                         let col = (x / step).round() as usize;
                         self.pointer_hits.add(PointerTarget::Cell(r, col), rect, None);
                     }
                 }
+                let alpha = if enabled { alpha } else { alpha * 0.48 };
                 self.draw_cell(d, cell, cx, cy, w, h, k, f.clamp(0.0, 1.0), alpha, ink, &values);
             }
         }
@@ -1238,6 +1273,25 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_sound_mode_cannot_open_or_apply_a_choice_in_either_controls_panel() {
+        let look = Look::defaults();
+        let previous = tvcontrols::values();
+        tvcontrols::patch(|values| values.sound_mode_available = false);
+        for grid in [GRID, QUICK_GRID] {
+            let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
+            panel.grid = grid;
+            panel.pointer_hits.add(PointerTarget::Cell(0, 0), [0.0, 0.0, 100.0, 90.0], None);
+            assert_eq!(panel.tile_row(Cell::Sound, &tvcontrols::values()).sub.as_deref(), Some("Unavailable"));
+            assert!(panel.pointer_hit(45.0, 45.0).is_none());
+            assert_eq!(panel.react(Key::Ok, 0), Outcome::Stay);
+            assert!(panel.menu.is_none());
+            assert_eq!(panel.apply(Cell::Sound, "music"), Outcome::Stay);
+            assert_eq!(tvcontrols::values().sound, previous.sound);
+        }
+        tvcontrols::patch(|values| *values = previous);
+    }
 
     #[test]
     fn the_panel_backdrop_excludes_controls_and_the_gaps_between_them() {

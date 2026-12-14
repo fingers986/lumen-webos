@@ -157,6 +157,21 @@ fn luna_command(uri: &str, payload: serde_json::Value) -> String {
     format!("luna-send -n 1 {} {}", shell_quote(uri), shell_quote(&payload.to_string()))
 }
 
+fn sound_mode_access_command() -> String {
+    luna_command("luna://com.webos.settingsservice/getSystemSettingDesc", json!({"category": "sound", "keys": ["soundMode"]}))
+}
+
+fn sound_mode_access_in_reply(text: &str) -> Result<bool, String> {
+    let reply = crate::bus::answered(text)?;
+    let ui = reply["results"].as_array()
+        .and_then(|results| results.iter().find(|item| item["key"] == "soundMode"))
+        .map(|item| &item["ui"]).ok_or("the TV did not return Sound Mode access")?;
+    if ui["visible"].as_bool() == Some(false) {
+        return Ok(false);
+    }
+    ui["active"].as_bool().ok_or_else(|| "the TV did not report whether Sound Mode is active".to_string())
+}
+
 fn setting_category(key: &str) -> Option<&'static str> {
     match key {
         "pictureMode" | "backlight" | "eyeComfortMode" => Some("picture"),
@@ -470,6 +485,10 @@ pub fn copy_logos(into_dir: &str, then: impl FnOnce(Result<String, String>) + Se
     run(copy_logos_command(into_dir), 15000, then);
 }
 
+pub fn sound_mode_access(then: impl FnOnce(Result<bool, String>) + Send + 'static) {
+    run(Some(sound_mode_access_command()), 6000, move |out| then(out.and_then(|text| sound_mode_access_in_reply(&text))));
+}
+
 pub fn get_setting(key: &'static str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
     run(get_setting_command(key), 6000, move |out| then(out.and_then(|text| setting_in_reply(key, &text))));
 }
@@ -611,6 +630,19 @@ mod tests {
         }
         let command = uninstall_command("bbc.iplayer.3.0").unwrap();
         assert!(command.contains("dev/remove") && command.contains("'{\"id\":\"bbc.iplayer.3.0\",\"subscribe\":false}'"));
+    }
+
+    #[test]
+    fn sound_mode_uses_lgs_control_state_not_the_individual_mode_flags() {
+        let response = |visible: bool, active: bool| json!({"returnValue": true, "results": [
+            {"key":"soundMode", "ui":{"visible":visible, "active":active},
+             "values":{"arrayExt":[{"active":true, "visible":true, "value":"standard"}]}}
+        ]}).to_string();
+        assert_eq!(sound_mode_access_in_reply(&response(true, false)), Ok(false));
+        assert_eq!(sound_mode_access_in_reply(&response(true, true)), Ok(true));
+        assert_eq!(sound_mode_access_in_reply(&response(false, true)), Ok(false));
+        assert!(sound_mode_access_in_reply(r#"{"returnValue":true,"results":[{"key":"soundMode","ui":{}}]}"#).is_err());
+        assert!(sound_mode_access_in_reply(r#"{"returnValue":false}"#).is_err());
     }
 
     #[test]

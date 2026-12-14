@@ -1,12 +1,15 @@
 use crate::root;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const ON_TV: bool = cfg!(feature = "webos");
+static SOUND_ACCESS_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Controls {
     pub picture: String,
     pub sound: String,
+    pub sound_mode_available: bool,
     pub backlight: i32,
     pub eye_comfort: bool,
     pub sleep: String,
@@ -15,7 +18,7 @@ pub struct Controls {
 static LAST: Mutex<Option<Controls>> = Mutex::new(None);
 
 fn before_any_read() -> Controls {
-    Controls { picture: "normal".into(), sound: "standard".into(), backlight: 100, eye_comfort: false, sleep: "off".into() }
+    Controls { picture: "normal".into(), sound: "standard".into(), sound_mode_available: !ON_TV, backlight: 100, eye_comfort: false, sleep: "off".into() }
 }
 
 pub fn picture_label(mode: &str) -> &str {
@@ -69,10 +72,25 @@ fn backlight_level(text: &str) -> Option<i32> {
     text.parse::<i32>().ok().filter(|level| (0..=100).contains(level))
 }
 
+pub fn read_sound_mode_access() {
+    if !ON_TV || SOUND_ACCESS_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    root::sound_mode_access(|result| {
+        SOUND_ACCESS_PENDING.store(false, Ordering::Release);
+        let available = result.unwrap_or(false);
+        if values().sound_mode_available != available {
+            patch(|c| c.sound_mode_available = available);
+        }
+    });
+}
+
 pub fn read_all() {
     if !ON_TV {
         return;
     }
+    patch(|c| c.sound_mode_available = false);
+    read_sound_mode_access();
     root::get_setting("pictureMode", |v| {
         if let Some(mode) = v.ok().filter(|m| !m.is_empty()) {
             patch(|c| c.picture = mode);
@@ -120,7 +138,18 @@ pub fn set_picture_mode(mode: &str, then: impl FnOnce(Result<(), String>) + Send
 }
 
 pub fn set_sound_mode(mode: &str, then: impl FnOnce(Result<(), String>) + Send + 'static) {
-    set("soundMode", mode, then);
+    if !ON_TV {
+        return then(Ok(()));
+    }
+    let mode = mode.to_string();
+    // Check again before writing: the output can change while the choices are open.
+    root::sound_mode_access(move |access| match access {
+        Ok(true) => set("soundMode", &mode, then),
+        _ => {
+            patch(|c| c.sound_mode_available = false);
+            then(Err("Sound Mode is unavailable for the current sound output".into()));
+        }
+    });
 }
 
 pub fn set_sleep_timer(minutes: &str, then: impl FnOnce(Result<(), String>) + Send + 'static) {
