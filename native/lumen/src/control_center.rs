@@ -196,7 +196,7 @@ fn cell_label(cell: Cell) -> &'static str {
         Cell::Sleep => "Sleep",
         Cell::Art => "Screensaver",
         Cell::ScreenOff => "Screen off",
-        Cell::Settings => "All settings",
+        Cell::Settings => "Quick Settings",
         Cell::Backlight => "Backlight",
         Cell::Eye => "Eye Comfort",
         Cell::Restart => "Restart",
@@ -884,8 +884,7 @@ impl ControlCenter {
                 Outcome::Stay
             }
             Cell::Art => Outcome::Action("art"),
-            Cell::Settings if self.grid == GRID => Outcome::Action("quick-settings"),
-            Cell::Settings => Outcome::Action("settings"),
+            Cell::Settings => Outcome::Action("quick-settings"),
             Cell::ScreenOff => {
                 tvcontrols::screen_off(|done| {
                     if done.is_err() {
@@ -1318,7 +1317,6 @@ impl ControlCenter {
                 Some(false) => "Eye Comfort: Off",
                 None => "Eye Comfort",
             },
-            Cell::Settings if self.grid == GRID => "Quick Settings",
             Cell::Settings | Cell::Art | Cell::ScreenOff | Cell::Restart => cell_label(cell),
             _ => return None,
         };
@@ -2113,16 +2111,23 @@ mod tests {
     }
 
     #[test]
-    fn home_control_center_opens_lg_quick_settings_without_changing_the_overlay_tile() {
-        for (grid, caption, action) in [(GRID, "Quick Settings", "quick-settings"), (QUICK_GRID, "All settings", "settings")] {
+    fn home_and_overlay_control_buttons_open_lg_quick_settings() {
+        for grid in [GRID, QUICK_GRID] {
             let mut p = panel();
             p.grid = grid;
             let (row, col) = grid.iter().enumerate().find_map(|(row, cells)| {
                 cells.iter().position(|&(cell, _)| cell == Cell::Settings).map(|col| (row, col))
             }).unwrap();
-            p.go_to(row, start_of(grid, row, col));
-            assert_eq!(p.caption(&tvcontrols::values()), Some((Cell::Settings, caption)));
-            assert_eq!(p.react(Key::Ok, 0), Outcome::Action(action));
+            let start = start_of(grid, row, col);
+            p.go_to(row, start);
+            assert_eq!(p.caption(&tvcontrols::values()), Some((Cell::Settings, "Quick Settings")));
+            assert_eq!(p.react(Key::Ok, 0), Outcome::Action("quick-settings"));
+
+            // Clicking uses this same OK path after focusing the painted tile.
+            p.go_to(0, 2);
+            p.pointer_hits.add(PointerTarget::Cell(row, start), [10.0, 10.0, 20.0, 20.0], None);
+            assert!(p.point(20.0, 20.0, 1));
+            assert_eq!(p.react(Key::Ok, 1), Outcome::Action("quick-settings"));
         }
     }
 
