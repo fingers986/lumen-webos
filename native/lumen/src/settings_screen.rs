@@ -1708,6 +1708,7 @@ impl SettingsScreen {
         p.set1(c"u_focus", focus);
         p.set1(c"u_wide", if wide { 1.0 } else { 0.0 });
         p.set1(c"u_turn", 0.0);
+        p.set4(c"u_tilt", 0.0, 0.0, 0.0, 0.0);
     }
 
     fn prepare_tiles(&mut self, d: &mut Draw, tab: Tab) -> Vec<Option<(Tex, Tex, Option<[f32; 3]>)>> {

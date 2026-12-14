@@ -924,10 +924,12 @@ impl App {
         }
         let (dx, dy) = (x as f32 * DESIGN_W / self.draw.gfx.screen_w as f32, y as f32 * DESIGN_H / self.draw.gfx.screen_h as f32);
         if let Some(screen) = self.screen.as_mut() {
+            self.redraw |= self.home.clear_pointer_tilt();
             self.redraw |= screen.point(dx, dy, ticks());
             return;
         }
         if let Some(panel) = self.panel.as_mut() {
+            self.redraw |= self.home.clear_pointer_tilt();
             self.redraw |= panel.point(dx, dy, ticks());
             return;
         }
@@ -1080,8 +1082,10 @@ impl App {
 
     fn window_event(&mut self, event: u8) {
         match event {
+            SDL_WINDOWEVENT_LEAVE => self.redraw |= self.home.clear_pointer_tilt(),
             SDL_WINDOWEVENT_FOCUS_LOST if self.alone => note!("focus lost: the screensaver stays until a key"),
             SDL_WINDOWEVENT_FOCUS_LOST => {
+                self.home.clear_pointer_tilt();
                 self.close_saver();
                 self.hidden = true;
                 self.home.hidden(&mut self.draw);

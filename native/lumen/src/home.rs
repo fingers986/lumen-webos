@@ -265,6 +265,7 @@ pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
     static_tile_focus: bool,
+    pointer_tilt: Option<(usize, [f32; 4])>,
     cols: usize,
     bar_count: usize,
     focus: usize,
@@ -518,6 +519,7 @@ impl Home {
             tiles: Vec::new(),
             icon_backgrounds: HashMap::new(),
             static_tile_focus: false,
+            pointer_tilt: None,
             cols: COLS,
             bar_count: 0,
             focus: 0,
@@ -679,6 +681,7 @@ impl Home {
         let old_place = if self.tiles.is_empty() { (0, 0) } else { self.place_of(self.focus) };
         d.let_go(|key| key.starts_with("tile:") || key.starts_with("icon:"));
         self.icon_backgrounds.clear();
+        self.pointer_tilt = None;
         self.cols = cols;
         self.bar_count = bar_count;
         self.tiles = apps.into_iter().map(|app| Tile { bg: app.color.or_else(|| app.inside.is_some().then_some(FOLDER_COLOUR)), app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
@@ -970,6 +973,9 @@ impl Home {
         if key.is_direction() {
             self.static_tile_focus = source == KeySource::Dpad;
         }
+        if key.is_direction() || key == Key::Back {
+            self.pointer_tilt = None;
+        }
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         let was_top = (self.engaged && self.zone == Zone::Top).then_some(self.top_index);
         let was_in_rows = self.in_rows().then_some(self.focus);
@@ -1236,15 +1242,32 @@ impl Home {
     }
 
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
-        if !self.focus_at_pointer(x, y, now) {
-            return false;
+        let target = self.hit(x, y, now);
+        let focus_changed = self.focus_at_pointer(target);
+        if focus_changed {
+            self.animate_focus(d, now);
         }
-        self.animate_focus(d, now);
-        true
+        let tilt = if self.reduce_motion || self.lab.is_some() { None } else {
+            target.and_then(|(zone, at)| {
+                if zone != Zone::Rows || at != self.focus {
+                    return None;
+                }
+                let (row, col) = self.place_of(at);
+                let top = row_top(row) + self.row_offset(row, now);
+                let rot = crate::pointer::tile_tilt(x, y, [tile_left(col) + self.pull_x(row, now), top, TILE_W, TILE_H]);
+                (rot[0] > 0.0).then_some((at, rot))
+            })
+        };
+        let tilted = tilt != self.pointer_tilt;
+        self.pointer_tilt = tilt;
+        focus_changed || tilted
     }
 
-    fn focus_at_pointer(&mut self, x: f32, y: f32, now: u32) -> bool {
-        let target = self.hit(x, y, now);
+    pub fn clear_pointer_tilt(&mut self) -> bool {
+        self.pointer_tilt.take().is_some()
+    }
+
+    fn focus_at_pointer(&mut self, target: Option<(Zone, usize)>) -> bool {
         let before = (self.engaged, self.zone, self.focus, self.top_index, self.in_live, self.static_tile_focus);
         if target.is_some() {
             self.static_tile_focus = false;
@@ -1487,6 +1510,7 @@ impl Home {
         p.set3(c"u_shadow", shadow);
         p.set1(c"u_focus", focus);
         p.set1(c"u_wide", if tile.app.inside.is_some() || tile.app.id.starts_with(CHANNEL_PREFIX) { 1.0 } else { 0.0 });
+        p.set4(c"u_tilt", 0.0, 0.0, 0.0, 0.0);
     }
 
     fn resting_tile(d: &mut Draw, tile: &mut Tile, icon: Tex, shade: f32) -> Tex {
@@ -1593,6 +1617,11 @@ impl Home {
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(if lifting { 1.0 } else { 0.0 })), if row > 0 { d.look.grid_shadow } else { 1.0 });
         let margin = shadow[0] + shadow[1] + 4.0;
         Self::tile_uniforms(d, tile, icon, (x, y, w, h), TILE_RADIUS * w / TILE_W, shadow, f);
+        if !self.static_tile_focus && !self.reduce_motion && !lifting && self.zone == Zone::Rows {
+            if let Some((_, [cx, cy, sx, sy])) = self.pointer_tilt.filter(|(index, _)| *index == at) {
+                d.p.tile.set4(c"u_tilt", cx, cy, sx, sy);
+            }
+        }
         let angle = if lifting { self.wobble(now) } else { 0.0 };
         d.p.tile.set1(c"u_turn", angle);
         d.gfx.quad(&d.p.tile, x - margin - 8.0, y - margin - 8.0, w + 2.0 * margin + 16.0, h + 2.0 * margin + 16.0);
@@ -2558,7 +2587,8 @@ mod tests {
         home.settle(0);
         assert_eq!(home.hit(tile_centre(0), FIRST_GRID_TOP + home.row_offset(1, 0) + 70.0, 0), Some((Zone::Rows, 6)));
         let offset = home.shift.target();
-        assert!(home.focus_at_pointer(tile_centre(0), BAR_TILES_TOP + home.row_offset(0, 0) + 70.0, 0));
+        let target = home.hit(tile_centre(0), BAR_TILES_TOP + home.row_offset(0, 0) + 70.0, 0);
+        assert!(home.focus_at_pointer(target));
         assert_eq!(home.focus, 0);
         assert_eq!(home.shift.target(), offset, "hovering the Dock does not pull the viewport back up");
         assert!(home.viewport_lower());
@@ -2579,7 +2609,8 @@ mod tests {
         home.settle(0);
         let (x, y, w, h, focus) = home.tile_box(0, 50);
         assert_eq!((x, y, w, h, focus), (tile_left(0), BAR_TILES_TOP, TILE_W, TILE_H, 1.0));
-        assert!(home.focus_at_pointer(tile_centre(1), BAR_TILES_TOP + 35.0, 50));
+        let target = home.hit(tile_centre(1), BAR_TILES_TOP + 35.0, 50);
+        assert!(home.focus_at_pointer(target));
         assert!(!home.static_tile_focus);
         assert_eq!(home.focus, 1);
     }

@@ -124,6 +124,7 @@ pub const SDLK_9: i32 = 57;
 pub const SDLK_KP_0: i32 = 0x4000_0062;
 pub const SDLK_KP_1: i32 = 0x4000_0059;
 pub const SDL_USEREVENT: u32 = 0x8000;
+pub const SDL_WINDOWEVENT_LEAVE: u8 = 11;
 pub const SDL_WINDOWEVENT_FOCUS_GAINED: u8 = 12;
 pub const SDL_WINDOWEVENT_FOCUS_LOST: u8 = 13;
 pub const SDL_PIXELFORMAT_RGBA32: u32 = 0x16762004;

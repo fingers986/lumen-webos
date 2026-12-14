@@ -25,9 +25,39 @@ impl<T: Copy> Hits<T> {
     }
 }
 
+/// CSS-equivalent X/Y rotations, packed as cos(X), cos(Y), sin(X), sin(Y).
+/// The renderer uses all zeros as the no-tilt sentinel.
+pub fn tile_tilt(x: f32, y: f32, [l, t, w, h]: [f32; 4]) -> [f32; 4] {
+    if w <= 0.0 || h <= 0.0 || x < l || y < t || x >= l + w || y >= t + h {
+        return [0.0; 4];
+    }
+    let (rx, ry) = (-((y - t) / h - 0.5) * 10.0, ((x - l) / w - 0.5) * 12.0);
+    if rx == 0.0 && ry == 0.0 {
+        return [0.0; 4];
+    }
+    let (sx, cx) = rx.to_radians().sin_cos();
+    let (sy, cy) = ry.to_radians().sin_cos();
+    [cx, cy, sx, sy]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Hits;
+    use super::{tile_tilt, Hits};
+
+    #[test]
+    fn tilts_toward_the_pointer_only_within_the_tile() {
+        let rect = [100.0, 40.0, 240.0, 144.0];
+        assert_eq!(tile_tilt(220.0, 112.0, rect), [0.0; 4]);
+        assert_eq!(tile_tilt(341.0, 110.0, rect), [0.0; 4]);
+        let top_right = tile_tilt(327.0, 43.0, rect);
+        let bottom_left = tile_tilt(113.0, 181.0, rect);
+        assert!(top_right[2] > 0.0 && top_right[3] > 0.0);
+        assert!(bottom_left[2] < 0.0 && bottom_left[3] < 0.0);
+        let edge = tile_tilt(100.0, 40.0, rect);
+        assert!((edge[2].asin().to_degrees() - 5.0).abs() < 0.001);
+        assert!((edge[3].asin().to_degrees() + 6.0).abs() < 0.001);
+    }
+
     #[test]
     fn clips_offscreen_rows_and_returns_topmost_drawn_control() {
         let mut hits = Hits::new();

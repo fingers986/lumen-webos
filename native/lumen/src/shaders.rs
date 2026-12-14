@@ -194,9 +194,19 @@ uniform vec3 u_shadow;
 uniform float u_focus;
 uniform float u_wide;
 uniform float u_turn;
+uniform vec4 u_tilt;
 void main() {
   vec2 hs = u_box.zw * 0.5;
   vec2 p = v_px - (u_box.xy + hs);
+  if (u_tilt.x > 0.0) {
+    // Inverse of perspective(900px) rotateX(...) rotateY(...).
+    // The CPU supplies sines and cosines once per pointer sample.
+    vec2 z = vec2(-u_tilt.x * u_tilt.w, u_tilt.z) / 900.0;
+    vec2 row_x = vec2(u_tilt.y, 0.0) + p.x * z;
+    vec2 row_y = vec2(u_tilt.z * u_tilt.w, u_tilt.x) + p.y * z;
+    float det = row_x.x * row_y.y - row_x.y * row_y.x;
+    p = vec2(row_y.y * p.x - row_x.y * p.y, row_x.x * p.y - row_y.x * p.x) / det;
+  }
   float cs = cos(u_turn), sn = sin(u_turn);
   p = vec2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y);
   float d = rr(p, hs, u_radius);
