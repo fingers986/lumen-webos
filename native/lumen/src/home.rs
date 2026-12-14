@@ -37,6 +37,8 @@ const BAR_W: f32 = 1750.0;
 const BAR_TOP: f32 = 806.0;
 const BAR_H: f32 = 224.0;
 const BAR_RADIUS: f32 = 74.0;
+const BAR_EDGE_BEND_WIDTH: f32 = 9.0;
+const BAR_EDGE_BEND_GAIN: f32 = 0.35;
 const GRID_DROP: f32 = 40.0;
 const LIFT_BAR: f32 = 1.12;
 const LIFT_GRID: f32 = 1.14;
@@ -2290,6 +2292,7 @@ impl Home {
         self.bar_uniforms(d, rim, gloss, (px, py, pw, ph), veiled, fade);
         rim.bind(3, c"u_lens", lens.tex);
         rim.set1(c"u_bend", d.bend());
+        rim.set4(c"u_edge_bend", PLATE_MARGIN, BAR_RADIUS, BAR_EDGE_BEND_WIDTH, BAR_EDGE_BEND_GAIN);
         d.gfx.quad(rim, px, py, pw, iy - py);
         d.gfx.quad(rim, px, iy + ih, pw, py + ph - iy - ih);
         d.gfx.quad(rim, px, iy, ix - px, ih);

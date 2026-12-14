@@ -194,11 +194,19 @@ vec4 glazed(vec3 col, vec2 q) {
 }
 uniform sampler2D u_lens;
 uniform float u_bend;
+uniform vec4 u_edge_bend;
 void main() {
   vec2 q = (v_px - u_plate.xy) / u_plate.zw;
   vec4 lens = texture2D(u_lens, q);
   if (lens.b <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, lens.a); return; }
+  // Keep the lens profile everywhere, adding refraction only right
+  // inside the contour. Finish and background sampling stay unchanged.
+  vec2 half_bar = u_plate.zw * 0.5 - vec2(u_edge_bend.x);
+  vec2 at = v_px - (u_plate.xy + u_plate.zw * 0.5);
+  float inset = max(0.0, -rr(at, half_bar, u_edge_bend.y));
+  float edge = 1.0 - smoothstep(0.0, u_edge_bend.z, inset);
   vec2 off = (lens.rg * 255.0 - 128.0) / 127.0 * u_bend / vec2(1920.0, 1080.0);
+  off *= 1.0 + u_edge_bend.w * edge;
   vec2 uv = v_uv + (u_mag.xy - v_px) * u_mag.z / vec2(1920.0, 1080.0);
   vec4 c = glazed(behind(uv + off), q);
   gl_FragColor = vec4(c.rgb * lens.b, c.a * lens.b + (1.0 - lens.b) * lens.a);
