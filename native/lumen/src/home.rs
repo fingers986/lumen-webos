@@ -351,6 +351,7 @@ pub struct Home {
     plates_made_with: [f32; 11],
     shift: Anim,
     sleep: Anim,
+    idle_wallpaper: Anim,
     sleep_clock: (f32, f32),
     veil_fade: Anim,
     drop: Anim,
@@ -602,6 +603,7 @@ impl Home {
             plates_made_with: [0.0; 11],
             shift: Anim::still(0.0),
             sleep: Anim::still(0.0),
+            idle_wallpaper: Anim::still(0.0),
             sleep_clock: (0.0, 0.0),
             veil_fade: Anim::still(0.0),
             drop: Anim::still(0.0),
@@ -817,11 +819,42 @@ impl Home {
 
     fn row_offset(&self, row: usize, now: u32) -> f32 {
         let shift = self.shift.at(now);
-        let asleep = self.sleep.at(now) * SLEEP_DROP;
+        let slide = self.rows_slide(shift, now);
         if row == 0 {
-            return asleep - shift;
+            return slide - shift;
         }
-        asleep + self.rows_at.get(row).map_or(-shift + self.drop.at(now) * GRID_DROP, |at| at.at(now))
+        slide + self.rows_at.get(row).map_or(-shift + self.drop.at(now) * GRID_DROP, |at| at.at(now))
+    }
+
+    fn rows_slide(&self, shift: f32, now: u32) -> f32 {
+        self.sleep.at(now) * SLEEP_DROP + self.idle_wallpaper.at(now) * (SLEEP_DROP + shift)
+    }
+
+    pub(crate) fn can_hide_idle_dock(&self) -> bool {
+        !self.dock && self.resting_zone()
+    }
+
+    pub(crate) fn idle_wallpaper_active(&self) -> bool {
+        self.idle_wallpaper.target() > 0.0
+    }
+
+    pub(crate) fn idle_wallpaper_in_view(&self, now: u32) -> bool {
+        self.idle_wallpaper_active() || self.idle_wallpaper.at(now) > 0.0
+    }
+
+    pub(crate) fn show_idle_wallpaper(&mut self, show: bool, now: u32) -> bool {
+        if self.idle_wallpaper_active() == show {
+            return false;
+        }
+        self.pointer_tilt = None;
+        self.pointer_areas.clear();
+        let to = if show { 1.0 } else { 0.0 };
+        if self.reduce_motion {
+            self.idle_wallpaper.set(to);
+        } else {
+            self.idle_wallpaper.go(to, self.ms(WAKE_MS), &SLEEP_CURVE, now);
+        }
+        true
     }
 
     pub fn go_to_sleep(&mut self, clock_at: (f32, f32), now: u32) -> u32 {
@@ -1546,7 +1579,7 @@ impl Home {
     }
 
     pub fn moving(&self, now: u32) -> bool {
-        let anims = [&self.wallpaper_fade, &self.shift, &self.sleep, &self.veil_fade, &self.drop, &self.shine_x, &self.shine_alpha, &self.status_alpha, &self.panel_alpha];
+        let anims = [&self.wallpaper_fade, &self.shift, &self.sleep, &self.idle_wallpaper, &self.veil_fade, &self.drop, &self.shine_x, &self.shine_alpha, &self.status_alpha, &self.panel_alpha];
         anims.iter().any(|a| a.busy(now))
             || self.rows_at.iter().any(|a| a.busy(now))
             || self.tiles.iter().any(|t| t.motion.busy(now))
@@ -1608,6 +1641,7 @@ impl Home {
     }
 
     pub fn hidden(&mut self, d: &mut Draw) {
+        self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.menu_backdrop);
         d.let_go(|key| !key.starts_with("icon:"));
     }
@@ -1904,7 +1938,7 @@ impl Home {
         }
     }
 
-    fn draw_status(&mut self, d: &mut Draw, alpha: f32, clock_alpha: f32, asleep: f32) {
+    fn draw_status(&mut self, d: &mut Draw, alpha: f32, clock_alpha: f32, asleep: f32, idle: f32) {
         if asleep > 0.0 {
             self.draw_sleeping_clock(d, clock_alpha, asleep);
         }
@@ -1912,29 +1946,36 @@ impl Home {
             return;
         }
         let (time, period, date) = self.clock.clone();
+        let weather = self.weather.clone().filter(|_| self.weather_line);
+        let has_weather = weather.is_some();
+        let status_bottom = if has_weather { WEATHER_ICON_TOP + 32.0 } else { DATE_BASELINE + 5.0 };
+        let offset = idle * (DESIGN_H - 64.0 - status_bottom);
         let time_style = if d.fonts.is_sf("600-clock") { TIME } else { TIME_TNUM };
         if let Some(time) = d.text(&time, &time_style).filter(|_| asleep <= 0.0) {
-            time.draw(d, TIME_LEFT, TIME_BASELINE, alpha);
+            time.draw(d, TIME_LEFT, TIME_BASELINE + offset, alpha);
             if let Some(period) = d.text(&period, &PERIOD) {
-                period.draw(d, TIME_LEFT + time.advance + PERIOD_GAP, TIME_BASELINE - 9.0, alpha);
+                period.draw(d, TIME_LEFT + time.advance + PERIOD_GAP, TIME_BASELINE - 9.0 + offset, alpha);
             }
         }
         if let Some(date) = d.text(&date, &DATE) {
-            date.draw(d, ROWS_EDGE, DATE_BASELINE, alpha);
+            date.draw(d, ROWS_EDGE, DATE_BASELINE + offset, alpha);
         }
-        let weather = self.weather.clone().filter(|_| self.weather_line && self.forecast != Forecast::Large);
-        if let Some(w) = weather {
+        // Large forecast carries the current conditions on Home; once it is
+        // hidden for idle, fade in just the simple weather line instead.
+        let weather_alpha = alpha * if self.forecast == Forecast::Large { idle } else { 1.0 };
+        if let Some(w) = weather.filter(|_| weather_alpha > 0.0) {
+            let alpha = weather_alpha;
             let icon = d.glyph(weather::icon(w.kind, w.day), 32, 1.8);
             let x = ROWS_EDGE - 2.0;
-            d.inked_picture(icon, x, WEATHER_ICON_TOP + 1.0, 32.0, 32.0, [0.0, 0.0, 0.0, 0.35 * alpha]);
-            d.inked_picture(icon, x, WEATHER_ICON_TOP, 32.0, 32.0, [INK_ON_PHOTO[0], INK_ON_PHOTO[1], INK_ON_PHOTO[2], alpha]);
+            d.inked_picture(icon, x, WEATHER_ICON_TOP + offset + 1.0, 32.0, 32.0, [0.0, 0.0, 0.0, 0.35 * alpha]);
+            d.inked_picture(icon, x, WEATHER_ICON_TOP + offset, 32.0, 32.0, [INK_ON_PHOTO[0], INK_ON_PHOTO[1], INK_ON_PHOTO[2], alpha]);
             let mut x = x + 32.0 + 10.0;
             if let Some(temp) = d.text(&format!("{}°", w.temp), &WEATHER_LINE) {
-                temp.draw(d, x, WEATHER_BASELINE, alpha);
+                temp.draw(d, x, WEATHER_BASELINE + offset, alpha);
                 x += temp.advance + 12.0;
             }
             if let Some(cond) = d.text(&w.label, &WEATHER_LINE) {
-                cond.draw(d, x, WEATHER_BASELINE, alpha);
+                cond.draw(d, x, WEATHER_BASELINE + offset, alpha);
             }
         }
     }
@@ -2239,17 +2280,19 @@ impl Home {
         self.pointer_areas.clear();
         d.pictures.next_frame();
         let shift = self.shift.at(now);
-        let veiled = self.veil_fade.at(now);
+        let idle = self.idle_wallpaper.at(now);
+        let veiled = self.veil_fade.at(now) * (1.0 - idle);
         let asleep = self.sleep.at(now);
         let clock_alpha = self.status_alpha.at(now);
-        let status_alpha = clock_alpha * (1.0 - (asleep * 2.0).min(1.0));
+        let home_alpha = clock_alpha * (1.0 - (asleep * 2.0).min(1.0));
+        let status_alpha = home_alpha + (1.0 - home_alpha) * idle;
         let panel_alpha = self.panel_alpha.at(now);
 
         let mut pictures: Vec<Option<(Tex, Tex)>> = Vec::with_capacity(self.tiles.len());
         for at in 0..self.tiles.len() {
             let row = self.place_of(at).0;
             let top = row_top(row) + self.row_offset(row, now);
-            let seen = top - 80.0 <= DESIGN_H && top + TILE_H + 80.0 >= 0.0;
+            let seen = idle < 1.0 && top - 80.0 <= DESIGN_H && top + TILE_H + 80.0 >= 0.0;
             pictures.push(if seen {
                 let tile = &mut self.tiles[at];
                 let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
@@ -2259,7 +2302,7 @@ impl Home {
                 None
             });
         }
-        if self.live_top() + self.row_offset(self.row_count(), now) - LIVE_TITLE_H <= DESIGN_H {
+        if idle < 1.0 && self.live_top() + self.row_offset(self.row_count(), now) - LIVE_TITLE_H <= DESIGN_H {
             let offset = self.live_offset.at(now);
             for (_, live) in self.live.iter_mut().enumerate().filter(|(at, l)| l.shown.id != GUIDE_TILE && live_in_view(*at, offset)) {
                 let icon = Self::channel_icon(d, &live.tile);
@@ -2267,7 +2310,7 @@ impl Home {
                 Self::resting_tile(d, &mut live.tile, icon, shade);
             }
         }
-        let (lens, gloss) = self.bar_plates(d);
+        let bar = (idle < 1.0).then(|| self.bar_plates(d));
 
         d.gfx.into_screen();
         unsafe {
@@ -2294,10 +2337,15 @@ impl Home {
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         }
+        if idle >= 1.0 {
+            self.draw_status(d, status_alpha, clock_alpha, asleep, idle);
+            return self.draw_toast(d, now);
+        }
+        let chrome_alpha = home_alpha * (1.0 - idle);
         let in_lab = self.lab.is_some();
         if !in_lab {
-            self.draw_forecast(d, status_alpha);
-            self.draw_caption(d, status_alpha);
+            self.draw_forecast(d, chrome_alpha);
+            self.draw_caption(d, chrome_alpha);
         }
         let focus_row = self.place_of(self.focus).0;
         let lifted = self.moving.as_ref().and_then(|id| self.tiles.iter().position(|t| &t.app.id == id));
@@ -2305,8 +2353,10 @@ impl Home {
         let rows = self.row_count();
         for row in (0..rows).rev() {
             if row == 0 && self.sharp.tex != 0 {
-                self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES - shift + asleep * SLEEP_DROP, veiled, faded_in, now);
-                unsafe { glEnable(GL_BLEND) }
+                if let Some((lens, gloss)) = bar {
+                    self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES - shift + self.rows_slide(shift, now), veiled, faded_in, now);
+                    unsafe { glEnable(GL_BLEND) }
+                }
             }
             let (bar_count, cols) = (self.bar_count, self.cols);
             let in_row = |at: &usize| place(*at, bar_count, cols).0 == row;
@@ -2323,9 +2373,9 @@ impl Home {
         }
 
         if !in_lab {
-            self.draw_status(d, status_alpha, clock_alpha + (1.0 - clock_alpha) * asleep, asleep);
+            self.draw_status(d, status_alpha, clock_alpha + (1.0 - clock_alpha) * asleep, asleep, idle);
         }
-        self.draw_top(d, status_alpha, faded_in, now);
+        self.draw_top(d, chrome_alpha, faded_in, now);
         if in_lab {
             return self.draw_toast(d, now);
         }
@@ -2841,6 +2891,34 @@ mod tests {
         home.cancel_reorder();
         assert!(!home.reordering());
         assert_eq!(home.zone, Zone::Rows);
+    }
+
+    #[test]
+    fn idle_wallpaper_hides_even_a_scrolled_dock_and_keeps_the_home_focus_for_return() {
+        let mut home = Home::new();
+        home.zone = Zone::Rows;
+        home.engaged = true;
+        home.focus = 12;
+        home.shift.set(1400.0);
+        home.place_rows();
+        let before = home.row_offset(0, 100);
+        assert!(home.can_hide_idle_dock());
+        assert!(home.show_idle_wallpaper(true, 100));
+        assert!(home.idle_wallpaper_in_view(100));
+        assert!(!home.show_idle_wallpaper(true, 150));
+        assert!(row_top(0) + home.row_offset(0, 1_000) > DESIGN_H);
+        assert!(row_top(1) + home.row_offset(1, 1_000) > DESIGN_H);
+        assert_eq!(home.sleep.at(1_000), 0.0);
+        assert!(home.show_idle_wallpaper(false, 1_000));
+        assert!(home.idle_wallpaper_in_view(1_005));
+        assert!(!home.idle_wallpaper_in_view(2_000));
+        assert_eq!(home.row_offset(0, 2_000), before);
+        assert_eq!(home.focus, 12);
+        home.zone = Zone::Folder;
+        assert!(!home.can_hide_idle_dock());
+        home.zone = Zone::Rows;
+        home.moving = Some("test-app".into());
+        assert!(!home.can_hide_idle_dock());
     }
 
     #[test]

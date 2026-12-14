@@ -230,7 +230,7 @@ impl App {
             None
         } else if let Some(guide) = self.guide.as_ref() {
             self.settings.guide_preview.then(|| guide.preview_box(&self.live)).flatten()
-        } else if self.settings.home_preview {
+        } else if self.settings.home_preview && !self.home.idle_wallpaper_in_view(now) {
             self.home.live_preview_box()
         } else {
             None

@@ -39,6 +39,7 @@ pub struct Settings {
     pub immich_picks: Vec<String>,
     pub guide_full: bool,
     pub idle_seconds: u32,
+    pub home_dock_after_idle: bool,
     pub dock_hide_seconds: u32,
     pub home_preview: bool,
     pub guide_preview: bool,
@@ -56,6 +57,10 @@ pub enum Forecast {
 pub struct Folder {
     pub name: String,
     pub app_ids: Vec<String>,
+}
+
+pub(crate) fn home_dock_after_idle(saved: &Value) -> bool {
+    saved["homeDockAfterIdle"].as_bool().unwrap_or_else(|| matches!(saved["dockHide"].as_str(), Some("idle" | "both")))
 }
 
 fn strings(value: &Value) -> Option<Vec<String>> {
@@ -95,6 +100,7 @@ impl Settings {
             immich_picks: vec!["immich:recent".into()],
             guide_full: false,
             idle_seconds: 0,
+            home_dock_after_idle: false,
             dock_hide_seconds: 30,
             home_preview: false,
             guide_preview: false,
@@ -171,6 +177,7 @@ impl Settings {
             guide_preview: saved["guidePreview"].as_bool() == Some(true),
             preview_sound: saved["guideSound"].as_bool() == Some(true),
             idle_seconds: saved["idleSeconds"].as_u64().filter(|s| [0, 30, 60, 120, 300].contains(s)).map_or(defaults.idle_seconds, |s| s as u32),
+            home_dock_after_idle: home_dock_after_idle(saved),
             dock_hide_seconds: saved["dockHideSeconds"].as_u64().filter(|s| [0, 10, 30, 60].contains(s)).map_or(defaults.dock_hide_seconds, |s| s as u32),
         })
     }
@@ -209,6 +216,18 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"idleSeconds":120}"#).unwrap().idle_seconds, 120);
         assert_eq!(Settings::parse(r#"{"idleSeconds":45}"#).unwrap().idle_seconds, 0);
         assert_eq!(Settings::parse(r#"{}"#).unwrap().idle_seconds, 0);
+    }
+
+    #[test]
+    fn home_dock_idle_can_read_the_web_choice_without_affecting_overlay_or_screensaver() {
+        assert!(!Settings::defaults().home_dock_after_idle);
+        for (mode, enabled) in [("off", false), ("down", false), ("idle", true), ("both", true)] {
+            let saved = Settings::parse(&format!(r#"{{"config":{{"dockHide":"{mode}","dockHideSeconds":60,"idleSeconds":120}}}}"#)).unwrap();
+            assert_eq!(saved.home_dock_after_idle, enabled);
+            assert_eq!(saved.dock_hide_seconds, 60);
+            assert_eq!(saved.idle_seconds, 120);
+        }
+        assert!(!Settings::parse(r#"{"dockHide":"idle","homeDockAfterIdle":false}"#).unwrap().home_dock_after_idle);
     }
 
     #[test]

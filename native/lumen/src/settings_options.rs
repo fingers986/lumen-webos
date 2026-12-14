@@ -203,6 +203,7 @@ pub fn options(config: &Value, facts: &Facts) -> Vec<Opt> {
     r.counted("first-row", Group::Home, "Apps per row", "How many apps a row holds: the dock, and each row of the grid below it. With 7 the tiles are a little smaller, with 5 a little bigger.", words(&["5", "6", "7"]), &[5.0, 6.0, 7.0], "firstRow", 6.0);
     r.switch("hide-names", Group::Home, "Hide app names", "No names under the apps on the home screen, not even the one in focus. Settings still shows them.", "hideNames", false);
     r.switch("show-recents", Group::Home, "Show recents indicator", "A dot over the apps that are open.", "showRecents", true);
+    r.yes_no("home-dock-idle", Group::Home, "Hide the dock", "After idle: after 30 seconds without input on Home, hide the app rows and top buttons. Keep the wallpaper and show the clock, date and weather below. A key press or pointer movement shows the dock again.", &["Off", "After idle"], "homeDockAfterIdle", crate::settings::home_dock_after_idle(c));
     r.switch("wallpaper-captions", Group::Home, "Wallpaper captions", "The picture's title and artist at the bottom right.", "wallpaperCaptions", true);
     r.switch("show-weather", Group::Home, "Date and weather", "Today's date and the temperature at the top left. The temperature needs a Weather city in Settings > Region; it comes from open-meteo.com.", "showWeather", true);
     let home_cast = if flag(c, "homeForecast", false) { text(c, "homeForecastSize", "small") } else { "off" };
@@ -499,6 +500,7 @@ pub fn chosen(opt: &Opt, index: usize, config: &Value, cities: &[City]) -> Resul
         "wp-auto" => one("wpAutoMinutes", value),
         "idle-screensaver" => one("idleSeconds", whole(&value)),
         "dock-hide" => one("dockHideSeconds", whole(&value)),
+        "home-dock-idle" => one("homeDockAfterIdle", json!(v == "on")),
         "ambient-seconds" => one("ambientSeconds", whole(&value)),
         "immich-recent-days" => one("immichRecentDays", whole(&value)),
         "brightness-day" => one("blDay", whole(&value)),
@@ -567,6 +569,10 @@ mod tests {
         assert_eq!(find(&all, "clock-format").value, "24-hour");
         assert_eq!(find(&all, "home-forecast").value, "Large");
         assert_eq!(find(&all, "show-weather").value, "On");
+        assert_eq!(find(&all, "home-dock-idle").value, "Off");
+        let migrated = options(&json!({"dockHide": "both"}), &facts(&immich, &[]));
+        assert_eq!(find(&migrated, "home-dock-idle").value, "After idle");
+        assert_eq!(find(&migrated, "home-dock-idle").group, Group::Home);
         assert_eq!(find(&all, "night-dim").value, "Off");
         assert_eq!(find(&all, "print-look").value, "Off");
         assert_eq!(switched("print-look", &json!({})), Some(vec![("printLook".to_string(), json!(true))]));

@@ -74,6 +74,7 @@ const APPS_WITHOUT_SETTINGS: usize = 24;
 const PLAIN_W: i32 = 384;
 const PLAIN_H: i32 = 216;
 const BOOT_WINDOW_MS: u128 = 5000;
+const HOME_DOCK_IDLE_MS: u32 = 30_000;
 const SHOT_SETTLED_MS: u32 = 100_000;
 const FIXED_UNIX_NOW: u64 = 1_795_555_020;
 const SHOT_MAY_DIFFER_BY: i32 = 8;
@@ -157,6 +158,15 @@ fn preview_app_order(order: &[String], visible: &HashSet<String>, id: &str, by: 
     }).collect())
 }
 
+// Count only uninterrupted time on an eligible Home, independent of the screensaver.
+fn home_idle_left(since: &mut Option<u32>, eligible: bool, now: u32) -> Option<u32> {
+    if !eligible {
+        *since = None;
+        return None;
+    }
+    Some(HOME_DOCK_IDLE_MS.saturating_sub(now.wrapping_sub(*since.get_or_insert(now))))
+}
+
 pub struct App {
     window: *mut SDL_Window,
     draw: Draw,
@@ -189,6 +199,7 @@ pub struct App {
     pointer_press: Option<PointerPress>,
     home_order_preview: Option<HomeOrderPreview>,
     touched_at: u32,
+    home_idle_since: Option<u32>,
     preview: preview::Preview,
     placed_video: Option<[i32; 4]>,
     hold_fired: bool,
@@ -982,6 +993,9 @@ impl App {
         if self.quit_at.is_some() {
             return;
         }
+        if self.wake_idle_dock(self.touched_at) {
+            return;
+        }
         if self.saver.is_some() {
             return self.saver_key(key);
         }
@@ -1022,6 +1036,9 @@ impl App {
     fn pointer_moved(&mut self, x: i32, y: i32) {
         self.touched_at = ticks();
         if self.hidden || self.quit_at.is_some() || self.saver_at.is_some() {
+            return;
+        }
+        if self.wake_idle_dock(self.touched_at) {
             return;
         }
         let (dx, dy) = self.pointer_coords(x, y);
@@ -1087,6 +1104,9 @@ impl App {
         }
         self.touched_at = ticks();
         self.pointer_press = None;
+        if self.wake_idle_dock(self.touched_at) {
+            return;
+        }
         let start = self.pointer_coords(x, y);
         let at = ticks();
         let Some(target) = self.pointer_target(start, at) else { return };
@@ -1148,7 +1168,7 @@ impl App {
 
     fn ok_down(&mut self) {
         self.pointer_press = None;
-        if self.held_since.is_some() {
+        if self.wake_idle_dock(ticks()) || self.held_since.is_some() {
             return;
         }
         let can_hold = match &self.screen {
@@ -1166,6 +1186,32 @@ impl App {
         if self.held_since.take().is_some() && !self.hold_fired {
             self.key(Key::Ok);
         }
+    }
+
+    fn wake_idle_dock(&mut self, now: u32) -> bool {
+        self.home_idle_since = None;
+        let woke = self.home.show_idle_wallpaper(false, now);
+        self.redraw |= woke;
+        woke
+    }
+
+    fn home_dock_wait_ms(&mut self, now: u32) -> Option<u32> {
+        let eligible = self.settings.home_dock_after_idle && self.shown_once && !self.hidden && !self.on_its_own()
+            && self.quit_at.is_none() && self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
+            && self.lab.is_none() && self.saver.is_none() && self.saver_at.is_none() && self.curtain.is_none()
+            && self.held_since.is_none() && self.pointer_press.is_none() && self.home.can_hide_idle_dock();
+        let Some(left) = home_idle_left(&mut self.home_idle_since, eligible, now) else {
+            self.wake_idle_dock(now);
+            return None;
+        };
+        if self.home.idle_wallpaper_active() {
+            return None;
+        }
+        if left == 0 {
+            self.redraw |= self.home.show_idle_wallpaper(true, now);
+            return None;
+        }
+        Some(left)
     }
 
     fn idle_wait_ms(&mut self) -> Option<u32> {
@@ -1203,6 +1249,7 @@ impl App {
 
     fn relaunched(&mut self, parameters: Value) {
         self.touched_at = ticks();
+        self.wake_idle_dock(self.touched_at);
         if self.alone && side_apps::is_home_press(&parameters) {
             note!("relaunch {}: Home pressed over the screensaver, so it closes", parameters);
             return self.close_saver();
@@ -1295,6 +1342,7 @@ impl App {
             }
             SDL_WINDOWEVENT_FOCUS_GAINED => {
                 self.hidden = false;
+                self.wake_idle_dock(ticks());
                 self.redraw = true;
                 self.read_open_apps();
                 note!("shown");
@@ -1753,6 +1801,7 @@ fn run() -> i32 {
         pointer_press: None,
         home_order_preview: None,
         touched_at: 0,
+        home_idle_since: None,
         preview: preview::Preview::new(),
         placed_video: None,
         hold_fired: false,
@@ -1859,8 +1908,12 @@ fn run() -> i32 {
         }
         app.change_wallpaper_if_due();
         app.live_tick();
+        let hold_wait = app.hold_wait_ms();
+        let idle_saver_wait = app.idle_wait_ms();
+        let idle_dock_wait = app.home_dock_wait_ms(ticks());
         app.preview_tick(ticks());
-        let hold_wait = app.hold_wait_ms().into_iter().chain(app.guide_wait_ms()).chain(app.idle_wait_ms()).chain(app.preview.wait_ms(ticks())).chain(side_wait).min();
+        let hold_wait = hold_wait.into_iter().chain(app.guide_wait_ms()).chain(idle_saver_wait)
+            .chain(idle_dock_wait).chain(app.preview.wait_ms(ticks())).chain(side_wait).min();
         if !app.boot_written && first_frame_shown && app.began.elapsed().as_millis() >= BOOT_WINDOW_MS {
             app.write_boot_line();
         }
@@ -1947,6 +2000,21 @@ mod tests {
         assert_eq!(draft().confirmed(true), Some(proposed.clone()));
         let unchanged = preview_app_order(&proposed, &visible, "A", -2).unwrap();
         assert_eq!(HomeOrderPreview { moving: "A".into(), original, proposed: unchanged }.confirmed(true), None);
+    }
+
+    #[test]
+    fn home_idle_timer_requires_thirty_uninterrupted_seconds_on_home() {
+        let mut since = None;
+        assert_eq!(home_idle_left(&mut since, false, 100_000), None);
+        assert_eq!(home_idle_left(&mut since, true, 100_000), Some(30_000));
+        assert_eq!(home_idle_left(&mut since, true, 129_999), Some(1));
+        assert_eq!(home_idle_left(&mut since, false, 130_000), None);
+        assert_eq!(home_idle_left(&mut since, true, 150_000), Some(30_000));
+        assert_eq!(home_idle_left(&mut since, true, 180_000), Some(0));
+        since = None; // Input re-arms the timer.
+        assert_eq!(home_idle_left(&mut since, true, 180_010), Some(30_000));
+        since = Some(u32::MAX - 500);
+        assert_eq!(home_idle_left(&mut since, true, 499), Some(29_000));
     }
 
     #[test]
