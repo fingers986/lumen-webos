@@ -895,10 +895,11 @@ impl Home {
             return slide - shift;
         }
         let grid = self.drop.at(now).clamp(0.0, 1.0);
-        // Park the first grid row below the screen while on wallpaper.
-        // Spend this extra travel during the existing grid transition;
-        // neither the Dock position nor spacing inside the grid changes.
-        let park = (DESIGN_H - FIRST_GRID_TOP) * (1.0 - grid);
+        // Keep the Dock-to-first-row gap the same on wallpaper and in the
+        // expanded grid. The animated grid already adds GRID_DROP when open;
+        // make up that offset while it is closed. Leave the Dock itself and
+        // the spacing between grid rows unchanged.
+        let park = GRID_DROP * (1.0 - grid);
         slide + self.rows_at.get(row).map_or(-shift + self.drop.at(now) * GRID_DROP, |at| at.at(now)) + park
     }
 
@@ -3234,18 +3235,22 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_parks_the_grid_below_the_screen_without_changing_grid_spacing() {
+    fn wallpaper_matches_the_open_grid_dock_gap_and_hides_the_first_app_row() {
         let mut home = hover_home(false, 0);
+        let dock_gap = |home: &Home, now| row_top(1) + home.row_offset(1, now) - row_top(0) - home.row_offset(0, now);
+        let closed_gap = dock_gap(&home, 0);
+        assert_eq!(closed_gap, FIRST_GRID_TOP - BAR_TILES_TOP + GRID_DROP);
         assert_eq!(home.row_offset(0, 0), 0.0);
         assert!(row_top(1) + home.row_offset(1, 0) >= DESIGN_H);
         assert_eq!(home.row_offset(1, 0), home.row_offset(2, 0));
 
         // This additional offset follows the existing view transition.
         home.drop.go(1.0, 300.0, &EASE, 0);
-        assert!((0.0..DESIGN_H - FIRST_GRID_TOP).contains(&home.row_offset(1, 150)));
+        assert!((0.0..GRID_DROP).contains(&home.row_offset(1, 150)));
         home.focus = 6;
         home.settle(300);
         assert!(row_top(1) + home.row_offset(1, 300) < DESIGN_H);
+        assert_eq!(dock_gap(&home, 300), closed_gap);
         assert_eq!(home.row_offset(1, 300), home.row_offset(2, 300));
         assert_eq!(home.row_offset(1, 300), home.row_target());
     }
