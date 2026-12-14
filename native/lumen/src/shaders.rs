@@ -210,7 +210,16 @@ void main() {
   vec4 lens = texture2D(u_lens, q);
   if (lens.b <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, lens.a); return; }
   if (u_clear > 0.0) {
-    vec4 c = overlay_frost(q, texture2D(u_gloss, q) * 0.48);
+    vec2 half_bar = u_plate.zw * 0.5 - vec2(u_edge_bend.x);
+    vec2 at = v_px - (u_plate.xy + u_plate.zw * 0.5);
+    float inset = -rr(at, half_bar, u_edge_bend.y);
+    // Soften the gray coating just inside the edge without changing
+    // either the glass silhouette or the separate directional gloss.
+    float bevel = smoothstep(1.5, 4.0, inset) * (1.0 - smoothstep(4.0, 12.0, inset));
+    vec4 coat = overlay_frost(q, vec4(0.0));
+    coat.rgb *= 1.0 - 0.09 * bevel;
+    vec4 gloss = texture2D(u_gloss, q) * 0.48;
+    vec4 c = coat * (1.0 - gloss.a) + gloss;
     gl_FragColor = vec4(c.rgb * lens.b, c.a * lens.b + (1.0 - lens.b) * lens.a);
     return;
   }
