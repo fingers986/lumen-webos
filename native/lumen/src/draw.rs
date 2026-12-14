@@ -7,6 +7,8 @@ use crate::text::{inked, Fonts, Line, Shadow};
 use std::collections::HashMap;
 use std::ffi::CString;
 
+pub(crate) const HOME_DARK_GLASS_TINT: f32 = 0.32;
+
 const GLASS_SHADOW_SIDE: f32 = 19.0;
 const GLASS_SHADOW_ABOVE: f32 = 11.0;
 const GLASS_SHADOW_BELOW: f32 = 27.0;
@@ -369,11 +371,16 @@ impl Draw {
         self.gfx.quad(p, x, y, w, h);
     }
 
-    pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, scene: Option<(Tex, [f32; 4])>, paint: impl FnOnce(&mut Self)) {
+    pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, scene: Option<(Tex, [f32; 4])>, dark: bool, paint: impl FnOnce(&mut Self)) {
         let before = std::mem::replace(&mut self.glass_wallpaper_fade, fade);
         let before_veil = std::mem::replace(&mut self.glass_home_veil, veil);
         let before_scene = std::mem::replace(&mut self.glass_home_scene, scene);
+        let before_tint = self.look.tint;
+        if dark && self.liquid && !self.see_through {
+            self.look.tint = HOME_DARK_GLASS_TINT;
+        }
         paint(self);
+        self.look.tint = before_tint;
         self.glass_wallpaper_fade = before;
         self.glass_home_veil = before_veil;
         self.glass_home_scene = before_scene;

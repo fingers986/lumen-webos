@@ -1729,7 +1729,7 @@ impl App {
         if let Some(panel) = self.panel.as_mut() {
             let fade = self.home.glass_wallpaper_fade_at(now);
             let veil = self.home.glass_home_veil_at(now);
-            self.draw.with_home_glass(fade, veil, scene, |d| panel.draw(d, now));
+            self.draw.with_home_glass(fade, veil, scene, controls, |d| panel.draw(d, now));
         }
         if self.panel.as_ref().is_some_and(|p| p.closed(now)) {
             self.panel = None;

@@ -2501,7 +2501,8 @@ impl Home {
         program.set1(c"u_wall_fade", fade);
         program.set1(c"u_t", veiled);
         program.set4(c"u_plate", plate.0, plate.1, plate.2, plate.3);
-        program.set3(c"u_tone", [d.look.saturate, d.look.brighten, d.look.tint]);
+        let tint = if d.liquid && !self.dock { crate::draw::HOME_DARK_GLASS_TINT } else { d.look.tint };
+        program.set3(c"u_tone", [d.look.saturate, d.look.brighten, tint]);
         program.set1(c"u_frost", d.look.frost);
         program.set1(c"u_clear", if self.dock { 1.0 } else { 0.0 });
         program.set3(c"u_mag", [BAR_X + BAR_W / 2.0, plate.1 + plate.3 / 2.0, d.magnify()]);
