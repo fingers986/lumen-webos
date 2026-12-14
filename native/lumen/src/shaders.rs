@@ -189,7 +189,7 @@ void main() {
 pub const TILE_FRAGMENT: &str = r#"uniform sampler2D u_icon;
 uniform vec4 u_box;
 uniform float u_radius;
-uniform vec3 u_bg;
+uniform vec4 u_bg;
 uniform vec3 u_shadow;
 uniform float u_focus;
 uniform float u_wide;
@@ -203,26 +203,27 @@ void main() {
   float a = clamp(0.5 - d, 0.0, 1.0);
   float shadow = u_shadow.z * (1.0 - smoothstep(-0.6 * u_shadow.y, u_shadow.y, rr(p - vec2(0.0, u_shadow.x), hs, u_radius)));
   if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow); return; }
-  vec3 col = u_bg;
+  vec4 face = vec4(u_bg.rgb * u_bg.a, u_bg.a);
   if (u_wide > 0.5) {
     vec4 icon = texture2D(u_icon, p / u_box.zw + 0.5);
-    col = icon.rgb;
+    face = vec4(icon.rgb, 1.0);
   } else if (abs(p.x) < hs.y) {
     vec4 icon = texture2D(u_icon, p / u_box.w + 0.5);
-    col = mix(col, icon.rgb, icon.a);
+    face = vec4(icon.rgb * icon.a, icon.a) + face * (1.0 - icon.a);
   }
   float g = dot(p, vec2(0.342, 0.940)) / (u_box.z * 0.342 + u_box.w * 0.940) + 0.5;
   float light = g < 0.3 ? mix(0.20, 0.06, g / 0.3) : mix(0.06, 0.0, clamp((g - 0.3) / 0.25, 0.0, 1.0));
-  col = mix(col, vec3(1.0), light);
-  col *= 1.0 - 0.08 * clamp((g - 0.55) / 0.45, 0.0, 1.0);
+  face = mix(face, vec4(1.0), light);
+  face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.08 * clamp((g - 0.55) / 0.45, 0.0, 1.0));
   float f = dot(p, vec2(0.906, 0.423)) / (u_box.z * 0.906 + u_box.w * 0.423) + 0.5;
   float lift = f < 0.28 ? mix(0.36, 0.10, f / 0.28) : mix(0.10, 0.0, clamp((f - 0.28) / 0.18, 0.0, 1.0));
-  col = mix(col, vec3(1.0), lift * u_focus);
+  face = mix(face, vec4(1.0), lift * u_focus);
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
-  col = mix(col, vec3(1.0), edge * (0.55 * max(-n.y, 0.0) + 0.28 * max(-n.x, 0.0)));
-  col *= 1.0 - 0.18 * edge * max(n.y, 0.0);
-  gl_FragColor = vec4(col * a, a + (1.0 - a) * shadow);
+  face = mix(face, vec4(1.0), edge * (0.55 * max(-n.y, 0.0) + 0.28 * max(-n.x, 0.0)));
+  face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.18 * edge * max(n.y, 0.0));
+  // Keep the outer shadow outside the face, even when the face is translucent.
+  gl_FragColor = face * a + vec4(0.0, 0.0, 0.0, (1.0 - a) * shadow);
 }
 "#;
 

@@ -30,7 +30,7 @@ export interface LocalCatalog {
 }
 
 const BASE_CATALOG: CatalogApp[] = [
-	{id: 'youtube.leanback.v4', title: 'YouTube', icon: 'youtube.leanback.v4.png'},
+	{id: 'youtube.leanback.v4', title: 'YouTube', icon: 'youtube.leanback.v4-dark.png', color: '#000000'},
 	{id: 'netflix', title: 'Netflix', color: '#b1060f'},
 	{id: 'amazon', title: 'Prime Video', icon: 'amazon.png'},
 	{id: 'cdp-30', title: 'Plex', icon: 'cdp-30.png'},
@@ -40,7 +40,7 @@ const BASE_CATALOG: CatalogApp[] = [
 	{id: 'com.limelight.webos', title: 'Moonlight', color: '#ffffff'},
 	{id: 'com.webos.app.browser', title: 'Browser', icon: 'com.webos.app.browser.png'},
 	// LG's own title is "Apps", which reads like a folder
-	{id: 'com.webos.app.discovery', title: 'App Store', color: '#a50034'},
+	{id: 'com.webos.app.discovery', title: 'App Store'},
 	{id: 'com.webos.app.mediadiscovery', title: 'Media Player', icon: 'com.webos.app.mediadiscovery.png'},
 	{id: 'org.webosbrew.hbchannel', title: 'Homebrew', icon: 'org.webosbrew.hbchannel.png'}
 ];

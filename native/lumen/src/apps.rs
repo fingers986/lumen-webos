@@ -108,27 +108,58 @@ pub fn kept_icon_name(path_on_tv: &str) -> String {
     format!("{hash:016x}.png")
 }
 
+/// Same edge sample positions, alpha cutoff and colour voting as the web launcher.
 pub fn background_of(rgba: &[u8], w: usize, h: usize) -> Option<[f32; 3]> {
+    const SIDE: usize = 16;
     const SPOTS: [(usize, usize); 8] = [(1, 1), (14, 1), (1, 14), (14, 14), (8, 1), (1, 8), (14, 8), (8, 14)];
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    if w == 0 || h == 0 || rgba.len() < w.checked_mul(h)?.checked_mul(4)? {
         return None;
     }
-    let mut votes: Vec<([u8; 3], [u8; 3], u32)> = Vec::new();
+    let mut votes = [([0u8; 3], [0u8; 3], 0u8); SPOTS.len()];
+    let (mut used, mut best) = (0, None::<usize>);
     for (x, y) in SPOTS {
-        let at = (((2 * y + 1) * h / 32) * w + (2 * x + 1) * w / 32) * 4;
-        let px = &rgba[at..at + 4];
-        if px[3] <= 200 {
+        // Area-filter only the eight sampled texels of a 16×16 copy. Weight
+        // colour by alpha so thin opaque logo strokes don't tint the tile.
+        let (x0, x1, y0, y1) = (x * w, (x + 1) * w, y * h, (y + 1) * h);
+        let (mut weight, mut alpha, mut rgb) = (0u64, 0u64, [0u64; 3]);
+        for py in y0 / SIDE..y1.div_ceil(SIDE) {
+            let wy = y1.min((py + 1) * SIDE) - y0.max(py * SIDE);
+            for px in x0 / SIDE..x1.div_ceil(SIDE) {
+                let wx = x1.min((px + 1) * SIDE) - x0.max(px * SIDE);
+                let area = (wx * wy) as u64;
+                let at = (py * w + px) * 4;
+                let a = area * u64::from(rgba[at + 3]);
+                weight += area;
+                alpha += a;
+                for c in 0..3 {
+                    rgb[c] += a * u64::from(rgba[at + c]);
+                }
+            }
+        }
+        if (alpha + weight / 2) / weight <= 200 {
             continue;
         }
-        let bucket = [px[0] >> 4, px[1] >> 4, px[2] >> 4];
-        match votes.iter_mut().find(|vote| vote.0 == bucket) {
-            Some(vote) => vote.2 += 1,
-            None => votes.push((bucket, [px[0], px[1], px[2]], 1)),
+        let rgb = rgb.map(|value| ((value + alpha / 2) / alpha) as u8);
+        let bucket = rgb.map(|c| c >> 4);
+        let at = votes[..used].iter().position(|v| v.0 == bucket).unwrap_or_else(|| {
+            let at = used;
+            votes[at] = (bucket, rgb, 0);
+            used += 1;
+            at
+        });
+        votes[at].2 += 1;
+        if best.is_none_or(|old| votes[at].2 > votes[old].2) {
+            best = Some(at);
         }
     }
-    let most = votes.iter().map(|vote| vote.2).max()?;
-    let winner = votes.iter().find(|vote| vote.2 == most)?;
-    Some([winner.1[0] as f32 / 255.0, winner.1[1] as f32 / 255.0, winner.1[2] as f32 / 255.0])
+    Some(votes[best?].1.map(|value| f32::from(value) / 255.0))
+}
+
+pub fn tile_backdrop(colour: Option<[f32; 3]>, focus: f32) -> [f32; 4] {
+    match colour {
+        Some([r, g, b]) => [r, g, b, 1.0],
+        None => [1.0, 1.0, 1.0, 0.10 + (0.18 - 0.10) * focus.clamp(0.0, 1.0)],
+    }
 }
 
 #[cfg(test)]
@@ -221,6 +252,54 @@ mod tests {
     #[test]
     fn a_see_through_icon_gives_no_background() {
         assert_eq!(background_of(&vec![0u8; 16 * 16 * 4], 16, 16), None);
+    }
+
+    #[test]
+    fn a_single_opaque_logo_pixel_does_not_paint_the_plate() {
+        let side = 256;
+        let mut rgba = vec![0; side * side * 4];
+        // Precisely the point the old Native sampler read at (1, 1).
+        let at = (24 * side + 24) * 4;
+        rgba[at..at + 4].copy_from_slice(&[10, 10, 10, 255]);
+        assert_eq!(background_of(&rgba, side, side), None);
+    }
+
+    #[test]
+    fn the_web_vote_keeps_the_first_bucket_to_reach_a_tied_count() {
+        let side = 16;
+        let mut rgba = vec![0; side * side * 4];
+        for (x, y, rgb) in [(1, 1, 64), (14, 1, 224), (1, 14, 224), (14, 14, 64)] {
+            let at = (y * side + x) * 4;
+            rgba[at..at + 4].copy_from_slice(&[rgb, rgb, rgb, 255]);
+        }
+        assert_eq!(background_of(&rgba, side, side), Some([224.0 / 255.0; 3]));
+    }
+
+    #[test]
+    fn only_tiles_without_an_opaque_colour_use_the_web_translucency() {
+        assert_eq!(tile_backdrop(None, 0.0), [1.0, 1.0, 1.0, 0.10]);
+        assert_eq!(tile_backdrop(None, 1.0), [1.0, 1.0, 1.0, 0.18]);
+        assert_eq!(tile_backdrop(Some([0.0; 3]), 1.0), [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn youtube_uses_the_dark_asset_and_an_opaque_black_backdrop() {
+        let known = catalogue(include_str!("../assets/catalog.tsv"));
+        let apps = listed(&json!({"launchPoints": [
+            {"id": "youtube.leanback.v4", "title": "YouTube AdFree", "largeIcon": "/yt/white.png"}
+        ]}), &known);
+        assert_eq!(apps[0].icon, Icon::Bundled("youtube.leanback.v4-dark.png".into()));
+        assert_eq!(apps[0].color, Some([0.0; 3]));
+    }
+
+    #[test]
+    fn the_lg_apps_tile_has_no_forced_background_colour() {
+        let known = catalogue(include_str!("../assets/catalog.tsv"));
+        let apps = listed(&json!({"launchPoints": [
+            {"id": "com.webos.app.discovery", "title": "Apps", "largeIcon": "/mnt/store.png"}
+        ]}), &known);
+        assert_eq!(apps[0].icon, Icon::OnTv("/mnt/store.png".into()));
+        assert_eq!(apps[0].color, None);
     }
 
     #[test]

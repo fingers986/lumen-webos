@@ -1,5 +1,5 @@
 use crate::anim::{Anim, EASE_OUT, EASE_SCROLL};
-use crate::apps::{background_of, kept_icon_name, App, Icon};
+use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
 use crate::draw::{decoded, Decoded, Draw, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
@@ -59,7 +59,6 @@ const LIFTED: f32 = 1.2;
 const LIFT_ROOM: f32 = 22.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_LIFT: [f32; 3] = [26.0, 40.0, 0.46];
-const TILE_WITHOUT_COLOUR: [f32; 3] = [0.16, 0.17, 0.22];
 const INPUT_TILE: [f32; 3] = [0.19, 0.2, 0.24];
 const CHIPS_W: f32 = 1640.0;
 const CHIP_H: f32 = 12.0 + 22.0 * 1.2 + 12.0;
@@ -263,7 +262,7 @@ pub struct SettingsScreen {
     button_lift: Anim,
     measures: HashMap<String, f32>,
     wraps: HashMap<String, Vec<String>>,
-    tile_colours: HashMap<String, [f32; 3]>,
+    tile_colours: HashMap<String, Option<[f32; 3]>>,
     thumbs: Thumbs,
     drop_tiles: bool,
     reduce_motion: bool,
@@ -1443,6 +1442,7 @@ impl SettingsScreen {
         self.start(d);
         if self.drop_tiles {
             d.let_go(|key| key.starts_with("stile:") || key.starts_with("sicon:"));
+            self.tile_colours.clear();
             self.drop_tiles = false;
         }
         for (id, mut picture) in self.thumbs.take_ready() {
@@ -1628,19 +1628,19 @@ impl SettingsScreen {
         self.write(d, hint, &HINT, left + dx, baseline(HEAD_BOTTOM, 22.0 * 1.2, 22.0), 0.55 * alpha);
     }
 
-    fn icon_picture(&mut self, d: &mut Draw, item: &Item, grey: bool) -> (Tex, [f32; 3]) {
+    fn icon_picture(&mut self, d: &mut Draw, item: &Item, grey: bool) -> (Tex, Option<[f32; 3]>) {
         let key = format!("sicon:{}:{}", item.key, grey);
         let colour = |this: &Self| this.tile_colours.get(&item.key).copied();
         if let (Some(t), Some(bg)) = (d.pictures.find(&key), colour(self)) {
-            return (t, if grey { grey_of(bg) } else { bg });
+            return (t, if grey { bg.map(grey_of) } else { bg });
         }
         let (picture, bg) = match &item.look {
             Look::Input(file) => {
                 let path = format!("{}/icons/inputs/{}", d.app_dir, file);
                 let icon = decoded(&path).or_else(|| decoded(&format!("{}/icons/inputs/hdmigeneric.png", d.app_dir)));
-                (icon.map(|i| padded_glyph(&i, TILE_H as usize, 0.64, 2.4)), INPUT_TILE)
+                (icon.map(|i| padded_glyph(&i, TILE_H as usize, 0.64, 2.4)), Some(INPUT_TILE))
             }
-            Look::Channel(name, logo) => (Some(crate::card::channel_card(&d.fonts, name, logo.as_deref(), &crate::card::TILE_CARD)), crate::card::colour_of(name)),
+            Look::Channel(name, logo) => (Some(crate::card::channel_card(&d.fonts, name, logo.as_deref(), &crate::card::TILE_CARD)), Some(crate::card::colour_of(name))),
             Look::App(icon, colour, title) => {
                 let file = match icon {
                     Icon::Bundled(file) => Some(format!("{}/icons/apps/{}", d.app_dir, file)),
@@ -1651,7 +1651,7 @@ impl SettingsScreen {
                     Icon::Glyph(_) | Icon::Missing => None,
                 };
                 let picture = file.as_deref().and_then(decoded);
-                let bg = picture.as_ref().and_then(|p| background_of(&p.rgba, p.w as usize, p.h as usize)).or(*colour).unwrap_or(TILE_WITHOUT_COLOUR);
+                let bg = picture.as_ref().and_then(|p| background_of(&p.rgba, p.w as usize, p.h as usize)).or(*colour);
                 (picture.or_else(|| Some(Self::monogram(d, title))), bg)
             }
         };
@@ -1660,7 +1660,7 @@ impl SettingsScreen {
         let picture = if grey { greyed(&picture) } else { picture };
         let t = d.gfx.upload_rgba(&picture.rgba, picture.w, picture.h);
         d.keep(&key, t);
-        (t, if grey { grey_of(bg) } else { bg })
+        (t, if grey { bg.map(grey_of) } else { bg })
     }
 
     fn monogram(d: &Draw, title: &str) -> Decoded {
@@ -1682,19 +1682,20 @@ impl SettingsScreen {
         Decoded { rgba, w: size as i32, h: size as i32 }
     }
 
-    fn tile_uniforms(d: &Draw, icon: Tex, bg: [f32; 3], (x, y, w, h): (f32, f32, f32, f32), shadow: [f32; 3], focus: f32, wide: bool) {
+    fn tile_uniforms(d: &Draw, icon: Tex, bg: Option<[f32; 3]>, (x, y, w, h): (f32, f32, f32, f32), shadow: [f32; 3], focus: f32, wide: bool) {
         let p = &d.p.tile;
         p.bind(0, c"u_icon", icon.tex);
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", TILE_RADIUS * w / TILE_W);
-        p.set3(c"u_bg", bg);
+        let [r, g, b, a] = tile_backdrop(bg, focus);
+        p.set4(c"u_bg", r, g, b, a);
         p.set3(c"u_shadow", shadow);
         p.set1(c"u_focus", focus);
         p.set1(c"u_wide", if wide { 1.0 } else { 0.0 });
         p.set1(c"u_turn", 0.0);
     }
 
-    fn prepare_tiles(&mut self, d: &mut Draw, tab: Tab) -> Vec<Option<(Tex, Tex, [f32; 3])>> {
+    fn prepare_tiles(&mut self, d: &mut Draw, tab: Tab) -> Vec<Option<(Tex, Tex, Option<[f32; 3]>)>> {
         let (items, shown) = self.grid_list(tab);
         let offset = self.grid_scroll.to_value();
         let mut out = Vec::with_capacity(items.len());
@@ -1726,7 +1727,7 @@ impl SettingsScreen {
         out
     }
 
-    fn draw_grid(&mut self, d: &mut Draw, tab: Tab, pictures: Vec<Option<(Tex, Tex, [f32; 3])>>, dx: f32, alpha: f32, now: u32) {
+    fn draw_grid(&mut self, d: &mut Draw, tab: Tab, pictures: Vec<Option<(Tex, Tex, Option<[f32; 3]>)>>, dx: f32, alpha: f32, now: u32) {
         let (items, shown) = self.grid_list(tab);
         let (title, noun) = match tab {
             Tab::Apps => ("Apps", "apps"),

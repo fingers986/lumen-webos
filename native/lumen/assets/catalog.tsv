@@ -1,11 +1,11 @@
-youtube.leanback.v4	YouTube	youtube.leanback.v4.png	
+youtube.leanback.v4	YouTube	youtube.leanback.v4-dark.png	#000000
 netflix	Netflix		#b1060f
 amazon	Prime Video	amazon.png	
 cdp-30	Plex	cdp-30.png	
 com.beb.plxnative	PlxNative	com.beb.plxnative.png	#060606
 com.limelight.webos	Moonlight		#ffffff
 com.webos.app.browser	Browser	com.webos.app.browser.png	
-com.webos.app.discovery	App Store		#a50034
+com.webos.app.discovery	App Store
 com.webos.app.mediadiscovery	Media Player	com.webos.app.mediadiscovery.png	
 org.webosbrew.hbchannel	Homebrew	org.webosbrew.hbchannel.png	
 com.webos.app.livetv	Live TV		#5d7b74

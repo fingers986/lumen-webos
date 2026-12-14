@@ -15,5 +15,7 @@ This repository holds the launcher's source (`app/`), build tools, notes and TV-
 | Video wallpaper (`tools/wallpaperVideos.ts`) | links only | streams [Mixkit](https://mixkit.co/license/#videoFree) free stock videos (free use, no attribution needed) and Apple's tvOS aerial screensaver videos from Apple's own server; nothing is stored here or on the TV, and the videos belong to their makers |
 | Weather | [Open-Meteo](https://open-meteo.com) (CC BY 4.0), location from [ipwho.is](https://ipwho.is) | optional date/weather line |
 
-App icons, logos and names of third-party apps are trademarks of their owners. They are not included in this repository and this project is not
-affiliated with or endorsed by them, or by LG Electronics, Apple Inc. or Samsung. "LG" and "webOS" are trademarks of LG Electronics.
+The bundled YouTube tile uses the white-wordmark, full-colour PNG from the [official YouTube logo kit](https://brand.youtube/youtube-logo/), placed on a black square without altering the mark.
+
+App icons, logos and names of third-party apps are trademarks of their owners. The project uses these marks to identify the apps it launches and is not
+affiliated with or endorsed by their owners, or by LG Electronics, Apple Inc. or Samsung. "LG" and "webOS" are trademarks of LG Electronics.

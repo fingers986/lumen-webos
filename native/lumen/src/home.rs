@@ -1,7 +1,7 @@
 use crate::anim::{Anim, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL};
 use crate::tile_motion::{Axis, TileMotion};
 use crate::liquid::{Bead, Bridge, Fall, Rect};
-use crate::apps::background_of;
+use crate::apps::{background_of, tile_backdrop};
 use crate::folder::{Box2, FolderMotion};
 use crate::draw::{decoded, Decoded, Draw, Glass, Plate, Style};
 use crate::ffi::*;
@@ -11,6 +11,7 @@ use crate::settings::Forecast;
 use crate::text::Shadow;
 use crate::weather::{self, Weather};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub const COLS: usize = 6;
 const PLATE_MARGIN: f32 = 70.0;
@@ -225,7 +226,7 @@ struct Menu {
 
 struct Tile {
     app: Shown,
-    bg: [f32; 3],
+    bg: Option<[f32; 3]>,
     focus: Anim,
     motion: TileMotion,
 }
@@ -250,6 +251,7 @@ struct Move {
 
 pub struct Home {
     tiles: Vec<Tile>,
+    icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
     cols: usize,
     bar_count: usize,
     focus: usize,
@@ -501,6 +503,7 @@ impl Home {
     pub fn new() -> Home {
         Home {
             tiles: Vec::new(),
+            icon_backgrounds: HashMap::new(),
             cols: COLS,
             bar_count: 0,
             focus: 0,
@@ -661,9 +664,10 @@ impl Home {
         let focused_id = self.moving.clone().or_else(|| self.tiles.get(self.focus).map(|tile| tile.app.id.clone()));
         let old_place = if self.tiles.is_empty() { (0, 0) } else { self.place_of(self.focus) };
         d.let_go(|key| key.starts_with("tile:") || key.starts_with("icon:"));
+        self.icon_backgrounds.clear();
         self.cols = cols;
         self.bar_count = bar_count;
-        self.tiles = apps.into_iter().map(|app| Tile { bg: app.color.unwrap_or(if app.inside.is_some() { FOLDER_COLOUR } else { TILE_WITHOUT_COLOUR }), app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        self.tiles = apps.into_iter().map(|app| Tile { bg: app.color.or_else(|| app.inside.is_some().then_some(FOLDER_COLOUR)), app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         let kept = focused_id.and_then(|id| self.tiles.iter().position(|tile| tile.app.id == id));
         let near = || {
             let (row, col) = old_place;
@@ -687,7 +691,7 @@ impl Home {
     }
 
     fn folder_tiles(tile: &Tile) -> Vec<Tile> {
-        tile.app.inside.clone().unwrap_or_default().into_iter().map(|app| Tile { bg: app.color.unwrap_or(TILE_WITHOUT_COLOUR), app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect()
+        tile.app.inside.clone().unwrap_or_default().into_iter().map(|app| Tile { bg: app.color, app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect()
     }
 
     fn focused_tile(&self) -> bool {
@@ -1406,9 +1410,13 @@ impl Home {
         Decoded { rgba, w: size as i32, h: size as i32 }
     }
 
-    fn icon_of(d: &mut Draw, tile: &mut Tile) -> Tex {
+    fn icon_of(d: &mut Draw, tile: &mut Tile, backgrounds: &mut HashMap<String, Option<[f32; 3]>>) -> Tex {
         let key = icon_key(&tile.app.id);
         if let Some(icon) = d.pictures.find(&key) {
+            // A reopened folder makes fresh Tiles while reusing its textures.
+            if let Some(bg) = backgrounds.get(&tile.app.id) {
+                tile.bg = *bg;
+            }
             return icon;
         }
         let icon = if let Some(inside) = &tile.app.inside {
@@ -1417,11 +1425,8 @@ impl Home {
             glyph_picture(glyph)
         } else {
             let from_file = tile.app.icon_file.as_deref().and_then(decoded);
-            if let Some(icon) = &from_file {
-                if let Some(background) = background_of(&icon.rgba, icon.w as usize, icon.h as usize) {
-                    tile.bg = background;
-                }
-            }
+            tile.bg = from_file.as_ref().and_then(|icon| background_of(&icon.rgba, icon.w as usize, icon.h as usize)).or(tile.app.color);
+            backgrounds.insert(tile.app.id.clone(), tile.bg);
             from_file.unwrap_or_else(|| Self::monogram(d, &tile.app.title))
         };
         let picture = d.gfx.upload_rgba(&icon.rgba, icon.w, icon.h);
@@ -1434,7 +1439,8 @@ impl Home {
         p.bind(0, c"u_icon", icon.tex);
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", radius);
-        p.set3(c"u_bg", tile.bg);
+        let [r, g, b, a] = tile_backdrop(tile.bg, focus);
+        p.set4(c"u_bg", r, g, b, a);
         p.set3(c"u_shadow", shadow);
         p.set1(c"u_focus", focus);
         p.set1(c"u_wide", if tile.app.inside.is_some() || tile.app.id.starts_with(CHANNEL_PREFIX) { 1.0 } else { 0.0 });
@@ -1943,7 +1949,7 @@ impl Home {
             let (cx, cy) = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H / 2.0 - LIFT_RISE * f);
             let (w, h) = (FOLDER_TILE_W * scale * sx, FOLDER_TILE_H * scale * sy);
             let (bx, by) = (cx - w / 2.0, cy - h / 2.0);
-            let icon = Self::icon_of(d, tile);
+            let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
             let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_GRID[k] - SHADOW_REST[k]) * f);
             let margin = shadow[0] + shadow[1] + 4.0;
             Self::tile_uniforms(d, tile, icon, (bx, by, w, h), 24.0 * scale * ink_scale, shadow, f);
@@ -2009,7 +2015,7 @@ impl Home {
             let seen = top - 80.0 <= DESIGN_H && top + TILE_H + 80.0 >= 0.0;
             pictures.push(if seen {
                 let tile = &mut self.tiles[at];
-                let icon = Self::icon_of(d, tile);
+                let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
                 let shade = if row > 0 { d.look.grid_shadow } else { 1.0 };
                 Some((Self::resting_tile(d, tile, icon, shade), icon))
             } else {
@@ -2106,7 +2112,7 @@ impl Home {
         d.pictures.next_frame();
         let mut pictures = Vec::with_capacity(self.bar_count);
         for tile in self.tiles.iter_mut().take(self.bar_count) {
-            let icon = Self::icon_of(d, tile);
+            let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
             pictures.push((Self::resting_tile(d, tile, icon, 1.0), icon));
         }
         let (lens, gloss) = self.bar_plates(d);
@@ -2142,7 +2148,7 @@ impl Home {
                     d.let_go(|key| key == icon_key(&id) || key == tile_key(&id) || key.starts_with(&format!("{}:", tile_key(&id))));
                     let color = (id != GUIDE_TILE).then(|| crate::card::colour_of(&s.name));
                     let title = if id == GUIDE_TILE { "Guide".to_string() } else { s.name.clone() };
-                    Tile { bg: color.unwrap_or(TILE_WITHOUT_COLOUR), app: Shown { id, title, icon_file: s.logo.clone(), glyph: None, color, inside: None }, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }
+                    Tile { bg: Some(color.unwrap_or(TILE_WITHOUT_COLOUR)), app: Shown { id, title, icon_file: s.logo.clone(), glyph: None, color, inside: None }, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }
                 }
             };
             self.live.push(LiveTile { shown: s, tile });
@@ -2443,7 +2449,7 @@ mod tests {
     #[test]
     fn the_first_key_only_wakes_the_focus_and_up_from_the_bar_reaches_the_top_buttons() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: [0.0; 3], focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 3;
         assert_eq!(home.react(Key::Ok), None);
         assert!(home.engaged);
@@ -2459,7 +2465,7 @@ mod tests {
     #[test]
     fn hold_ok_lifts_an_app_and_the_arrows_ask_to_move_it() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: [0.0; 3], focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 3;
         home.engaged = true;
         home.moving = Some("b".into());
@@ -2472,7 +2478,7 @@ mod tests {
     #[test]
     fn uninstall_takes_a_second_ok() {
         let mut home = Home::new();
-        home.tiles = vec![Tile { app: app("bbc.iplayer.3.0"), bg: [0.0; 3], focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
+        home.tiles = vec![Tile { app: app("bbc.iplayer.3.0"), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
         home.bar_count = 1;
         home.engaged = true;
         home.moving = Some("bbc.iplayer.3.0".into());
@@ -2484,7 +2490,7 @@ mod tests {
     #[test]
     fn the_pointer_finds_the_tile_or_top_button_under_it_and_nothing_between() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { app: app(id), bg: [0.0; 3], focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 6;
         assert_eq!(home.hit(tile_centre(1), BAR_TILES_TOP + 70.0, 0), Some((Zone::Rows, 1)));
         assert_eq!(home.hit(tile_centre(0), FIRST_GRID_TOP + 5.0, 0), None, "the clipped row does not take pointer focus");
@@ -2524,10 +2530,10 @@ mod tests {
     #[test]
     fn down_from_the_last_row_reaches_live_tv_where_ok_opens_the_guide_or_a_channel() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: [0.0; 3], focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 3;
         let shown = |id: &str| LiveShown { id: id.into(), number: String::new(), name: id.into(), logo: None, now: None, next: None, loading: false };
-        home.live = [GUIDE_TILE, "1_41_1"].iter().map(|id| LiveTile { shown: shown(id), tile: Tile { app: app(id), bg: [0.0; 3], focus: Anim::still(0.0), motion: TileMotion::still(0.0) } }).collect();
+        home.live = [GUIDE_TILE, "1_41_1"].iter().map(|id| LiveTile { shown: shown(id), tile: Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) } }).collect();
         home.engaged = true;
         home.react(Key::Right);
         home.react(Key::Down);
