@@ -387,6 +387,13 @@ impl DirectionalTilt {
         Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, from: [0.0; 2] })
     }
 
+    fn starting_at(mut self, pose: Option<[f32; 4]>) -> Self {
+        if let Some([_, _, sx, sy]) = pose {
+            self.from = [sx, sy];
+        }
+        self
+    }
+
     fn active(&self, now: u32) -> bool {
         self.edge_key.is_some() || now.wrapping_sub(self.started) < KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + KEY_TILT_SETTLE_MS
     }
@@ -405,14 +412,12 @@ impl DirectionalTilt {
             let p = (at as f32 / length as f32).clamp(0.0, 1.0);
             p * p * (3.0 - 2.0 * p)
         };
-        if self.edge_key.is_some() {
+        if self.edge_key.is_some() || t <= KEY_TILT_ATTACK_MS {
             let n = ease(t, KEY_TILT_ATTACK_MS);
-            return tilt_from_sines(self.from[0] + (self.target[2] - self.from[0]) * n,
-                                   self.from[1] + (self.target[3] - self.from[1]) * n);
+            let angle = |from: f32, goal: f32| (from.asin() * (1.0 - n) + goal.asin() * n).sin();
+            return tilt_from_sines(angle(self.from[0], self.target[2]), angle(self.from[1], self.target[3]));
         }
-        let amount = if t <= KEY_TILT_ATTACK_MS {
-            ease(t, KEY_TILT_ATTACK_MS)
-        } else if t <= KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS {
+        let amount = if t <= KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS {
             1.0 - (1.0 + KEY_TILT_REBOUND) * ease(t - KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS)
         } else {
             -KEY_TILT_REBOUND * (1.0 - ease(t - KEY_TILT_ATTACK_MS - KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS))
@@ -535,6 +540,7 @@ pub struct Home {
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
     pointer_tilt: Option<HoverTilt>,
     directional_tilt: Option<DirectionalTilt>,
+    departing_tilts: Vec<DirectionalTilt>,
     returning_tilts: Vec<TiltReturn>,
     tile_hover: TileHover,
     pointer_areas: Vec<PointerArea>,
@@ -811,6 +817,7 @@ impl Home {
             icon_backgrounds: HashMap::new(),
             pointer_tilt: None,
             directional_tilt: None,
+            departing_tilts: Vec::new(),
             returning_tilts: Vec::new(),
             tile_hover: TileHover::Navigation,
             pointer_areas: Vec::new(),
@@ -1473,18 +1480,27 @@ impl Home {
         if source == KeySource::Dpad && key.is_direction() && !self.reduce_motion && self.lab.is_none() && self.in_rows() {
             if let Some(from) = was_in_rows {
                 if from != self.focus {
+                    let departing = self.tile_tilt_uniform(from, now);
                     self.release_directional_tilt(now);
-                    self.returning_tilts.retain(|r| r.tile != self.focus);
-                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now);
+                    self.returning_tilts.retain(|r| r.tile != self.focus && r.tile != from);
+                    self.departing_tilts.retain(|p| p.tile != from && p.tile != self.focus && p.active(now));
+                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.starting_at(prior));
+                    let opposite = match key {
+                        Key::Left => Key::Right,
+                        Key::Right => Key::Left,
+                        Key::Up => Key::Down,
+                        Key::Down => Key::Up,
+                        _ => unreachable!("directional key required"),
+                    };
+                    if let Some(pulse) = DirectionalTilt::new(from, opposite, now) {
+                        self.departing_tilts.push(pulse.starting_at(departing));
+                    }
                 } else if !self.directional_tilt.as_ref().is_some_and(|p| p.tile == self.focus && p.edge_key == Some(key)) {
                     self.release_directional_tilt(now);
                     self.returning_tilts.retain(|r| r.tile != self.focus);
                     self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|mut p| {
                         p.edge_key = Some(key);
-                        if let Some([_, _, sx, sy]) = prior {
-                            p.from = [sx, sy];
-                        }
-                        p
+                        p.starting_at(prior)
                     });
                 }
             }
@@ -1839,8 +1855,12 @@ impl Home {
             return self.clear_pointer_tilt();
         }
         // A cursor takeover should start at the last rendered directional angle.
-        if hovered.is_some() {
+        if let Some(at) = hovered {
             self.release_directional_tilt(now);
+            if let Some(index) = self.departing_tilts.iter().position(|p| p.tile == at) {
+                let pulse = self.departing_tilts.remove(index);
+                self.return_directional_pose(pulse, now);
+            }
         }
         if let (Some(active), Some((at, rot))) = (self.pointer_tilt.as_mut(), next) {
             if active.tile == at {
@@ -1866,11 +1886,15 @@ impl Home {
 
     fn release_directional_tilt(&mut self, now: u32) {
         if let Some(old) = self.directional_tilt.take() {
-            if let Some(angle) = old.at(now) {
-                let lift = self.tiles.get(old.tile).map(|tile| tile.motion.lift);
-                self.returning_tilts.retain(|r| r.tile != old.tile);
-                self.returning_tilts.push(TiltReturn::new(old.tile, angle, lift, now));
-            }
+            self.return_directional_pose(old, now);
+        }
+    }
+
+    fn return_directional_pose(&mut self, pulse: DirectionalTilt, now: u32) {
+        if let Some(angle) = pulse.at(now) {
+            let lift = self.tiles.get(pulse.tile).map(|tile| tile.motion.lift);
+            self.returning_tilts.retain(|r| r.tile != pulse.tile);
+            self.returning_tilts.push(TiltReturn::new(pulse.tile, angle, lift, now));
         }
     }
 
@@ -1881,7 +1905,8 @@ impl Home {
         if let Some(hover) = self.pointer_tilt.as_ref().filter(|hover| hover.tile == at) {
             return hover.at(self.tiles.get(at).map_or(0.0, |tile| tile.motion.lift.at(now)), now);
         }
-        self.directional_tilt.as_ref().filter(|tilt| tilt.tile == at && tilt.active(now)).and_then(|tilt| tilt.at(now))
+        self.directional_tilt.iter().chain(self.departing_tilts.iter())
+            .find(|tilt| tilt.tile == at && tilt.active(now)).and_then(|tilt| tilt.at(now))
             .or_else(|| self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now)))
     }
 
@@ -1964,8 +1989,9 @@ impl Home {
 
     pub fn clear_pointer_tilt(&mut self) -> bool {
         let pulse = self.directional_tilt.take().is_some();
-        let changed = self.pointer_tilt.take().is_some() || !self.returning_tilts.is_empty() || pulse;
+        let changed = self.pointer_tilt.take().is_some() || !self.returning_tilts.is_empty() || !self.departing_tilts.is_empty() || pulse;
         self.returning_tilts.clear();
+        self.departing_tilts.clear();
         changed
     }
 
@@ -2124,6 +2150,7 @@ impl Home {
             || self.tiles.iter().any(|t| t.motion.busy(now))
             || self.pointer_tilt.as_ref().is_some_and(|hover| hover.enter.busy(now))
             || self.directional_tilt.as_ref().is_some_and(|pulse| pulse.animating(now))
+            || self.departing_tilts.iter().any(|pulse| pulse.animating(now))
             || self.returning_tilts.iter().any(|r| r.at(now).is_some())
             || self.row_pull.busy(now)
             || self.live.iter().any(|l| l.tile.focus.busy(now))
@@ -3779,6 +3806,40 @@ mod tests {
             assert!(pulse.at(10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + KEY_TILT_SETTLE_MS).is_none());
             assert!(!pulse.active(500));
         }
+    }
+
+    #[test]
+    fn dpad_focus_handoff_animates_both_tiles_with_opposite_angles() {
+        for (from, to, key, axis) in [(0, 1, Key::Right, 3), (1, 0, Key::Left, 3),
+                                      (0, 6, Key::Down, 2), (6, 0, Key::Up, 2)] {
+            let mut home = hover_home(false, from);
+            assert_eq!(home.react(key), None);
+            assert_eq!(home.focus, to);
+            home.directional_tile_feedback(Some(from), key, KeySource::Dpad, 100);
+            for (elapsed, degrees) in [(KEY_TILT_ATTACK_MS, 10.0),
+                                       (KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS, 3.0)] {
+                let old = home.tile_tilt_uniform(from, 100 + elapsed).unwrap()[axis].asin().to_degrees();
+                let new = home.tile_tilt_uniform(to, 100 + elapsed).unwrap()[axis].asin().to_degrees();
+                assert!((old + new).abs() < 0.001);
+                assert!((new.abs() - degrees).abs() < 0.001);
+            }
+            assert!(home.tile_tilt_uniform(from, 500).is_none());
+            assert!(home.tile_tilt_uniform(to, 500).is_none());
+        }
+    }
+
+    #[test]
+    fn rapid_dpad_reversal_continues_from_each_tiles_current_angle() {
+        let mut home = hover_home(false, 0);
+        assert_eq!(home.react(Key::Right), None);
+        home.directional_tile_feedback(Some(0), Key::Right, KeySource::Dpad, 100);
+        let before = [0, 1].map(|at| home.tile_tilt_uniform(at, 140).unwrap()[3]);
+        assert_eq!(home.react(Key::Left), None);
+        home.directional_tile_feedback(Some(1), Key::Left, KeySource::Dpad, 140);
+        for (at, expected) in before.into_iter().enumerate() {
+            assert!((home.tile_tilt_uniform(at, 140).unwrap()[3] - expected).abs() < 0.0001);
+        }
+        assert_eq!(home.departing_tilts.len(), 1);
     }
 
     #[test]
