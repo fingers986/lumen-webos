@@ -87,6 +87,7 @@ const FILL_UNFOCUSED: f32 = 0.6;
 const ROW_LEFT_INSET: f32 = 20.0;
 const ROW_MARK_GAP: f32 = 14.0;
 const TILE_LABEL_RIGHT_INSET: f32 = 12.0;
+const SIGNAL_TAG_GAP: f32 = 3.0;
 const FILL_RIM_LIGHT: f32 = 0.6;
 const FILL_RIM_DARK_SIDE: f32 = 0.3;
 const FILL_GLOW: (f32, f32) = (16.0, 0.1);
@@ -254,19 +255,25 @@ fn picture_tile_parts(mode: &str) -> (&str, Option<&'static str>) {
 
 fn tile_label_candidate(label: &str, fits: impl FnOnce(&str) -> bool) -> &str {
     let short = match label {
-        "Cinema Home" => "Cin Home",
         "Game Optimizer" => "Game",
         "Expert (bright room)" => "Expert 1",
         "Expert (dark room)" => "Expert 2",
         "Personalized" => "Personal",
         "FILMMAKER" => "Filmmaker",
         "HDR Effect" => "HDR FX",
-        "Clear Voice" => "Cl. Voice",
         "AI Sound Pro" => "AI Pro",
-        "Unavailable" => "Locked",
         _ => return label,
     };
     if fits(label) { label } else { short }
+}
+
+fn tile_mark_positions(mark_box: f32, signal_tag: bool) -> (f32, f32) {
+    if !signal_tag { return (0.0, 0.0) }
+    let tag_height = SIGNAL_TAG.px as f32;
+    // Center the icon and tag as one vertical stack, not the icon alone.
+    let icon_centre = -(SIGNAL_TAG_GAP + tag_height) / 2.0;
+    let tag_baseline = icon_centre + mark_box / 2.0 + SIGNAL_TAG_GAP + tag_height * 0.8;
+    (icon_centre, tag_baseline)
 }
 
 fn tile_label_budget(row_width: f32, mark_box: f32) -> f32 {
@@ -1216,8 +1223,9 @@ impl ControlCenter {
     fn row_inside_with_label_alpha(d: &mut Draw, row: &Row, cx: f32, cy: f32, k: f32, alpha: f32, label_alpha: f32) {
         let left = -row.width / 2.0 + ROW_LEFT_INSET;
         let (mx, glyph_alpha) = (cx + (left + row.mark_box / 2.0) * k, if row.ink == GLYPH_INK { GLYPH_ALPHA } else { 1.0 });
+        let (icon_centre, tag_baseline) = tile_mark_positions(row.mark_box, row.signal_tag.is_some());
         match row.mark {
-            Mark::Glyph(path, size) => Self::mark(d, path, size, mx, cy, k, row.ink, glyph_alpha * alpha),
+            Mark::Glyph(path, size) => Self::mark(d, path, size, mx, cy + icon_centre * k, k, row.ink, glyph_alpha * alpha),
             Mark::Picture(picture) => {
                 let s = 50.0 * k;
                 d.inked_picture(picture, mx - s / 2.0, cy - s / 2.0, s, s, [1.0, 1.0, 1.0, GLYPH_ALPHA * alpha]);
@@ -1233,9 +1241,7 @@ impl ControlCenter {
                 text.draw_scaled(d, tx, cy - 5.2 * k, k, label_alpha);
             }
             if let Some(tag) = row.signal_tag.and_then(|tag| d.text_fit(tag, &SIGNAL_TAG, row.mark_box)) {
-                // Keep the format under the icon instead of stealing width
-                // from either name. The icon stays centered in every mode.
-                tag.draw_scaled(d, mx - tag.advance * k / 2.0, cy + 32.0 * k, k, 0.8 * label_alpha);
+                tag.draw_scaled(d, mx - tag.advance * k / 2.0, cy + tag_baseline * k, k, 0.8 * label_alpha);
             }
             let sub = tile_label_candidate(sub, |full| d.text(full, &SUB).is_some_and(|t| t.advance <= max_w));
             if let Some(text) = d.text_fit(sub, &SUB, max_w) {
@@ -1657,7 +1663,14 @@ mod tests {
         assert_eq!(tvcontrols::picture_label("dolbyHdrCinemaBright"), "Dolby Vision Cinema Home");
         assert_eq!(tvcontrols::picture_label("hdrCinemaBright"), "HDR Cinema Home");
         assert_eq!(tile_label_candidate("Cinema Home", |_| true), "Cinema Home");
-        assert_eq!(tile_label_candidate("Cinema Home", |_| false), "Cin Home");
+        assert_eq!(tile_label_candidate("Cinema Home", |_| false), "Cinema Home");
+        assert_eq!(tile_label_candidate("Clear Voice", |_| false), "Clear Voice");
+        assert_eq!(tile_label_candidate("Unavailable", |_| false), "Unavailable");
+        assert_eq!(tile_mark_positions(40.0, false), (0.0, 0.0));
+        let (icon_centre, baseline) = tile_mark_positions(40.0, true);
+        let top = icon_centre - 20.0;
+        let bottom = baseline + SIGNAL_TAG.px as f32 * 0.2;
+        assert!((top + bottom).abs() < 0.001);
         assert_ne!(tile_label_candidate("Expert (bright room)", |_| false), tile_label_candidate("Expert (dark room)", |_| false));
         assert_eq!(tile_label_candidate("A new TV-specific mode", |_| false), "A new TV-specific mode");
         assert_eq!(tile_label_budget(2.0 * UNIT + GAP, 40.0), 112.0);
