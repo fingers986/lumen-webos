@@ -557,8 +557,17 @@ while true; do
   # webOS 25 answers "state": "Active", with a space
   pwstate=$(printf '%s' "$pw" | sed -n 's/.*"state": *"\([^"]*\)".*/\1/p')
   woke=0
-  [ "$gap" -gt 5 ] && woke=1
-  if [ "$pwstate" = Active ] && [ -n "$pwlast" ] && [ "$pwlast" != Active ] && [ "$pwlast" != "Screen Saver" ]; then woke=1; fi
+  # Screen Off leaves apps running. Lighting the panel is not a TV wake.
+  # Preserve the long-gap fallback for a real suspend that the poller missed.
+  if [ "$pwstate" = "Screen Off" ]; then
+    wakeuntil=0
+  elif [ "$pwstate" = Active ] && [ "$pwlast" = "Screen Off" ] && [ "$gap" -le 5 ]; then
+    wakeuntil=0
+    echo "$(date +%T) screen on: keep foreground app" >> /tmp/homehook.log
+  else
+    [ "$gap" -gt 5 ] && woke=1
+    if [ "$pwstate" = Active ] && [ -n "$pwlast" ] && [ "$pwlast" != Active ] && [ "$pwlast" != "Screen Saver" ]; then woke=1; fi
+  fi
   [ -n "$pwstate" ] && pwlast=$pwstate
   if [ "$woke" -eq 1 ]; then
     wakeuntil=$((now + WAKE_SECS)); last=0; wakefrom=$(date -u +%Y%m%d%H%M%S); wake_epoch=$now
