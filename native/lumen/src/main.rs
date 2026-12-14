@@ -113,6 +113,7 @@ enum PointerClick {
     Guide(guide::GuidePointerTarget),
     Settings(settings_screen::PointerTarget),
     Panel(control_center::PointerTarget),
+    PanelDismiss,
     Saver(Key),
     Lab,
 }
@@ -1185,6 +1186,10 @@ impl App {
             return screen.pointer_hit(x, y).map(PointerClick::Settings);
         }
         if let Some(panel) = self.panel.as_ref() {
+            // The opening shortcut remains clickable above the modal panel.
+            if self.side.is_none() && panel.dismisses_from(self.home.shortcut_at(x, y)) {
+                return Some(PointerClick::PanelDismiss);
+            }
             return panel.pointer_hit(x, y).map(PointerClick::Panel);
         }
         if self.lab.is_some() {
@@ -1257,6 +1262,12 @@ impl App {
             PointerClick::Panel(_) => {
                 self.pointer_moved(x, y);
                 self.panel_key(Key::Ok);
+            }
+            PointerClick::PanelDismiss => {
+                if let Some(panel) = self.panel.as_mut() {
+                    panel.close(now, &self.draw.look);
+                    self.redraw = true;
+                }
             }
             PointerClick::Lab => {
                 self.pointer_moved(x, y);
@@ -1829,6 +1840,12 @@ fn run() -> i32 {
         if bus::start(&side_apps::bus_name(&args)) {
             bus::subscribe(REGISTER, json!({}), heard_from_the_app_manager);
         }
+        // Give LG's SDL pointer its own idle timer. Do not force visibility off:
+        // the system should still be able to bring the pointer back on remote motion.
+        #[cfg(feature = "webos")]
+        if !overlay && !taking_a_shot {
+            SDL_SetHint(c"SDL_WEBOS_CURSOR_SLEEP_TIME".as_ptr(), c"5000".as_ptr());
+        }
         if SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0 {
             note!("SDL_Init: {}", sdl_error());
             return 1;
@@ -2173,6 +2190,14 @@ mod tests {
         assert!(!press.releases_on(None, (205.0, 115.0), 1));
         assert!(!press.releases_on(Some(press.target), (230.0, 112.0), 1));
         assert!(!press.releases_on(Some(press.target), (200.0, 112.0), 3));
+    }
+
+    #[test]
+    fn clicking_an_open_panel_shortcut_cannot_activate_an_option_instead() {
+        let press = PointerPress { target: PointerClick::PanelDismiss, start: (1750.0, 116.0), button: 1, at: 5 };
+        assert!(press.releases_on(Some(PointerClick::PanelDismiss), (1750.0, 116.0), 1));
+        assert!(!press.releases_on(Some(PointerClick::Panel(control_center::PointerTarget::Input(0))), (1750.0, 120.0), 1));
+        assert!(!press.releases_on(None, (1750.0, 120.0), 1));
     }
 
     #[test]

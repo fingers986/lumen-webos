@@ -27,6 +27,7 @@ const ROW_H: f32 = 70.0;
 const ROW_STEP: f32 = 84.0;
 const ROW_PAD: f32 = 34.0;
 const SHADOW_ROOM: f32 = 48.0;
+const LIST_ROWS_IN_VIEW: usize = ((VIEW_H - SHADOW_ROOM) / ROW_STEP) as usize;
 const FADE: f32 = 40.0;
 const VALUE_MAX: f32 = 380.0;
 const SIDE_W: f32 = 640.0;
@@ -69,6 +70,7 @@ const WP_THUMB_W: f32 = 360.0;
 const WP_THUMB_H: f32 = 203.0;
 const WP_COL_STEP: f32 = 360.0 + 66.67;
 const WP_ROW_STEP: f32 = 203.0 + 70.0;
+const WP_ROW_END: f32 = WP_THUMB_H + 14.0 + 22.0 * 1.2;
 const WP_GRID_MS: u32 = 250;
 const KEY_W: f32 = 72.0;
 const KEY_H: f32 = 64.0;
@@ -146,6 +148,7 @@ enum Page {
 struct Entry {
     page: Page,
     focus: usize,
+    scroll_top: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -400,17 +403,37 @@ fn unclip() {
     unsafe { glDisable(GL_SCISSOR_TEST) }
 }
 
-fn row_window(count: usize, focus: usize, in_view: usize, focus_at: usize) -> usize {
-    focus.saturating_sub(focus_at).min(count.saturating_sub(in_view))
+fn row_window(count: usize, focus: usize, top: usize, edge_room: usize) -> usize {
+    let top = top.min(count.saturating_sub(LIST_ROWS_IN_VIEW));
+    let first = top + edge_room;
+    let last = top + LIST_ROWS_IN_VIEW - 1 - edge_room;
+    if focus < first {
+        focus.saturating_sub(edge_room)
+    } else if focus > last {
+        (top + focus - last).min(count.saturating_sub(LIST_ROWS_IN_VIEW))
+    } else {
+        top
+    }
 }
 
-fn grid_offset(count: usize, columns: usize, selected: usize, step: f32, gap: f32, viewport: f32, end_room: f32) -> f32 {
-    let total = count.div_ceil(columns) as f32 * step - gap;
-    let row = (selected / columns.max(1)) as f32;
+fn grid_offset(count: usize, selected: usize, offset: f32, (columns, step, gap, viewport, end_room): (usize, f32, f32, f32, f32)) -> f32 {
+    let rows = count.div_ceil(columns);
+    let total = rows as f32 * step - gap;
     if total <= viewport {
         return 0.0;
     }
-    (row * step - (viewport - step) / 2.0).clamp(0.0, total - viewport + end_room)
+    let max_offset = total - viewport + end_room;
+    let offset = offset.min(max_offset);
+    let row = (selected / columns).min(rows - 1);
+    let top = row as f32 * step;
+    let bottom = top + step - gap;
+    if top < offset {
+        top
+    } else if bottom > offset + viewport {
+        if row == rows - 1 { max_offset } else { bottom - viewport }
+    } else {
+        offset
+    }
 }
 
 fn faded_share(top: f32, bottom: f32, view_bottom: f32) -> f32 {
@@ -428,7 +451,7 @@ impl SettingsScreen {
             config: if config.is_object() { config } else { json!({}) },
             apps,
             channels: Vec::new(),
-            stack: vec![Entry { page: Page::Root, focus: 0 }],
+            stack: vec![Entry { page: Page::Root, focus: 0, scroll_top: 0 }],
             zone: Zone::Content,
             grid_index: 0,
             reordering: false,
@@ -742,7 +765,7 @@ impl SettingsScreen {
     }
 
     fn push(&mut self, page: Page, focus: usize, now: u32) {
-        self.stack.push(Entry { page, focus });
+        self.stack.push(Entry { page, focus, scroll_top: 0 });
         self.entered(now);
         match page {
             Page::Grid(_) => {
@@ -791,8 +814,10 @@ impl SettingsScreen {
 
     fn settle_scroll(&mut self, now: u32, at_once: bool) {
         let Some(count) = self.list_page().map(|l| l.rows.len()) else { return };
-        let in_view = ((VIEW_H - SHADOW_ROOM) / ROW_STEP) as usize;
-        let top = row_window(count, self.focus(), in_view, (in_view - 1) / 2) as f32 * ROW_STEP;
+        let Some(entry) = self.stack.last_mut() else { return };
+        // Keep one row ahead during navigation; returning to a page restores its viewport.
+        entry.scroll_top = row_window(count, entry.focus, entry.scroll_top, usize::from(!at_once));
+        let top = entry.scroll_top as f32 * ROW_STEP;
         if at_once {
             self.scroll.set(top);
         } else {
@@ -1048,9 +1073,10 @@ impl SettingsScreen {
     }
 
     fn settle_grid(&mut self, now: u32, at_once: bool) {
+        let offset = self.grid_scroll.to_value();
         let target = match self.page() {
-            Page::Grid(tab) => grid_offset(self.grid_list(tab).0.len(), GRID_COLUMNS, self.grid_index, GRID_STEP, GRID_GAP, GRID_VIEW_H, GRID_END_ROOM),
-            Page::Wallpaper => grid_offset(self.wp_list(self.wp_shown).len(), WP_COLUMNS, self.wp_index, WP_ROW_STEP, 0.0, WP_VIEW_H, 0.0),
+            Page::Grid(tab) => grid_offset(self.grid_list(tab).0.len(), self.grid_index, offset, (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, GRID_END_ROOM)),
+            Page::Wallpaper => grid_offset(self.wp_list(self.wp_shown).len(), self.wp_index, offset, (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0)),
             _ => return,
         };
         if at_once {
@@ -1551,9 +1577,8 @@ impl SettingsScreen {
         let description = list.descriptions.get(focus).cloned().unwrap_or_default();
         self.draw_side(d, &list.title, list.glyph, &description, dx, alpha);
         let n = list.rows.len();
-        let in_view = ((VIEW_H - SHADOW_ROOM) / ROW_STEP) as usize;
         let offset = self.scroll.at(now);
-        let more = n > in_view && offset < (n - in_view) as f32 * ROW_STEP - 0.5;
+        let more = n > LIST_ROWS_IN_VIEW && offset < (n - LIST_ROWS_IN_VIEW) as f32 * ROW_STEP - 0.5;
         let first = ((offset / ROW_STEP).floor() as usize).saturating_sub(1);
         let last = (((offset + VIEW_H) / ROW_STEP).ceil() as usize + 1).min(n);
         clip(d, 0.0, VIEW_TOP, DESIGN_W, VIEW_H);
@@ -1931,8 +1956,9 @@ impl SettingsScreen {
         let list = self.wp_list(self.wp_shown);
         let offset = self.grid_scroll.at(now);
         let focused = (self.zone == Zone::Content).then_some(self.wp_index);
-        let row = self.wp_index / WP_COLUMNS;
-        let (from, to) = (row.saturating_sub(1) * WP_COLUMNS, ((row + 4) * WP_COLUMNS).min(list.len()));
+        let first = (offset / WP_ROW_STEP).floor() as usize;
+        let last = ((offset + WP_VIEW_H) / WP_ROW_STEP).ceil() as usize;
+        let (from, to) = (first.saturating_sub(1) * WP_COLUMNS, (last * WP_COLUMNS).min(list.len()));
         clip(d, 0.0, top - 20.0, DESIGN_W, WP_VIEW_H + 20.0);
         let order: Vec<usize> = (from..to).filter(|i| Some(*i) != focused).chain(focused.filter(|f| (from..to).contains(f))).collect();
         for i in order {
@@ -2062,20 +2088,35 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_keeps_the_focused_row_in_the_middle_until_its_end() {
-        assert_eq!(row_window(30, 0, 9, 4), 0);
-        assert_eq!(row_window(30, 10, 9, 4), 6);
-        assert_eq!(row_window(30, 29, 9, 4), 21);
-        assert_eq!(row_window(5, 4, 9, 4), 0);
+    fn a_long_list_scrolls_only_when_focus_reaches_the_edges() {
+        let near_bottom = LIST_ROWS_IN_VIEW - 1;
+        assert_eq!(row_window(30, 0, 0, 1), 0);
+        assert_eq!(row_window(30, near_bottom - 1, 0, 1), 0);
+        assert_eq!(row_window(30, near_bottom, 0, 1), 1);
+        assert_eq!(row_window(30, near_bottom + 1, 1, 1), 2);
+        assert_eq!(row_window(30, 5, 2, 1), 2);
+        assert_eq!(row_window(30, 3, 2, 1), 2);
+        assert_eq!(row_window(30, 2, 2, 1), 1);
+        assert_eq!(row_window(30, 29, 1, 1), 30 - LIST_ROWS_IN_VIEW);
+        assert_eq!(row_window(5, 4, 0, 1), 0);
+        assert_eq!(row_window(30, 2, 2, 0), 2); // Back preserves the parent's viewport.
     }
 
     #[test]
-    fn a_grid_that_fits_stays_still_and_a_long_one_centres_the_focused_row() {
-        assert_eq!(grid_offset(12, 6, 11, 100.0, 40.0, 720.0, 0.0), 0.0);
-        let total = 10.0 * 100.0 - 40.0;
-        assert_eq!(grid_offset(60, 6, 0, 100.0, 40.0, 720.0, 30.0), 0.0);
-        assert_eq!(grid_offset(60, 6, 30, 100.0, 40.0, 720.0, 30.0), 500.0 - 310.0);
-        assert_eq!(grid_offset(60, 6, 59, 100.0, 40.0, 720.0, 30.0), total - 720.0 + 30.0);
+    fn settings_grids_stay_still_for_visible_rows_and_shift_just_enough_for_more() {
+        let apps = (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, GRID_END_ROOM);
+        assert_eq!(grid_offset(12, 11, 0.0, apps), 0.0);
+        assert_eq!(grid_offset(60, 11, 0.0, apps), 0.0); // Middle of the viewport.
+        assert_eq!(grid_offset(60, 17, 0.0, apps), 0.0);
+        let lower = grid_offset(60, 18, 0.0, apps);
+        assert_eq!(lower, 4.0 * GRID_STEP - GRID_GAP - GRID_VIEW_H);
+        assert_eq!(grid_offset(60, 12, lower, apps), lower);
+        assert_eq!(grid_offset(60, 0, lower, apps), 0.0);
+        assert_eq!(grid_offset(60, 59, lower, apps), 10.0 * GRID_STEP - GRID_GAP - GRID_VIEW_H + GRID_END_ROOM);
+
+        let wallpaper = (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0);
+        assert_eq!(grid_offset(40, 7, 0.0, wallpaper), 0.0);
+        assert_eq!(grid_offset(40, 8, 0.0, wallpaper), 2.0 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H);
     }
 
     #[test]

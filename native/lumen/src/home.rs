@@ -1405,6 +1405,12 @@ impl Home {
         self.painted_hit(x, y).map(|(target, _)| target)
     }
 
+    pub(crate) fn shortcut_at(&self, x: f32, y: f32) -> Option<&'static str> {
+        let (target, _) = self.painted_hit(x, y)?;
+        let PointerRegion::Top(index) = target.region else { return None };
+        TOP_ITEMS.get(index).map(|item| item.0)
+    }
+
     fn tilt_at_hit(&self, x: f32, y: f32, hit: Option<(HomePointerTarget, [f32; 4])>) -> Option<(usize, [f32; 4])> {
         if self.reduce_motion || self.lab.is_some() {
             return None;

@@ -437,6 +437,14 @@ impl ControlCenter {
         }
     }
 
+    pub(crate) fn dismisses_from(&self, shortcut: Option<&str>) -> bool {
+        let opening_button = match &self.kind {
+            Kind::Controls => "controls",
+            Kind::Inputs(_) => "inputs",
+        };
+        !self.closing && shortcut == Some(opening_button)
+    }
+
     pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<PointerTarget> {
         if self.closing {
             return None;
@@ -1212,6 +1220,21 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_button_for_the_open_panel_dismisses_it() {
+        let look = Look::defaults();
+        let mut controls = ControlCenter::fresh(Kind::Controls, "auto", &look);
+        let inputs = ControlCenter::fresh(Kind::Inputs(Vec::new()), "auto", &look);
+        assert!(controls.dismisses_from(Some("controls")));
+        assert!(!controls.dismisses_from(Some("inputs")));
+        assert!(inputs.dismisses_from(Some("inputs")));
+        assert!(!inputs.dismisses_from(Some("controls")));
+        assert!(!inputs.dismisses_from(Some("settings")));
+        assert!(!inputs.dismisses_from(None));
+        controls.close(20, &look);
+        assert!(!controls.dismisses_from(Some("controls")));
+    }
 
     #[test]
     fn pointer_focus_uses_the_painted_cell_and_ignores_empty_space() {
