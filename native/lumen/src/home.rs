@@ -167,6 +167,18 @@ pub enum Key {
     Digit(usize),
 }
 
+impl Key {
+    pub fn is_direction(self) -> bool {
+        matches!(self, Self::Left | Self::Right | Self::Up | Self::Down)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Dpad,
+    Animated,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
     Open(String),
@@ -252,6 +264,7 @@ struct Move {
 pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
+    static_tile_focus: bool,
     cols: usize,
     bar_count: usize,
     focus: usize,
@@ -504,6 +517,7 @@ impl Home {
         Home {
             tiles: Vec::new(),
             icon_backgrounds: HashMap::new(),
+            static_tile_focus: false,
             cols: COLS,
             bar_count: 0,
             focus: 0,
@@ -717,8 +731,7 @@ impl Home {
         let offset = live_offset(self.live_at, self.live.len(), self.live_slot);
         let left = ROWS_EDGE + self.live_at as f32 * (TILE_W + TILE_GAP) - offset;
         let top = self.live_top() - self.shift.target() + self.drop.target() * GRID_DROP;
-        let (w, h) = (TILE_W * LIFT_GRID, TILE_H * LIFT_GRID);
-        let (x, y) = (left + TILE_W / 2.0 - w / 2.0, top + TILE_H / 2.0 - LIFT_RISE * LIFT_GRID - h / 2.0);
+        let (x, y, w, h) = Self::live_tile_box(left, top, self.focus_geometry(1.0));
         Some((shown.id.clone(), [x, y, w, h]))
     }
 
@@ -825,8 +838,17 @@ impl Home {
         let shown = self.focused_tile();
         let focus_ms = self.ms(look.focus_ms);
         let reduce_motion = self.reduce_motion;
+        let static_focus = self.static_tile_focus && self.lab.is_none();
         for (at, tile) in self.tiles.iter_mut().enumerate() {
-            tile.motion.lift_to(if shown && at == self.focus { 1.0 } else { 0.0 }, look, reduce_motion, now);
+            let focus = if shown && at == self.focus { 1.0 } else { 0.0 };
+            if static_focus {
+                tile.motion.snap_focus(focus);
+            } else {
+                tile.motion.lift_to(focus, look, reduce_motion, now);
+            }
+        }
+        if static_focus {
+            self.row_pull.set(0.0);
         }
         for (at, pill) in self.top.iter_mut().enumerate() {
             let want = if self.engaged && self.zone == Zone::Top && at == self.top_index { 1.0 } else { 0.0 };
@@ -837,15 +859,26 @@ impl Home {
         }
         let live_shown = self.live_focused();
         for (at, live) in self.live.iter_mut().enumerate() {
-            live.tile.focus.go(if live_shown && at == self.live_at { 1.0 } else { 0.0 }, focus_ms, &EASE_OUT, now);
+            let focus = if live_shown && at == self.live_at { 1.0 } else { 0.0 };
+            if static_focus {
+                live.tile.focus.set(focus);
+            } else {
+                live.tile.focus.go(focus, focus_ms, &EASE_OUT, now);
+            }
         }
         let offset = live_offset(self.live_at, self.live.len(), self.live_slot);
         self.live_offset.go(offset, self.ms(look.scroll_ms), &EASE_SCROLL, now);
         let (row, col) = self.place_of(self.focus);
-        if row == 0 {
-            self.shine_x.go(tile_centre(col), self.ms(look.scroll_ms), &EASE_SCROLL, now);
+        let shine = if shown && row == 0 { 1.0 } else { 0.0 };
+        if static_focus {
+            self.shine_x.set(tile_centre(col));
+            self.shine_alpha.set(shine);
+        } else {
+            if row == 0 {
+                self.shine_x.go(tile_centre(col), self.ms(look.scroll_ms), &EASE_SCROLL, now);
+            }
+            self.shine_alpha.go(shine, self.ms(200.0), &EASE, now);
         }
-        self.shine_alpha.go(if shown && row == 0 { 1.0 } else { 0.0 }, self.ms(200.0), &EASE, now);
     }
 
     fn animate_to_state(&mut self, d: &Draw, was_lower: bool, was_shift: f32, now: u32) {
@@ -930,11 +963,18 @@ impl Home {
     }
 
     pub fn key(&mut self, d: &Draw, key: Key, now: u32) -> Option<Action> {
+        self.key_from(d, key, KeySource::Dpad, now)
+    }
+
+    pub fn key_from(&mut self, d: &Draw, key: Key, source: KeySource, now: u32) -> Option<Action> {
+        if key.is_direction() {
+            self.static_tile_focus = source == KeySource::Dpad;
+        }
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         let was_top = (self.engaged && self.zone == Zone::Top).then_some(self.top_index);
         let was_in_rows = self.in_rows().then_some(self.focus);
         let action = self.react(key);
-        if let Some(from) = was_in_rows.filter(|_| !self.reduce_motion) {
+        if let Some(from) = was_in_rows.filter(|_| !self.reduce_motion && (!self.static_tile_focus || key == Key::Ok)) {
             self.tile_moved(from, key, &d.look, now);
         }
         if let Some(from) = was_top.filter(|_| self.zone == Zone::Top && !self.reduce_motion) {
@@ -1205,7 +1245,10 @@ impl Home {
 
     fn focus_at_pointer(&mut self, x: f32, y: f32, now: u32) -> bool {
         let target = self.hit(x, y, now);
-        let before = (self.engaged, self.zone, self.focus, self.top_index, self.in_live);
+        let before = (self.engaged, self.zone, self.focus, self.top_index, self.in_live, self.static_tile_focus);
+        if target.is_some() {
+            self.static_tile_focus = false;
+        }
         match target {
             Some((Zone::Top, at)) => {
                 self.engaged = true;
@@ -1224,7 +1267,7 @@ impl Home {
             }
             None => {}
         }
-        before != (self.engaged, self.zone, self.focus, self.top_index, self.in_live)
+        before != (self.engaged, self.zone, self.focus, self.top_index, self.in_live, self.static_tile_focus)
     }
 
     pub fn resting_zone(&self) -> bool {
@@ -1512,14 +1555,25 @@ impl Home {
         }
     }
 
+    fn focus_geometry(&self, focus: f32) -> f32 {
+        if self.static_tile_focus && self.lab.is_none() { 0.0 } else { focus }
+    }
+
+    fn live_tile_box(left: f32, top: f32, lift: f32) -> (f32, f32, f32, f32) {
+        let scale = 1.0 + (LIFT_GRID - 1.0) * lift;
+        let (w, h) = (TILE_W * scale, TILE_H * scale);
+        (left + TILE_W / 2.0 - w / 2.0, top + TILE_H / 2.0 - LIFT_RISE * lift * scale - h / 2.0, w, h)
+    }
+
     fn tile_box(&self, at: usize, now: u32) -> (f32, f32, f32, f32, f32) {
         let (row, col) = self.place_of(at);
         let f = self.tile_focus(at, now);
         let left = tile_left(col) + self.pull_x(row, now);
         let top = row_top(row) + self.row_offset(row, now);
         let lifting = self.moving.as_ref().is_some_and(|id| *id == self.tiles[at].app.id);
-        let scale = if lifting { LIFT_MOVING } else { 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * f };
-        let rise = if lifting { MOVING_RISE } else { LIFT_RISE * f * scale };
+        let lift = self.focus_geometry(f);
+        let scale = if lifting { LIFT_MOVING } else { 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * lift };
+        let rise = if lifting { MOVING_RISE } else { LIFT_RISE * lift * scale };
         let (w, h) = (TILE_W * scale, TILE_H * scale);
         let (x, y, w, h) = self.tiles[at].motion.shape((left + TILE_W / 2.0 - w / 2.0, top + TILE_H / 2.0 - rise - h / 2.0, w, h), now);
         (x, y, w, h, f.clamp(0.0, 1.0))
@@ -1629,7 +1683,7 @@ impl Home {
             }
             let (row, col) = self.place_of(at);
             let top = row_top(row) + self.row_offset(row, now);
-            let baseline = top + if row == 0 { BAR_LABEL_BELOW } else { GRID_LABEL_BELOW - GRID_LABEL_RISE * f };
+            let baseline = top + if row == 0 { BAR_LABEL_BELOW } else { GRID_LABEL_BELOW - GRID_LABEL_RISE * self.focus_geometry(f) };
             let title = self.tiles[at].app.title.clone();
             if let Some(text) = d.text(&title, &TILE_LABEL) {
                 text.draw(d, tile_centre(col) + self.pull_x(row, now) - text.advance / 2.0, baseline, f);
@@ -1934,8 +1988,14 @@ impl Home {
         let selected = (self.zone == Zone::Folder || self.zone == Zone::Menu).then_some(self.folder_index);
         let arrivals: Vec<f32> = (0..inside.len()).map(|i| self.folder_motion.app(i, now)).collect();
         for (i, tile) in inside.iter_mut().enumerate() {
-            tile.focus.go(if Some(i) == selected { 1.0 } else { 0.0 }, focus_ms, &EASE_OUT, now);
+            let focus = if Some(i) == selected { 1.0 } else { 0.0 };
+            if self.static_tile_focus {
+                tile.focus.set(focus);
+            } else {
+                tile.focus.go(focus, focus_ms, &EASE_OUT, now);
+            }
             let f = tile.focus.at(now);
+            let lift = self.focus_geometry(f);
             let v = arrivals[i];
             let seen = (v * 1.4).clamp(0.0, 1.0) * alpha;
             if seen <= 0.0 || v <= 0.01 {
@@ -1945,8 +2005,8 @@ impl Home {
             let (col, row) = (i % FOLDER_COLUMNS, i / FOLDER_COLUMNS);
             let x = left + 36.0 + 6.0 + col as f32 * (FOLDER_TILE_W + FOLDER_TILE_GAP);
             let y = grid_top + row as f32 * FOLDER_ROW_STEP + (1.0 - v) * 40.0;
-            let scale = (1.0 + (LIFT_GRID - 1.0) * f) * arrive;
-            let (cx, cy) = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H / 2.0 - LIFT_RISE * f);
+            let scale = (1.0 + (LIFT_GRID - 1.0) * lift) * arrive;
+            let (cx, cy) = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H / 2.0 - LIFT_RISE * lift);
             let (w, h) = (FOLDER_TILE_W * scale * sx, FOLDER_TILE_H * scale * sy);
             let (bx, by) = (cx - w / 2.0, cy - h / 2.0);
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
@@ -2194,9 +2254,8 @@ impl Home {
                 continue;
             }
             let f = self.live[at].tile.focus.at(now);
-            let scale = 1.0 + (LIFT_GRID - 1.0) * f;
-            let (w, h) = (TILE_W * scale, TILE_H * scale);
-            let (x, y) = (left + TILE_W / 2.0 - w / 2.0, top + TILE_H / 2.0 - LIFT_RISE * f * scale - h / 2.0);
+            let (x, y, w, h) = Self::live_tile_box(left, top, self.focus_geometry(f));
+            let scale = w / TILE_W;
             if self.live[at].shown.id == GUIDE_TILE {
                 d.glass(&Glass { x, y, w, h, radius: TILE_RADIUS * scale, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha: 1.0 });
                 let g = TILE_H * 0.58 * scale;
@@ -2204,7 +2263,7 @@ impl Home {
                 d.inked_picture(icon, x + w / 2.0 - g / 2.0, y + h / 2.0 - g / 2.0, g, g, [INK_ON_PHOTO[0], INK_ON_PHOTO[1], INK_ON_PHOTO[2], 1.0]);
                 if f > 0.0 && !self.hide_names {
                     if let Some(text) = d.text("Guide", &TILE_LABEL) {
-                        text.draw(d, left + TILE_W / 2.0 - text.advance / 2.0, top + GRID_LABEL_BELOW - GRID_LABEL_RISE * f, f);
+                        text.draw(d, left + TILE_W / 2.0 - text.advance / 2.0, top + GRID_LABEL_BELOW - GRID_LABEL_RISE * self.focus_geometry(f), f);
                     }
                 }
                 continue;
@@ -2508,6 +2567,21 @@ mod tests {
         home.settle(0);
         assert_eq!(home.hit(pill_left(2) + PILL / 2.0, PILL_TOP + PILL / 2.0, 0), Some((Zone::Top, 2)));
         assert_eq!(home.hit(960.0, 400.0, 0), None);
+    }
+
+    #[test]
+    fn dpad_focus_keeps_tile_geometry_and_hover_can_restore_the_lift() {
+        let mut home = Home::new();
+        home.tiles = ["a", "b"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.bar_count = 2;
+        home.engaged = true;
+        home.static_tile_focus = true;
+        home.settle(0);
+        let (x, y, w, h, focus) = home.tile_box(0, 50);
+        assert_eq!((x, y, w, h, focus), (tile_left(0), BAR_TILES_TOP, TILE_W, TILE_H, 1.0));
+        assert!(home.focus_at_pointer(tile_centre(1), BAR_TILES_TOP + 35.0, 50));
+        assert!(!home.static_tile_focus);
+        assert_eq!(home.focus, 1);
     }
 
     #[test]

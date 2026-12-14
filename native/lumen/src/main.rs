@@ -48,7 +48,7 @@ mod weather;
 use draw::{decoded, Decoded, Draw};
 use ffi::*;
 use gfx::{DESIGN_H, DESIGN_W};
-use home::{Action, Home, Key, Shown};
+use home::{Action, Home, Key, KeySource, Shown};
 use look::Look;
 use serde_json::{json, Value};
 use settings::{ClockFormat, Settings};
@@ -629,10 +629,10 @@ impl App {
         });
     }
 
-    fn screen_key(&mut self, key: Key) {
+    fn screen_key(&mut self, key: Key, source: KeySource) {
         let Some(screen) = self.screen.as_mut() else { return };
         self.redraw = true;
-        match screen.key(&self.draw, key, ticks()) {
+        match screen.key(&self.draw, key, source, ticks()) {
             settings_screen::Outcome::Stay => {}
             settings_screen::Outcome::Close => self.close_settings(),
             settings_screen::Outcome::Setting(name, value) => self.settings_changed(vec![(name, value)]),
@@ -702,7 +702,7 @@ impl App {
             lab.turn_back();
             right = !right;
         }
-        self.home.key(&self.draw, if right { Key::Right } else { Key::Left }, now);
+        self.home.key_from(&self.draw, if right { Key::Right } else { Key::Left }, KeySource::Animated, now);
     }
 
     fn lab_wallpaper(&mut self) {
@@ -876,6 +876,10 @@ impl App {
     }
 
     fn key(&mut self, key: Key) {
+        self.key_from(key, KeySource::Dpad);
+    }
+
+    fn key_from(&mut self, key: Key, source: KeySource) {
         self.touched_at = ticks();
         if self.quit_at.is_some() {
             return;
@@ -893,7 +897,7 @@ impl App {
             return self.guide_key(key);
         }
         if self.screen.is_some() {
-            return self.screen_key(key);
+            return self.screen_key(key, source);
         }
         if self.lab.is_some() {
             return self.lab_key(key);
@@ -908,7 +912,7 @@ impl App {
             return self.panel_key(key);
         }
         self.redraw = true;
-        if let Some(action) = self.home.key(&self.draw, key, ticks()) {
+        if let Some(action) = self.home.key_from(&self.draw, key, source, ticks()) {
             self.act(action);
         }
     }
@@ -1624,7 +1628,7 @@ fn run() -> i32 {
                 SDL_MOUSEWHEEL => {
                     let y = unsafe { e.wheel.y };
                     if y != 0 {
-                        app.key(if y > 0 { Key::Up } else { Key::Down });
+                        app.key_from(if y > 0 { Key::Up } else { Key::Down }, KeySource::Animated);
                     }
                 }
                 SDL_KEYUP => {

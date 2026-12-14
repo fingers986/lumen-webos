@@ -3,7 +3,7 @@ use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
 use crate::draw::{decoded, Decoded, Draw, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
-use crate::home::Key;
+use crate::home::{Key, KeySource};
 use crate::livetv::DEFAULT_ROW_CHANNELS;
 use crate::settings_options::{self as opts, cities_in, group_named, City, Facts, Group, Kind, Opt, GROUPS};
 use crate::settings_tv::{self as tv, Shared};
@@ -255,6 +255,7 @@ pub struct SettingsScreen {
     enter: Anim,
     scroll: Anim,
     lifts: Vec<Lift>,
+    static_grid_focus: bool,
     grid_scroll: Anim,
     pill_x: Anim,
     pill_w: Anim,
@@ -451,6 +452,7 @@ impl SettingsScreen {
             enter,
             scroll: Anim::still(0.0),
             lifts: vec![Lift { index: 0, anim: Anim::still(1.0) }],
+            static_grid_focus: false,
             grid_scroll: Anim::still(0.0),
             pill_x: Anim::still(-1.0),
             pill_w: Anim::still(0.0),
@@ -1043,7 +1045,7 @@ impl SettingsScreen {
         if !self.pointer_target(x, y) {
             return false;
         }
-        let before = (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at);
+        let before = (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at, self.static_grid_focus);
         match self.pointer_hits.at(x, y) {
             Some(PointerTarget::Row(at)) => {
                 if let Some(top) = self.stack.last_mut() {
@@ -1051,6 +1053,7 @@ impl SettingsScreen {
                 }
             }
             Some(PointerTarget::Grid(at)) => {
+                self.static_grid_focus = false;
                 self.zone = Zone::Content;
                 self.grid_index = at;
                 self.button_lift.go(0.0, self.ms(160.0), &EASE_OUT, now);
@@ -1076,21 +1079,33 @@ impl SettingsScreen {
             Some(PointerTarget::Key(row, col)) => self.key_at = (row, col),
             None => return false,
         }
-        let changed = before != (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at);
+        let changed = before != (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at, self.static_grid_focus);
         if changed {
             self.lift_to(self.focus_code(), now);
         }
         changed
     }
 
-    pub fn key(&mut self, d: &Draw, key: Key, now: u32) -> Outcome {
+    pub fn key(&mut self, d: &Draw, key: Key, source: KeySource, now: u32) -> Outcome {
         self.pointer_hits.clear();
         self.start(d);
         let out = self.react(key, now);
-        if matches!(self.page(), Page::Grid(_) | Page::Wallpaper) {
+        let grid = matches!(self.page(), Page::Grid(_));
+        if grid || self.page() == Page::Wallpaper {
             self.settle_grid(now, false);
         }
-        self.lift_to(self.focus_code(), now);
+        let focus = self.focus_code();
+        if grid && key.is_direction() {
+            self.static_grid_focus = source == KeySource::Dpad;
+        }
+        if grid && self.static_grid_focus {
+            self.lifts.clear();
+            if focus != usize::MAX {
+                self.lifts.push(Lift { index: focus, anim: Anim::still(1.0) });
+            }
+        } else {
+            self.lift_to(focus, now);
+        }
         out
     }
 
@@ -1764,7 +1779,8 @@ impl SettingsScreen {
             let f = self.lift_of(i, now);
             let tile_alpha = alpha * if !self.reordering && !checked { 0.75 } else { 1.0 };
             let is_lifted = lifted == Some(i);
-            let (scale, rise) = if is_lifted { (LIFTED, 6.0) } else { (1.0 + (LIFT - 1.0) * f, LIFT_RISE * f) };
+            let lift = if self.static_grid_focus { 0.0 } else { f };
+            let (scale, rise) = if is_lifted { (LIFTED, 6.0) } else { (1.0 + (LIFT - 1.0) * lift, LIFT_RISE * lift) };
             let (w, h) = (TILE_W * scale, TILE_H * scale);
             let (bx, by) = (x + TILE_W / 2.0 - w / 2.0, y + TILE_H / 2.0 - rise - h / 2.0);
             if alpha > 0.05 {

@@ -37,6 +37,11 @@ impl TileMotion {
         self.lift.to(want, ms, if want > 0.0 { look.row_lift_bounce } else { 0.0 }, now);
     }
 
+    pub fn snap_focus(&mut self, focus: f32) {
+        self.lift.set(focus);
+        self.stretch.set(0.0);
+    }
+
     pub fn arrived(&mut self, axis: Axis, toward: f32, look: &Look, now: u32) {
         self.axis = axis;
         self.toward = toward;
@@ -97,6 +102,21 @@ mod tests {
         tile.arrived(Axis::Down, 1.0, &look, 0);
         let (_, y, _, h) = tile.shape(BOX, 60);
         assert!(h > BOX.3 && y < BOX.1 && (y + h - (BOX.1 + BOX.3)).abs() < 0.01);
+    }
+
+    #[test]
+    fn snapping_focus_cancels_arrival_motion_but_keeps_the_ok_press() {
+        let look = Look::defaults();
+        let mut tile = TileMotion::still(0.0);
+        tile.lift_to(1.0, &look, false, 0);
+        tile.arrived(Axis::Across, 1.0, &look, 0);
+        tile.snap_focus(1.0);
+        assert_eq!(tile.lift.at(25), 1.0);
+        assert_eq!(tile.shape(BOX, 25), BOX);
+        assert!(!tile.busy(25));
+        tile.pressed(&look, 25);
+        tile.snap_focus(1.0);
+        assert!(tile.shape(BOX, 75).3 < BOX.3);
     }
 
     #[test]
