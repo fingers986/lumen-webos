@@ -22,6 +22,12 @@ fn before_any_read() -> Controls {
     }
 }
 
+const BACKLIGHT_EDIT: usize = 0;
+const EYE_EDIT: usize = 1;
+
+#[derive(Clone, Copy)]
+pub(crate) struct PictureEdit { generation: u64, field: usize, epoch: u64 }
+
 struct ReadState {
     values: Option<Controls>,
     generation: u64,
@@ -34,12 +40,13 @@ struct ReadState {
     picture_visible: bool,
     picture_reading: bool,
     picture_dirty: bool,
+    picture_edits: [u64; 2], // odd while a local write is queued or in flight
 }
 
 impl ReadState {
     const fn new() -> Self {
         Self { values: None, generation: 0, sound_access_pending: false, sound_read_pending: false, sound_epoch: 0, backlight_read: 0,
-            picture_signal: None, picture_observed: false, picture_visible: false, picture_reading: false, picture_dirty: false }
+            picture_signal: None, picture_observed: false, picture_visible: false, picture_reading: false, picture_dirty: false, picture_edits: [0; 2] }
     }
 
     fn begin(&mut self) -> u64 {
@@ -54,6 +61,7 @@ impl ReadState {
         self.picture_visible = false;
         self.picture_reading = false;
         self.picture_dirty = false;
+        self.picture_edits = [0; 2];
         self.generation
     }
 
@@ -61,20 +69,31 @@ impl ReadState {
     // by the TV, or disturb other fields while switching picture banks.
     fn seed(&mut self, generation: u64, mut snapshot: Controls) -> bool {
         let was_read = self.picture_observed;
+        let [light, eye] = self.picture_edits;
         let Some(value) = self.current(generation) else { return false };
         if was_read {
             snapshot.picture = value.picture.clone();
-            snapshot.backlight = value.backlight;
-            snapshot.eye_comfort = value.eye_comfort;
         }
+        if was_read || light % 2 != 0 { snapshot.backlight = value.backlight; }
+        if was_read || eye % 2 != 0 { snapshot.eye_comfort = value.eye_comfort; }
         *value = snapshot;
         true
     }
 
-    fn merge_picture(&mut self, generation: u64, sample: root::LivePicture) -> bool {
+    fn begin_edit(&mut self, field: usize) -> PictureEdit {
+        let epoch = (self.picture_edits[field] | 1).wrapping_add(2);
+        self.picture_edits[field] = epoch;
+        PictureEdit { generation: self.generation, field, epoch }
+    }
+
+    fn owns_edit(&self, edit: PictureEdit) -> bool {
+        self.generation == edit.generation && self.picture_edits[edit.field] == edit.epoch
+    }
+
+    fn merge_picture(&mut self, generation: u64, sample: root::LivePicture, read_edits: [u64; 2]) -> bool {
         if self.generation != generation { return false }
         let v = self.values.get_or_insert_with(before_any_read);
-        let scope_changed = sample.signal.is_some() && self.picture_signal != sample.signal;
+        let scope_changed = self.picture_signal.is_some() && sample.signal.is_some() && self.picture_signal != sample.signal;
         let mode_changed = v.picture.as_deref() != Some(sample.mode.as_str());
         self.picture_observed = true;
         if sample.signal.is_some() {
@@ -85,14 +104,19 @@ impl ReadState {
         if scope_changed || mode_changed {
             v.backlight = sample.backlight;
             v.eye_comfort = sample.eye_comfort;
+            self.picture_edits = self.picture_edits.map(|epoch| (epoch | 1).wrapping_add(1));
             // Backlight results from an older picture bank must not arrive
             // later and repopulate the newly selected bank.
             self.backlight_read = self.backlight_read.wrapping_add(1);
         } else {
-            // A repeated subscription reply must not undo a slider move
-            // while the existing delayed write is queued.
-            v.backlight = v.backlight.or(sample.backlight);
-            v.eye_comfort = v.eye_comfort.or(sample.eye_comfort);
+            // A reply started before/during a local write can carry the old value.
+            // With no write competing, use the TV's latest readback in this bank.
+            if read_edits[BACKLIGHT_EDIT] == self.picture_edits[BACKLIGHT_EDIT] && read_edits[BACKLIGHT_EDIT] % 2 == 0 {
+                v.backlight = sample.backlight.or(v.backlight);
+            }
+            if read_edits[EYE_EDIT] == self.picture_edits[EYE_EDIT] && read_edits[EYE_EDIT] % 2 == 0 {
+                v.eye_comfort = sample.eye_comfort.or(v.eye_comfort);
+            }
         }
         before != (v.picture.clone(), v.backlight, v.eye_comfort)
     }
@@ -311,7 +335,7 @@ pub fn refresh_visible_picture() {
 }
 
 fn read_picture_for(generation: u64) {
-    {
+    let read_edits = {
         let Ok(mut last) = LAST.lock() else { return };
         if last.generation != generation { return }
         if last.picture_reading {
@@ -319,12 +343,13 @@ fn read_picture_for(generation: u64) {
             return;
         }
         last.picture_reading = true;
-    }
+        last.picture_edits
+    };
     root::live_picture(move |sample| {
         let Ok(mut last) = LAST.lock() else { return };
         if last.generation != generation { return }
         last.picture_reading = false;
-        let changed = sample.is_some_and(|sample| last.merge_picture(generation, sample));
+        let changed = sample.is_some_and(|sample| last.merge_picture(generation, sample, read_edits));
         let repeat = std::mem::take(&mut last.picture_dirty) && last.picture_visible;
         drop(last);
         if changed {
@@ -372,12 +397,12 @@ pub fn read_backlight_for(generation: u64) {
             return;
         }
         last.backlight_read = last.backlight_read.wrapping_add(1);
-        last.backlight_read
+        (last.backlight_read, last.picture_edits[BACKLIGHT_EDIT])
     };
     root::get_setting("backlight", move |value| {
         let Some(level) = value.ok().as_deref().and_then(backlight_level) else { return };
         let Ok(mut last) = LAST.lock() else { return };
-        if last.backlight_read == request {
+        if (last.backlight_read, last.picture_edits[BACKLIGHT_EDIT]) == request && request.1 % 2 == 0 {
             if let Some(values) = last.current(generation) {
                 values.backlight = Some(level);
                 drop(last);
@@ -434,12 +459,48 @@ pub fn sleep_label(minutes: &str) -> String {
     }
 }
 
-pub fn set_backlight(level: i32, then: impl FnOnce(Result<(), String>) + Send + 'static) {
-    set("backlight", &level.to_string(), then);
+pub(crate) fn edit_backlight(level: i32) -> Option<PictureEdit> {
+    let mut last = LAST.lock().ok()?;
+    let edit = last.begin_edit(BACKLIGHT_EDIT);
+    last.values.get_or_insert_with(before_any_read).backlight = Some(level);
+    drop(last);
+    crate::wake();
+    Some(edit)
 }
 
-pub fn set_eye_comfort(on: bool, then: impl FnOnce(Result<(), String>) + Send + 'static) {
-    set("eyeComfortMode", if on { "on" } else { "off" }, then);
+fn finish_edit(edit: PictureEdit, revert_eye: Option<bool>) -> bool {
+    let Ok(mut last) = LAST.lock() else { return false };
+    if !last.owns_edit(edit) { return false }
+    last.picture_edits[edit.field] = edit.epoch.wrapping_add(1);
+    if let Some(before) = revert_eye {
+        last.values.get_or_insert_with(before_any_read).eye_comfort = Some(before);
+    }
+    drop(last);
+    refresh_visible_picture();
+    crate::wake();
+    true
+}
+
+pub(crate) fn set_backlight(edit: PictureEdit, level: i32, then: impl FnOnce(Result<(), String>) + Send + 'static) {
+    if !LAST.lock().is_ok_and(|last| last.owns_edit(edit)) {
+        return; // a newer adjustment or picture bank superseded this queued write
+    }
+    set("backlight", &level.to_string(), move |result| {
+        if finish_edit(edit, None) { then(result); }
+    });
+}
+
+pub fn set_eye_comfort(on: bool, before: bool, then: impl FnOnce(Result<(), String>) + Send + 'static) {
+    let edit = {
+        let Ok(mut last) = LAST.lock() else { return };
+        let edit = last.begin_edit(EYE_EDIT);
+        last.values.get_or_insert_with(before_any_read).eye_comfort = Some(on);
+        edit
+    };
+    crate::wake();
+    set("eyeComfortMode", if on { "on" } else { "off" }, move |result| {
+        if finish_edit(edit, result.is_err().then_some(before)) { then(result); }
+    });
 }
 
 pub fn screen_off(then: impl FnOnce(Result<(), String>) + Send + 'static) {
@@ -459,11 +520,13 @@ mod tests {
             mode: mode.into(), backlight: Some(level), eye_comfort: Some(false),
         };
         last.current(generation).unwrap().sound_mode_available = Some(false);
-        assert!(last.merge_picture(generation, sample("sdr", "cinema", 55)));
+        assert!(last.merge_picture(generation, sample("sdr", "cinema", 55), [0; 2]));
+        let edit = last.begin_edit(BACKLIGHT_EDIT);
         last.current(generation).unwrap().backlight = Some(60);
-        assert!(!last.merge_picture(generation, sample("sdr", "cinema", 55)));
+        assert!(!last.merge_picture(generation, sample("sdr", "cinema", 55), [0; 2]));
         assert_eq!(last.current(generation).unwrap().backlight, Some(60));
-        assert!(last.merge_picture(generation, sample("hdr10", "hdrCinema", 85)));
+        assert!(last.merge_picture(generation, sample("hdr10", "hdrCinema", 85), [0; 2]));
+        assert!(!last.owns_edit(edit));
         let v = last.current(generation).unwrap();
         assert_eq!(v.picture.as_deref(), Some("hdrCinema"));
         assert_eq!(v.backlight, Some(85));
@@ -472,8 +535,36 @@ mod tests {
         assert!(last.seed(generation, cached));
         assert_eq!(last.current(generation).unwrap().picture.as_deref(), Some("hdrCinema"));
         let newer = last.begin();
-        assert!(!last.merge_picture(generation, sample("sdr", "normal", 45)));
+        assert!(!last.merge_picture(generation, sample("sdr", "normal", 45), [0; 2]));
         assert!(last.current(newer).unwrap().picture.is_none());
+    }
+
+    #[test]
+    fn same_bank_readback_updates_external_changes_without_reverting_local_edits() {
+        let mut state = ReadState::new();
+        let generation = state.begin();
+        let sample = |backlight, eye_comfort| root::LivePicture {
+            signal: Some(root::PictureSignal { input: "default".into(), range: "sdr".into() }),
+            mode: "normal".into(), backlight, eye_comfort,
+        };
+        assert!(state.merge_picture(generation, sample(Some(40), Some(false)), [0; 2]));
+        let before = state.picture_edits;
+        assert!(state.merge_picture(generation, sample(Some(60), Some(true)), before));
+        assert_eq!(state.current(generation).unwrap().backlight, Some(60));
+        assert_eq!(state.current(generation).unwrap().eye_comfort, Some(true));
+        let edit = state.begin_edit(BACKLIGHT_EDIT);
+        state.current(generation).unwrap().backlight = Some(65);
+        let during = state.picture_edits;
+        assert!(state.merge_picture(generation, sample(Some(60), Some(false)), before));
+        assert_eq!(state.current(generation).unwrap().backlight, Some(65));
+        assert_eq!(state.current(generation).unwrap().eye_comfort, Some(false));
+        assert!(!state.merge_picture(generation, sample(Some(60), None), during));
+        state.picture_edits[BACKLIGHT_EDIT] = edit.epoch.wrapping_add(1);
+        assert!(!state.merge_picture(generation, sample(Some(60), None), during));
+        let fresh = state.picture_edits;
+        assert!(state.merge_picture(generation, sample(Some(70), None), fresh));
+        assert_eq!(state.current(generation).unwrap().backlight, Some(70));
+        assert_eq!(state.current(generation).unwrap().eye_comfort, Some(false));
     }
 
     #[test]
