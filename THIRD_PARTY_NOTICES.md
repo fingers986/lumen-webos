@@ -17,5 +17,7 @@ This repository holds the launcher's source (`app/`), build tools, notes and TV-
 
 The bundled YouTube tile uses the white-wordmark, full-colour PNG from the [official YouTube logo kit](https://brand.youtube/youtube-logo/), placed on a black square without altering the mark.
 
+The Chromium Browser tile is a visual override in this fork. It uses the [unmodified full-colour Google Chrome mark](https://www.google.com/chrome/static/images/chrome-logo.svg) on a black background. The mark belongs to Google LLC and is not covered by this repository's licence. The tile still launches and identifies the installed Chromium Browser, not Google Chrome.
+
 App icons, logos and names of third-party apps are trademarks of their owners. The project uses these marks to identify the apps it launches and is not
 affiliated with or endorsed by their owners, or by LG Electronics, Apple Inc. or Samsung. "LG" and "webOS" are trademarks of LG Electronics.

@@ -293,6 +293,21 @@ mod tests {
     }
 
     #[test]
+    fn only_chromium_browser_uses_the_full_colour_chrome_mark_on_black() {
+        let known = catalogue(include_str!("../assets/catalog.tsv"));
+        let apps = listed(&json!({"launchPoints": [
+            {"id": "io.github.sarahahzub.chromium", "title": "Chromium Browser", "largeIcon": "/chromium/original.png"},
+            {"id": "com.webos.app.browser", "title": "Browser", "largeIcon": "/lg/browser.png"}
+        ]}), &known);
+        assert_eq!(apps[0].id, "io.github.sarahahzub.chromium");
+        assert_eq!(apps[0].title, "Chromium Browser");
+        assert_eq!(apps[0].icon, Icon::Bundled("chromium-browser-chrome-dark.png".into()));
+        assert_eq!(tile_backdrop(apps[0].color, 0.0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(apps[1].icon, Icon::Bundled("com.webos.app.browser.png".into()));
+        assert_eq!(apps[1].color, None);
+    }
+
+    #[test]
     fn the_lg_apps_tile_has_no_forced_background_colour() {
         let known = catalogue(include_str!("../assets/catalog.tsv"));
         let apps = listed(&json!({"launchPoints": [

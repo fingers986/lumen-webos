@@ -5,6 +5,7 @@ cdp-30	Plex	cdp-30.png
 com.beb.plxnative	PlxNative	com.beb.plxnative.png	#060606
 com.limelight.webos	Moonlight		#ffffff
 com.webos.app.browser	Browser	com.webos.app.browser.png	
+io.github.sarahahzub.chromium	Chromium Browser	chromium-browser-chrome-dark.png	#000000
 com.webos.app.discovery	App Store
 com.webos.app.mediadiscovery	Media Player	com.webos.app.mediadiscovery.png	
 org.webosbrew.hbchannel	Homebrew	org.webosbrew.hbchannel.png	
