@@ -216,8 +216,8 @@ struct Picture {
     category: String,
 }
 
-#[derive(Clone, Copy)]
-enum PointerTarget {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerTarget {
     Row(usize),
     Grid(usize),
     Button,
@@ -1035,34 +1035,33 @@ impl SettingsScreen {
         }
     }
 
-    pub fn pointer_target(&self, x: f32, y: f32) -> bool {
-        self.pointer_hits.at(x, y).is_some_and(|target| {
-            self.held.as_ref().is_none_or(|held| matches!(target, PointerTarget::Grid(at) if at == held.index))
-        })
+    pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<PointerTarget> {
+        if self.held.is_some() {
+            return None;
+        }
+        self.pointer_hits.at(x, y)
     }
 
     pub fn point(&mut self, x: f32, y: f32, now: u32) -> bool {
-        if !self.pointer_target(x, y) {
-            return false;
-        }
+        let Some(target) = self.pointer_hit(x, y) else { return false };
         let before = (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at, self.static_grid_focus);
-        match self.pointer_hits.at(x, y) {
-            Some(PointerTarget::Row(at)) => {
+        match target {
+            PointerTarget::Row(at) => {
                 if let Some(top) = self.stack.last_mut() {
                     top.focus = at;
                 }
             }
-            Some(PointerTarget::Grid(at)) => {
+            PointerTarget::Grid(at) => {
                 self.static_grid_focus = false;
                 self.zone = Zone::Content;
                 self.grid_index = at;
                 self.button_lift.go(0.0, self.ms(160.0), &EASE_OUT, now);
             }
-            Some(PointerTarget::Button) => {
+            PointerTarget::Button => {
                 self.zone = Zone::Button;
                 self.button_lift.go(1.0, self.ms(160.0), &EASE_OUT, now);
             }
-            Some(PointerTarget::Chip(at)) => {
+            PointerTarget::Chip(at) => {
                 self.zone = Zone::Chips;
                 if self.wp_cat != at {
                     self.wp_cat = at;
@@ -1071,13 +1070,12 @@ impl SettingsScreen {
                 }
                 self.pill_alpha.go(1.0, self.ms(160.0), &EASE_OUT, now);
             }
-            Some(PointerTarget::Wallpaper(at)) => {
+            PointerTarget::Wallpaper(at) => {
                 self.zone = Zone::Content;
                 self.wp_index = at;
                 self.pill_alpha.go(0.22, self.ms(160.0), &EASE_OUT, now);
             }
-            Some(PointerTarget::Key(row, col)) => self.key_at = (row, col),
-            None => return false,
+            PointerTarget::Key(row, col) => self.key_at = (row, col),
         }
         let changed = before != (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at, self.static_grid_focus);
         if changed {
@@ -1086,7 +1084,15 @@ impl SettingsScreen {
         changed
     }
 
+    fn accepts_key(&self, key: Key, source: KeySource) -> bool {
+        // The wheel also emits directional keys, but only the remote moves a picked-up tile.
+        self.held.is_none() || source == KeySource::Dpad || !(key.is_direction() || key == Key::Ok)
+    }
+
     pub fn key(&mut self, d: &Draw, key: Key, source: KeySource, now: u32) -> Outcome {
+        if !self.accepts_key(key, source) {
+            return Outcome::Stay;
+        }
         self.pointer_hits.clear();
         self.start(d);
         let out = self.react(key, now);
@@ -1988,9 +1994,31 @@ mod tests {
         screen.pointer_hits.add(PointerTarget::Row(2), [0.0, 10.0, 100.0, 30.0], Some([20.0, 30.0]));
         assert!(screen.point(30.0, 25.0, 0));
         assert_eq!(screen.focus(), 2);
-        assert!(!screen.pointer_target(30.0, 38.0));
+        assert!(screen.pointer_hit(30.0, 38.0).is_none());
         assert!(!screen.point(30.0, 38.0, 1));
         assert_eq!(screen.focus(), 2);
+    }
+
+    #[test]
+    fn picked_up_tile_blocks_cursor_and_wheel_but_not_remote_controls() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.pointer_hits.add(PointerTarget::Grid(0), [0.0, 0.0, 80.0, 80.0], None);
+        screen.pointer_hits.add(PointerTarget::Grid(1), [100.0, 0.0, 80.0, 80.0], None);
+        assert_eq!(screen.pointer_hit(20.0, 20.0), Some(PointerTarget::Grid(0)));
+        assert_eq!(screen.pointer_hit(120.0, 20.0), Some(PointerTarget::Grid(1)));
+        assert!(screen.accepts_key(Key::Ok, KeySource::Animated));
+        assert!(screen.accepts_key(Key::Down, KeySource::Animated));
+
+        screen.held = Some(Held { index: 0, original: vec!["test".into()] });
+        assert!(screen.pointer_hit(20.0, 20.0).is_none());
+        assert!(screen.pointer_hit(120.0, 20.0).is_none());
+        assert!(!screen.point(120.0, 20.0, 0));
+        assert_eq!(screen.grid_index, 0);
+        for key in [Key::Up, Key::Down, Key::Left, Key::Right, Key::Ok] {
+            assert!(!screen.accepts_key(key, KeySource::Animated));
+            assert!(screen.accepts_key(key, KeySource::Dpad));
+        }
+        assert!(screen.accepts_key(Key::Back, KeySource::Dpad));
     }
 
     #[test]

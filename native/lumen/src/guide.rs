@@ -8,7 +8,9 @@ use crate::home::Key;
 use crate::live::{Live, ScheduleState};
 use crate::livetv::{self, Channel, Programme};
 use crate::look::Look;
+use crate::pointer::Hits;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 const EDGE: f32 = 125.0;
 const ROWS_PREVIEW: [f32; 4] = [DESIGN_W - 64.0 - 448.0, DESIGN_H - 56.0 - 252.0, 448.0, 252.0];
@@ -69,7 +71,7 @@ const TYPED: Plate = Plate { h: 84.0, radius: 42.0, fill: [1.0, 1.0, 1.0, 0.16],
 const FLAG: Plate = Plate { h: 26.0, radius: 8.0, fill: [1.0, 1.0, 1.0, 0.85], rim: 0.0, shadow: [0.0; 3], ring: 2.0 };
 const NOW_LINE: Plate = Plate { h: 12.0, radius: 6.0, fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: [0.0; 3], ring: 0.0 };
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     NowNext,
     Now,
@@ -86,6 +88,23 @@ pub enum Outcome {
     Close,
     Open(String),
     Mode(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerTarget {
+    Channel(usize),
+    Programme { row: usize, start: u64, end: u64 },
+    Preview(usize),
+    Rail(usize),
+    Block,
+}
+
+// A mouse release must still be over the same drawn control as the press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuidePointerTarget {
+    target: PointerTarget,
+    view: View,
+    channel: Option<u64>,
 }
 
 pub struct Guide {
@@ -107,6 +126,8 @@ pub struct Guide {
     win: u64,
     anchor: u64,
     wrapped: HashMap<String, (String, String)>,
+    pointer_hits: Hits<PointerTarget>,
+    pointer_channels: HashMap<usize, String>,
     pub preview: Option<bool>,
     pub preview_loading: bool,
 }
@@ -176,6 +197,8 @@ impl Guide {
             win: half_hour(t),
             anchor: t,
             wrapped: HashMap::new(),
+            pointer_hits: Hits::new(),
+            pointer_channels: HashMap::new(),
             preview: None,
             preview_loading: false,
         }
@@ -223,12 +246,14 @@ impl Guide {
         Some((channel.id.clone(), if self.view == View::Full { FULL_PREVIEW } else { ROWS_PREVIEW }))
     }
 
-    fn draw_preview(&self, d: &mut Draw, live: &Live, now: u32) {
+    fn draw_preview(&mut self, d: &mut Draw, live: &Live, now: u32) {
         let (Some(showing), Some((_, [x, y, w, h]))) = (self.preview, self.preview_box(live)) else { return };
         let Some(c) = live.channels.get(self.at) else { return };
         let card = if self.view == View::Full { &FULL_PREVIEW_CARD } else { &ROWS_PREVIEW_CARD };
         let picture = Self::card(d, c, &live.logos, card);
         d.picture(picture, x, y, w, h, 1.0);
+        self.pointer_channels.insert(self.at, c.id.clone());
+        self.pointer_hits.add(PointerTarget::Preview(self.at), [x, y, w, h], None);
         if showing {
             d.hole(x, y, w, h, card.radius);
         } else if self.preview_loading {
@@ -270,8 +295,7 @@ impl Guide {
         self.scroll.set(self.top_row(count) as f32);
     }
 
-    fn set_at(&mut self, at: usize, count: usize, look: &Look, now: u32) {
-        let at = at.min(count.saturating_sub(1));
+    fn focus_at(&mut self, at: usize, look: &Look, now: u32) -> bool {
         self.moved = true;
         if at != self.at {
             self.dropping = Anim::still(self.lift.at(now));
@@ -281,7 +305,13 @@ impl Guide {
             self.lift.go(1.0, look.focus_ms, &EASE_OUT, now);
             self.lifted = at;
             self.at = at;
+            return true;
         }
+        false
+    }
+
+    fn set_at(&mut self, at: usize, count: usize, look: &Look, now: u32) {
+        self.focus_at(at.min(count.saturating_sub(1)), look, now);
         self.scroll.go(self.top_row(count) as f32, look.scroll_ms, &EASE_SCROLL, now);
     }
 
@@ -298,9 +328,115 @@ impl Guide {
 
     fn show_view(&mut self, view: View, count: usize, t: u64) {
         self.view = view;
+        self.pointer_hits.clear();
         self.win = half_hour(t);
         self.anchor = t;
         self.scroll.set(self.top_row(count) as f32);
+    }
+
+    fn select_rail(&mut self, at: usize, now: u32, count: usize, t: u64) -> Outcome {
+        let view = self.rail_items()[at].0;
+        self.close_rail(now);
+        if view != self.view {
+            self.show_view(view, count, t);
+            if !self.over_live_tv {
+                return Outcome::Mode(view == View::Full);
+            }
+        }
+        Outcome::Stay
+    }
+
+    pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<GuidePointerTarget> {
+        let target = self.pointer_hits.at(x, y)?;
+        let row = match target {
+            PointerTarget::Channel(row) | PointerTarget::Preview(row) | PointerTarget::Programme { row, .. } => Some(row),
+            PointerTarget::Rail(_) => None,
+            PointerTarget::Block => return None,
+        };
+        let channel = row.and_then(|row| self.pointer_channels.get(&row)).map(|id| {
+            let mut h = DefaultHasher::new();
+            id.hash(&mut h);
+            h.finish()
+        });
+        Some(GuidePointerTarget { target, view: self.view, channel })
+    }
+
+    pub fn pointer_target(&self, x: f32, y: f32) -> bool {
+        self.pointer_hit(x, y).is_some()
+    }
+
+    fn pointer_channel<'a>(&self, live: &'a Live, row: usize) -> Option<&'a Channel> {
+        let c = live.channels.get(row)?;
+        // If live data reordered the visible rows between draw and click, don't tune the wrong channel.
+        (self.pointer_channels.get(&row) == Some(&c.id)).then_some(c)
+    }
+
+    fn pointer_programme<'a>(&self, live: &'a Live, row: usize, start: u64, end: u64) -> Option<&'a Programme> {
+        let c = self.pointer_channel(live, row)?;
+        live.listings.get(&c.signal)?.iter().find(|p| p.start == start && p.end == end)
+    }
+
+    pub fn point(&mut self, look: &Look, x: f32, y: f32, now: u32, live: &Live, t: u64) -> bool {
+        let Some(hit) = self.pointer_hits.at(x, y) else { return false };
+        let (row, anchor) = match hit {
+            PointerTarget::Rail(at) => {
+                let changed = !self.on_rail || at != self.rail_at;
+                if !self.on_rail {
+                    self.open_rail(now);
+                }
+                self.rail_at = at;
+                return changed;
+            }
+            PointerTarget::Channel(row) | PointerTarget::Preview(row) => (row, None),
+            PointerTarget::Programme { row, start, end } => {
+                if end <= t || self.pointer_programme(live, row, start, end).is_none() {
+                    return false;
+                }
+                (row, Some(start.max(t)))
+            }
+            PointerTarget::Block => return false,
+        };
+        if self.pointer_channel(live, row).is_none() {
+            return false;
+        }
+        let mut changed = self.on_rail;
+        if self.on_rail {
+            self.close_rail(now);
+        }
+        changed |= self.focus_at(row, look, now);
+        if let Some(anchor) = anchor {
+            changed |= self.anchor != anchor;
+            self.anchor = anchor;
+        }
+        changed
+    }
+
+    fn pointer_click(&mut self, look: &Look, x: f32, y: f32, now: u32, live: &Live, t: u64) -> Option<Outcome> {
+        let hit = self.pointer_hits.at(x, y)?;
+        Some(match hit {
+            PointerTarget::Rail(at) => self.select_rail(at, now, live.channels.len(), t),
+            PointerTarget::Channel(row) | PointerTarget::Preview(row) => {
+                if self.pointer_channel(live, row).is_some() {
+                    self.point(look, x, y, now, live, t);
+                    self.key(look, Key::Ok, now, live, t)
+                } else {
+                    Outcome::Stay
+                }
+            }
+            PointerTarget::Programme { row, start, end } => {
+                if end > t && self.pointer_programme(live, row, start, end).is_some() {
+                    self.point(look, x, y, now, live, t);
+                    let channel = self.pointer_channel(live, row)?;
+                    // Main Guide can open the live channel from a future card; the
+                    // live-TV overlay only tunes cards actually on the air.
+                    if !self.over_live_tv || start <= t {
+                        return Some(Outcome::Open(channel.id.clone()));
+                    }
+                }
+                Outcome::Stay
+            }
+            PointerTarget::Block => Outcome::Stay,
+        })
     }
 
     pub fn key(&mut self, look: &Look, key: Key, now: u32, live: &Live, t: u64) -> Outcome {
@@ -323,16 +459,7 @@ impl Guide {
                 Key::Up => self.rail_at = self.rail_at.saturating_sub(1),
                 Key::Down => self.rail_at = (self.rail_at + 1).min(items.len() - 1),
                 Key::Right => self.close_rail(now),
-                Key::Ok => {
-                    let view = items[self.rail_at].0;
-                    self.close_rail(now);
-                    if view != self.view {
-                        self.show_view(view, count, t);
-                        if !self.over_live_tv {
-                            return Outcome::Mode(view == View::Full);
-                        }
-                    }
-                }
+                Key::Ok => return self.select_rail(self.rail_at, now, count, t),
                 _ => {}
             }
             return Outcome::Stay;
@@ -471,6 +598,8 @@ impl Guide {
     }
 
     pub fn draw(&mut self, d: &mut Draw, now: u32, live: &Live, t: u64, twenty_four_hour: bool) {
+        self.pointer_hits.clear();
+        self.pointer_channels.clear();
         if !self.over_live_tv {
             d.veil();
         }
@@ -552,12 +681,16 @@ impl Guide {
         let order: Vec<usize> = rows.clone().filter(|&i| i != self.at).chain(rows.filter(|&i| i == self.at)).collect();
         for i in order {
             let y = view_y + 12.0 + (i as f32 - top) * ROW_STEP;
-            self.draw_row(d, now, live, t, clock, i, (row_x, y, row_w));
+            let [x, y, w, h] = self.draw_row(d, now, live, t, clock, i, (row_x, y, row_w));
+            let l = x.max(view_x);
+            let r = (x + w).min(view_x + view_w);
+            self.pointer_channels.insert(i, live.channels[i].id.clone());
+            self.pointer_hits.add(PointerTarget::Channel(i), [l, y, r - l, h], Some([view_y, view_y + view_h]));
         }
         d.clip(None);
     }
 
-    fn draw_row(&mut self, d: &mut Draw, now: u32, live: &Live, t: u64, clock: &dyn Fn(u64) -> String, i: usize, (x, y, w): (f32, f32, f32)) {
+    fn draw_row(&mut self, d: &mut Draw, now: u32, live: &Live, t: u64, clock: &dyn Fn(u64) -> String, i: usize, (x, y, w): (f32, f32, f32)) -> [f32; 4] {
         let over = self.over_live_tv;
         let c = &live.channels[i];
         let focused = i == self.at && !self.on_rail;
@@ -567,7 +700,8 @@ impl Guide {
         let at_x = |px: f32| ox + (px - ox) * s;
         let at_y = |py: f32| oy + (py - oy) * s;
         let plate = if over && i == self.at && self.on_rail { ROW_ON } else { ROW };
-        d.plate(&plate, at_x(x), at_y(y), w * s, ROW_H * s, 1.0);
+        let bounds = [at_x(x), at_y(y), w * s, ROW_H * s];
+        d.plate(&plate, bounds[0], bounds[1], bounds[2], bounds[3], 1.0);
         if focused {
             d.plate(&ROW_FOCUS, at_x(x), at_y(y), w * s, ROW_H * s, 1.0);
         }
@@ -596,7 +730,7 @@ impl Guide {
                 d.plate(&ph, at_x(x + 1160.0), at_y(y + 31.5), 474.0 * 0.6 * s, 22.0 * s, 1.0);
                 d.plate(&ph, at_x(x + 1160.0), at_y(y + 70.5), 70.0 * s, 18.0 * s, 1.0);
             }
-            return;
+            return bounds;
         }
         let shown_next = over && self.view == View::Next;
         let title = match (shown_next, nn.now, nn.next) {
@@ -637,7 +771,7 @@ impl Guide {
             _ => {}
         }
         if over {
-            return;
+            return bounds;
         }
         if let Some(next) = nn.next {
             let nx = x + 1160.0;
@@ -649,6 +783,7 @@ impl Guide {
                 text.draw_scaled(d, at_x(nx), at_y(y + 86.0), s, 0.8 * off_alpha);
             }
         }
+        bounds
     }
 
     fn draw_full(&mut self, d: &mut Draw, now: u32, live: &Live, t: u64, clock: &dyn Fn(u64) -> String) {
@@ -735,12 +870,15 @@ impl Guide {
         }
         let x_of = |at: u64| ((at.clamp(win, win_end) - win) as f32 * GRID_W / SPAN as f32).round();
         let top = self.scroll.at(now);
+        let clip_y = Some([FG_TOP, FG_TOP + 570.0]);
         d.clip(Some((EDGE - 30.0, FG_TOP, DESIGN_W - 2.0 * EDGE + 60.0, 570.0)));
         for i in rows_in_view(top, FG_IN_VIEW, live.channels.len()) {
             let c = &live.channels[i];
             let y = FG_TOP + 10.0 + (i as f32 - top) * FG_STEP;
             let is_at = i == self.at;
             d.plate(if is_at { &CELL_ON } else { &CELL }, EDGE, y, 360.0, FG_ROW_H, 1.0);
+            self.pointer_channels.insert(i, c.id.clone());
+            self.pointer_hits.add(PointerTarget::Channel(i), [EDGE, y, 360.0, FG_ROW_H], clip_y);
             if let Some(num) = d.text(&c.number, &white(26, "600")) {
                 num.draw(d, EDGE + 38.0 - num.advance / 2.0, y + 44.0, 1.0);
             }
@@ -759,6 +897,7 @@ impl Guide {
                     let width = ((b - a) * GRID_W).round() - 8.0;
                     let lit = row_focus && k == 0;
                     d.plate(if lit { &CELL_FOCUS } else { &CELL }, left, y, width, FG_ROW_H, if loading || lit { 1.0 } else { 0.6 });
+                    self.pointer_hits.add(PointerTarget::Channel(i), [left, y, width, FG_ROW_H], clip_y);
                     if loading {
                         let ph = if lit { PH_FOCUS } else { PH };
                         d.plate(&ph, left + 18.0, y + 15.0, (width - 36.0) * 0.7, 22.0, 1.0);
@@ -778,6 +917,8 @@ impl Guide {
                 let lit = row_focus && focused.is_some_and(|f| std::ptr::eq(f, p));
                 let alpha = if lit { 1.0 } else if p.end <= t { 0.55 } else { 1.0 };
                 d.plate(if lit { &CELL_FOCUS } else { &CELL }, FG_LINE + left, y, width, FG_ROW_H, alpha);
+                let target = if p.end <= t { PointerTarget::Block } else { PointerTarget::Programme { row: i, start: p.start, end: p.end } };
+                self.pointer_hits.add(target, [FG_LINE + left, y, width, FG_ROW_H], clip_y);
                 if width > 60.0 {
                     let ink = if lit { FOCUS_INK } else { WHITE };
                     let began_earlier = p.start < win;
@@ -835,6 +976,7 @@ impl Guide {
             d.p.fill.set1(c"u_radius", 0.0);
             d.p.fill.set4(c"u_ink", 12.0 / 255.0, 14.0 / 255.0, 24.0 / 255.0, 0.94);
             d.gfx.quad(&d.p.fill, x, 0.0, RAIL_W, DESIGN_H);
+            self.pointer_hits.add(PointerTarget::Block, [0.0, 0.0, x + RAIL_W, DESIGN_H], None);
         }
         let rail_top = if self.over_live_tv { 150.0 } else { 200.0 };
         for (k, (view, label, glyph)) in self.rail_items().iter().enumerate() {
@@ -844,6 +986,8 @@ impl Guide {
             let label_text = d.text(label, &style(30, "600", 0.0, if focused { FOCUS_INK } else { WHITE }));
             let open_w = label_text.map_or(252.0, |t| (72.0 + t.advance + 28.0).max(252.0));
             let w = if self.on_rail { open_w } else { RAIL_ITEM };
+            let hit_w = if self.on_rail || open > 0.0 { open_w } else { RAIL_ITEM };
+            self.pointer_hits.add(PointerTarget::Rail(k), [16.0, y, hit_w, RAIL_ITEM], None);
             let alpha = if focused || (on && !self.on_rail) { 1.0 } else if self.on_rail { 0.85 } else { 0.6 };
             if on {
                 d.plate(&RAIL_ON, 16.0, y, w, RAIL_ITEM, 1.0);
@@ -916,6 +1060,29 @@ impl crate::App {
         let Some(guide) = self.guide.as_mut() else { return };
         self.redraw = true;
         let outcome = guide.key(&self.draw.look, key, crate::ticks(), &self.live, t);
+        self.guide_outcome(outcome);
+    }
+
+    pub fn guide_point(&mut self, x: f32, y: f32) {
+        let t = self.unix_minute();
+        let Some(guide) = self.guide.as_mut() else { return };
+        if guide.point(&self.draw.look, x, y, crate::ticks(), &self.live, t) {
+            self.live.focus.store(guide.at(), std::sync::atomic::Ordering::Relaxed);
+            self.redraw = true;
+        }
+    }
+
+    pub fn guide_pointer_click(&mut self, x: f32, y: f32) {
+        let t = self.unix_minute();
+        let Some(guide) = self.guide.as_mut() else { return };
+        if let Some(outcome) = guide.pointer_click(&self.draw.look, x, y, crate::ticks(), &self.live, t) {
+            self.redraw = true;
+            self.guide_outcome(outcome);
+        }
+    }
+
+    fn guide_outcome(&mut self, outcome: Outcome) {
+        let Some(guide) = self.guide.as_ref() else { return };
         self.live.focus.store(guide.at(), std::sync::atomic::Ordering::Relaxed);
         match outcome {
             Outcome::Stay => {}
@@ -1030,4 +1197,68 @@ mod tests {
         guide.key(&look, Key::Up, 0, &live, AT_21_17);
         assert_eq!(guide.key(&look, Key::Ok, 0, &live, AT_21_17), Outcome::Mode(false));
     }
+    #[test]
+    fn pointer_hover_uses_only_the_drawn_row_without_scrolling() {
+        let mut live = live_with(Vec::new());
+        live.channels = (1..=20).map(channel).collect();
+        let mut guide = Guide::new(false, false, AT_21_17);
+        let look = Look::defaults();
+        guide.scroll.set(3.5);
+        guide.pointer_channels.insert(8, live.channels[8].id.clone());
+        guide.pointer_hits.add(PointerTarget::Channel(8), [120.0, 910.0, 724.0, 120.0], Some([200.0, 960.0]));
+
+        assert!(!guide.pointer_target(350.0, 975.0));
+        assert_eq!(guide.pointer_click(&look, 350.0, 975.0, 5, &live, AT_21_17), None);
+        assert!(guide.point(&look, 350.0, 945.0, 5, &live, AT_21_17));
+        assert_eq!(guide.at(), 8);
+        assert_eq!(guide.scroll.at(5), 3.5);
+        assert_eq!(guide.pointer_click(&look, 350.0, 945.0, 6, &live, AT_21_17), Some(Outcome::Open(live.channels[8].id.clone())));
+
+        let old_target = guide.pointer_hit(350.0, 945.0);
+        live.channels.swap(7, 8);
+        assert_eq!(guide.pointer_click(&look, 350.0, 945.0, 7, &live, AT_21_17), Some(Outcome::Stay));
+        guide.pointer_channels.insert(8, live.channels[8].id.clone());
+        assert_ne!(guide.pointer_hit(350.0, 945.0), old_target);
+    }
+
+    #[test]
+    fn full_guide_pointer_respects_the_overlay_tuning_rule() {
+        let live = live_with(vec![programme("News", 0, 30), programme("Film", 30, 90)]);
+        let list = &live.listings["1_1_1"];
+        let look = Look::defaults();
+        for over in [false, true] {
+            let mut guide = Guide::new(true, over, AT_21_17);
+            guide.pointer_channels.insert(0, live.channels[0].id.clone());
+            for (i, p) in list.iter().enumerate() {
+                guide.pointer_hits.add(PointerTarget::Programme { row: 0, start: p.start, end: p.end }, [500.0 + i as f32 * 150.0, 460.0, 142.0, 70.0], None);
+            }
+            assert_eq!(guide.pointer_click(&look, 645.0, 500.0, 5, &live, AT_21_17), None);
+            let playing = Some(Outcome::Open(live.channels[0].id.clone()));
+            assert_eq!(guide.pointer_click(&look, 700.0, 500.0, 5, &live, AT_21_17), if over { Some(Outcome::Stay) } else { playing.clone() });
+            assert_eq!(guide.anchor, list[1].start);
+            assert_eq!(guide.pointer_click(&look, 550.0, 500.0, 6, &live, AT_21_17), playing);
+            assert_eq!(guide.anchor, AT_21_17);
+        }
+    }
+
+    #[test]
+    fn the_rail_receives_pointer_input_above_covered_rows() {
+        let mut guide = Guide::new(false, false, AT_21_17);
+        let live = live_with(Vec::new());
+        let look = Look::defaults();
+        guide.pointer_channels.insert(0, live.channels[0].id.clone());
+        guide.pointer_hits.add(PointerTarget::Channel(0), [100.0, 200.0, 800.0, 150.0], None);
+        guide.pointer_hits.add(PointerTarget::Block, [0.0, 0.0, 340.0, DESIGN_H], None);
+        guide.pointer_hits.add(PointerTarget::Rail(1), [16.0, 276.0, 300.0, 64.0], None);
+
+        assert!(!guide.pointer_target(150.0, 250.0));
+        assert_eq!(guide.pointer_click(&look, 150.0, 250.0, 5, &live, AT_21_17), Some(Outcome::Stay));
+        assert!(guide.point(&look, 150.0, 310.0, 6, &live, AT_21_17));
+        assert!(guide.on_rail);
+        assert_eq!(guide.view, View::NowNext);
+        assert_eq!(guide.pointer_click(&look, 150.0, 310.0, 7, &live, AT_21_17), Some(Outcome::Mode(true)));
+        assert_eq!(guide.view, View::Full);
+        assert!(!guide.pointer_target(150.0, 310.0));
+    }
+
 }

@@ -102,6 +102,61 @@ pub fn toast(text: String, error: bool) {
     });
 }
 
+// Cursor taps match the actual surface and target at both ends of the press.
+// In particular, do not translate blank-space presses into OK on stale focus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PointerClick {
+    Home(home::HomePointerTarget),
+    Dock(home::HomePointerTarget),
+    Guide(guide::GuidePointerTarget),
+    Settings(settings_screen::PointerTarget),
+    Panel(control_center::PointerTarget),
+    Saver(Key),
+    Lab,
+}
+
+#[derive(Clone, Copy)]
+struct PointerPress {
+    target: PointerClick,
+    start: (f32, f32),
+    button: u8,
+    at: u32,
+}
+
+const MAX_TAP_DRIFT: f32 = 18.0;
+
+impl PointerPress {
+    fn near(&self, point: (f32, f32)) -> bool {
+        (self.start.0 - point.0).hypot(self.start.1 - point.1) <= MAX_TAP_DRIFT
+    }
+
+    fn releases_on(&self, target: Option<PointerClick>, point: (f32, f32), button: u8) -> bool {
+        self.button == button && self.near(point) && Some(self.target) == target
+    }
+}
+
+struct HomeOrderPreview {
+    moving: String,
+    original: Vec<String>,
+    proposed: Vec<String>,
+}
+
+impl HomeOrderPreview {
+    fn confirmed(self, commit: bool) -> Option<Vec<String>> {
+        (commit && self.original != self.proposed).then_some(self.proposed)
+    }
+}
+
+// Reorder only the visible top-level apps. Hidden, unavailable and folder
+// entries keep their slots in appIds rather than being appended or discarded.
+fn preview_app_order(order: &[String], visible: &HashSet<String>, id: &str, by: isize) -> Option<Vec<String>> {
+    let shown: Vec<String> = order.iter().filter(|app| visible.contains(*app)).cloned().collect();
+    let mut moved = home::moved_in_order(&shown, id, by)?.into_iter();
+    Some(order.iter().map(|app| {
+        if visible.contains(app) { moved.next().expect("same number of visible apps") } else { app.clone() }
+    }).collect())
+}
+
 pub struct App {
     window: *mut SDL_Window,
     draw: Draw,
@@ -131,6 +186,8 @@ pub struct App {
     weather_asked_at: Option<Instant>,
     wallpaper_clock: wallpaper::HomeClock,
     held_since: Option<u32>,
+    pointer_press: Option<PointerPress>,
+    home_order_preview: Option<HomeOrderPreview>,
     touched_at: u32,
     preview: preview::Preview,
     placed_video: Option<[i32; 4]>,
@@ -308,7 +365,8 @@ impl App {
             return;
         }
         let listed = apps::listed(&self.launch_points, &self.known);
-        let chosen = if self.settings.app_ids.is_empty() { listed.iter().take(APPS_WITHOUT_SETTINGS).cloned().collect() } else { apps::in_order(&listed, &self.settings.app_ids) };
+        let ids = self.home_order_preview.as_ref().map_or(self.settings.app_ids.as_slice(), |draft| &draft.proposed);
+        let chosen = if ids.is_empty() { listed.iter().take(APPS_WITHOUT_SETTINGS).cloned().collect() } else { apps::in_order(&listed, ids) };
         let mut to_copy = Vec::new();
         let in_folder: Vec<String> = self.settings.folders.iter().flat_map(|f| f.app_ids.iter().cloned()).collect();
         let mut shown: Vec<Shown> = Vec::new();
@@ -337,6 +395,10 @@ impl App {
         self.home.weather_line = self.settings.show_weather;
         self.home.forecast = self.settings.home_forecast;
         self.home.set_apps(&mut self.draw, shown, self.settings.first_row, ticks());
+        if self.home_order_preview.is_some() && !self.home.reordering() {
+            self.home_order_preview = None;
+            return self.show_apps();
+        }
         self.show_live();
         self.redraw = true;
         if !to_copy.is_empty() {
@@ -459,6 +521,10 @@ impl App {
             return;
         }
         let city_changed = copied.weather_city != self.settings.weather_city;
+        if copied.app_ids != self.settings.app_ids || copied.folders != self.settings.folders {
+            self.home_order_preview = None;
+            self.home.cancel_reorder();
+        }
         self.settings = copied;
         if city_changed {
             self.home.weather = weather::kept(&self.settings.weather_city);
@@ -477,6 +543,12 @@ impl App {
         change(map);
         let text = serde_json::to_string_pretty(&whole).unwrap_or_default();
         let Some(parsed) = Settings::parse(&text) else { return };
+        if self.home_order_preview.is_some()
+            && (parsed.app_ids != self.settings.app_ids || parsed.folders != self.settings.folders)
+        {
+            self.home_order_preview = None;
+            self.home.cancel_reorder();
+        }
         self.saved = whole;
         self.settings = parsed;
         store::write(SETTINGS_FILE, text.as_bytes());
@@ -489,7 +561,42 @@ impl App {
         self.show_live();
     }
 
+    fn move_home_preview(&mut self, id: String, by: isize) {
+        if self.home_order_preview.as_ref().is_some_and(|draft| draft.moving != id) {
+            self.home_order_preview = None;
+        }
+        let listed = apps::listed(&self.launch_points, &self.known);
+        let in_folders: HashSet<&str> = self.settings.folders.iter().flat_map(|f| f.app_ids.iter().map(String::as_str)).collect();
+        let visible: HashSet<String> = listed.iter().filter(|app| !in_folders.contains(app.id.as_str())).map(|app| app.id.clone()).collect();
+        let original = self.home_order_preview.as_ref().map_or_else(|| {
+            if self.settings.app_ids.is_empty() {
+                listed.iter().take(APPS_WITHOUT_SETTINGS).map(|app| app.id.clone()).collect()
+            } else {
+                self.settings.app_ids.clone()
+            }
+        }, |draft| draft.original.clone());
+        let currently_shown = self.home_order_preview.as_ref().map_or(original.as_slice(), |draft| &draft.proposed);
+        let Some(proposed) = preview_app_order(currently_shown, &visible, &id, by) else { return };
+        self.home_order_preview = Some(HomeOrderPreview { moving: id, original, proposed });
+        self.show_apps();
+    }
+
+    fn finish_home_preview(&mut self, commit: bool) {
+        let Some(draft) = self.home_order_preview.take() else { return };
+        if let Some(order) = draft.confirmed(commit) {
+            self.edit_settings(|c| {
+                c.insert("appIds".into(), json!(order));
+            });
+        } else {
+            // No mutation of settings, on disk or through the Homebrew API.
+            self.show_apps();
+        }
+    }
+
     fn act(&mut self, action: Action) {
+        if !matches!(&action, Action::Move(..) | Action::FinishMove(_)) {
+            self.finish_home_preview(false);
+        }
         match action {
             Action::Open(id) if id == apps::SETTINGS_TILE => self.open_settings(),
             Action::Open(id) if id == apps::INPUTS_TILE => self.open_panel(control_center::Kind::Inputs(self.settings.source_ids.clone())),
@@ -503,17 +610,8 @@ impl App {
                 note!("top: {}", which);
                 self.home.toast(&format!("{} is not built yet", home::TOP_ITEMS.iter().find(|t| t.0 == which).map_or(which, |t| t.1)), false, ticks());
             }
-            Action::Move(id, by) => {
-                let in_folder: Vec<String> = self.settings.folders.iter().flat_map(|f| f.app_ids.clone()).collect();
-                let listed = apps::listed(&self.launch_points, &self.known);
-                let order: Vec<String> = self.settings.app_ids.iter().filter(|x| listed.iter().any(|a| &a.id == *x) && !in_folder.contains(x)).cloned().collect();
-                let Some(moved) = home::moved_in_order(&order, &id, by) else { return };
-                let rest: Vec<String> = self.settings.app_ids.iter().filter(|x| !order.contains(x)).cloned().collect();
-                let all: Vec<String> = moved.into_iter().chain(rest).collect();
-                self.edit_settings(|c| {
-                    c.insert("appIds".into(), json!(all));
-                });
-            }
+            Action::Move(id, by) => self.move_home_preview(id, by),
+            Action::FinishMove(commit) => self.finish_home_preview(commit),
             Action::Remove(id) => self.edit_settings(|c| {
                 let ids: Vec<Value> = c.get("appIds").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter(|x| x.as_str() != Some(&id)).collect();
                 c.insert("appIds".into(), Value::Array(ids));
@@ -875,6 +973,7 @@ impl App {
     }
 
     fn key(&mut self, key: Key) {
+        self.pointer_press = None;
         self.key_from(key, KeySource::Dpad);
     }
 
@@ -916,12 +1015,27 @@ impl App {
         }
     }
 
+    fn pointer_coords(&self, x: i32, y: i32) -> (f32, f32) {
+        (x as f32 * DESIGN_W / self.draw.gfx.screen_w as f32, y as f32 * DESIGN_H / self.draw.gfx.screen_h as f32)
+    }
+
     fn pointer_moved(&mut self, x: i32, y: i32) {
         self.touched_at = ticks();
-        if self.saver.is_some() || self.guide.is_some() || self.hidden {
+        if self.hidden || self.quit_at.is_some() || self.saver_at.is_some() {
             return;
         }
-        let (dx, dy) = (x as f32 * DESIGN_W / self.draw.gfx.screen_w as f32, y as f32 * DESIGN_H / self.draw.gfx.screen_h as f32);
+        let (dx, dy) = self.pointer_coords(x, y);
+        if self.pointer_press.is_some_and(|press| !press.near((dx, dy))) {
+            self.pointer_press = None;
+        }
+        if let Some(saver) = self.saver.as_mut() {
+            self.redraw |= saver.pointer_move(dx, dy, ticks());
+            return;
+        }
+        if self.guide.is_some() {
+            self.guide_point(dx, dy);
+            return;
+        }
         if let Some(screen) = self.screen.as_mut() {
             self.redraw |= self.home.clear_pointer_tilt();
             self.redraw |= screen.point(dx, dy, ticks());
@@ -932,35 +1046,108 @@ impl App {
             self.redraw |= panel.point(dx, dy, ticks());
             return;
         }
-        if self.side.is_some() {
-            return;
-        }
         if let Some(lab) = self.lab.as_mut() {
-            if lab.point(dx, dy) {
-                self.redraw = true;
-            }
+            self.redraw |= lab.point(dx, dy);
             return;
         }
-        if self.home.point(&self.draw, dx, dy, ticks()) {
-            self.redraw = true;
+        if self.side.is_none() || self.side == Some(side_apps::Side::Dock) {
+            self.redraw |= self.home.point(&self.draw, dx, dy, ticks());
         }
     }
 
-    fn pointer_on_something(&self, x: i32, y: i32) -> bool {
-        let (dx, dy) = (x as f32 * DESIGN_W / self.draw.gfx.screen_w as f32, y as f32 * DESIGN_H / self.draw.gfx.screen_h as f32);
-        if self.hidden {
-            return false;
+    fn pointer_target(&self, (x, y): (f32, f32), now: u32) -> Option<PointerClick> {
+        if self.hidden || self.quit_at.is_some() || self.saver_at.is_some() {
+            return None;
+        }
+        if let Some(saver) = self.saver.as_ref() {
+            return Some(PointerClick::Saver(saver.pointer_key(x, y, now)));
+        }
+        if let Some(guide) = self.guide.as_ref() {
+            return guide.pointer_hit(x, y).map(PointerClick::Guide);
         }
         if let Some(screen) = self.screen.as_ref() {
-            return screen.pointer_target(dx, dy);
+            return screen.pointer_hit(x, y).map(PointerClick::Settings);
         }
         if let Some(panel) = self.panel.as_ref() {
-            return panel.pointer_target(dx, dy);
+            return panel.pointer_hit(x, y).map(PointerClick::Panel);
         }
-        self.saver.is_some() || self.home.hit(dx, dy, ticks()).is_some() || !self.home.resting_zone()
+        if self.lab.is_some() {
+            return self.home.pointer_hit(x, y, now).is_some().then_some(PointerClick::Lab);
+        }
+        match self.side {
+            None => self.home.pointer_hit(x, y, now).map(PointerClick::Home),
+            Some(side_apps::Side::Dock) => self.home.pointer_hit(x, y, now).map(PointerClick::Dock),
+            _ => None,
+        }
+    }
+
+    fn pointer_down(&mut self, x: i32, y: i32, button: u8) {
+        if !matches!(button, 1 | 3) || self.held_since.is_some() {
+            return;
+        }
+        self.touched_at = ticks();
+        self.pointer_press = None;
+        let start = self.pointer_coords(x, y);
+        let at = ticks();
+        let Some(target) = self.pointer_target(start, at) else { return };
+        if button == 3 && !matches!(target, PointerClick::Home(_)) {
+            return;
+        }
+        if !matches!(target, PointerClick::Saver(_)) {
+            self.pointer_moved(x, y);
+        }
+        self.pointer_press = Some(PointerPress { target, start, button, at });
+    }
+
+    fn pointer_up(&mut self, x: i32, y: i32, button: u8) {
+        let Some(press) = self.pointer_press.filter(|p| p.button == button) else { return };
+        self.pointer_press = None;
+        let point @ (dx, dy) = self.pointer_coords(x, y);
+        let now = ticks();
+        if !press.releases_on(self.pointer_target(point, now), point, button) {
+            return;
+        }
+        if button == 3 || now.wrapping_sub(press.at) >= home::HOLD_MS {
+            if matches!(press.target, PointerClick::Home(_))
+                && self.home.pointer_context(&self.draw, dx, dy, now)
+            {
+                self.redraw = true;
+                return;
+            }
+            if button == 3 {
+                return;
+            }
+        }
+        match press.target {
+            PointerClick::Guide(_) => self.guide_pointer_click(dx, dy),
+            PointerClick::Saver(key) => self.saver_key(key),
+            PointerClick::Home(_) => {
+                self.redraw = true;
+                if let Some(action) = self.home.pointer_ok(&self.draw, dx, dy, now) {
+                    self.act(action);
+                }
+            }
+            PointerClick::Dock(_) => {
+                self.pointer_moved(x, y);
+                self.dock_key(Key::Ok);
+            }
+            PointerClick::Settings(_) => {
+                self.pointer_moved(x, y);
+                self.screen_key(Key::Ok, KeySource::Animated);
+            }
+            PointerClick::Panel(_) => {
+                self.pointer_moved(x, y);
+                self.panel_key(Key::Ok);
+            }
+            PointerClick::Lab => {
+                self.pointer_moved(x, y);
+                self.lab_key(Key::Ok);
+            }
+        }
     }
 
     fn ok_down(&mut self) {
+        self.pointer_press = None;
         if self.held_since.is_some() {
             return;
         }
@@ -1035,6 +1222,11 @@ impl App {
             return self.arrive_from_dock(col, exit);
         }
         let view = parameters["view"].as_str().map(String::from);
+        self.pointer_press = None;
+        if self.home_order_preview.is_some() {
+            self.home.cancel_reorder();
+            self.finish_home_preview(false);
+        }
         if view.is_none() && !self.hidden {
             self.home.go_home(&self.draw, ticks());
         }
@@ -1081,10 +1273,21 @@ impl App {
 
     fn window_event(&mut self, event: u8) {
         match event {
-            SDL_WINDOWEVENT_LEAVE => self.redraw |= self.home.clear_pointer_tilt(),
+            SDL_WINDOWEVENT_LEAVE => {
+                self.pointer_press = None;
+                self.redraw |= self.home.clear_pointer_tilt();
+                if let Some(saver) = self.saver.as_mut() {
+                    self.redraw |= saver.pointer_leave();
+                }
+            },
             SDL_WINDOWEVENT_FOCUS_LOST if self.alone => note!("focus lost: the screensaver stays until a key"),
             SDL_WINDOWEVENT_FOCUS_LOST => {
+                self.pointer_press = None;
                 self.home.clear_pointer_tilt();
+                if self.home_order_preview.is_some() {
+                    self.home.cancel_reorder();
+                    self.finish_home_preview(false);
+                }
                 self.close_saver();
                 self.hidden = true;
                 self.home.hidden(&mut self.draw);
@@ -1547,6 +1750,8 @@ fn run() -> i32 {
         weather_asked_at: None,
         wallpaper_clock: wallpaper::HomeClock::default(),
         held_since: None,
+        pointer_press: None,
+        home_order_preview: None,
         touched_at: 0,
         preview: preview::Preview::new(),
         placed_video: None,
@@ -1616,21 +1821,16 @@ fn run() -> i32 {
                 }
                 SDL_MOUSEBUTTONDOWN => {
                     let (x, y, button) = unsafe { (e.button.x, e.button.y, e.button.button) };
-                    if button == 1 {
-                        app.pointer_moved(x, y);
-                        if app.pointer_on_something(x, y) {
-                            app.ok_down();
-                        }
-                    }
+                    app.pointer_down(x, y, button);
                 }
                 SDL_MOUSEBUTTONUP => {
-                    if unsafe { e.button.button } == 1 {
-                        app.ok_up();
-                    }
+                    let (x, y, button) = unsafe { (e.button.x, e.button.y, e.button.button) };
+                    app.pointer_up(x, y, button);
                 }
                 SDL_MOUSEWHEEL => {
                     let y = unsafe { e.wheel.y };
                     if y != 0 {
+                        app.pointer_press = None;
                         app.key_from(if y > 0 { Key::Up } else { Key::Down }, KeySource::Animated);
                     }
                 }
@@ -1733,6 +1933,31 @@ fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_order_preview_preserves_hidden_slots_and_only_ok_can_produce_a_save() {
+        let names = |seq: &[&str]| seq.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let original = names(&["A", "unavailable", "B", "in-folder", "C"]);
+        let visible = names(&["A", "B", "C"]).into_iter().collect();
+        let proposed = preview_app_order(&original, &visible, "A", 2).unwrap();
+        assert_eq!(proposed, names(&["B", "unavailable", "C", "in-folder", "A"]));
+        assert_eq!(original, names(&["A", "unavailable", "B", "in-folder", "C"]));
+        let draft = || HomeOrderPreview { moving: "A".into(), original: original.clone(), proposed: proposed.clone() };
+        assert_eq!(draft().confirmed(false), None);
+        assert_eq!(draft().confirmed(true), Some(proposed.clone()));
+        let unchanged = preview_app_order(&proposed, &visible, "A", -2).unwrap();
+        assert_eq!(HomeOrderPreview { moving: "A".into(), original, proposed: unchanged }.confirmed(true), None);
+    }
+
+    #[test]
+    fn cursor_release_only_activates_the_original_target_and_not_a_drag() {
+        let press = PointerPress { target: PointerClick::Panel(control_center::PointerTarget::Cell(1, 2)), start: (200.0, 112.0), button: 1, at: 5 };
+        assert!(press.releases_on(Some(press.target), (201.0, 120.0), 1));
+        assert!(!press.releases_on(Some(PointerClick::Panel(control_center::PointerTarget::Cell(1, 3))), (205.0, 115.0), 1));
+        assert!(!press.releases_on(None, (205.0, 115.0), 1));
+        assert!(!press.releases_on(Some(press.target), (230.0, 112.0), 1));
+        assert!(!press.releases_on(Some(press.target), (200.0, 112.0), 3));
+    }
 
     #[test]
     fn the_view_asked_for_at_launch_is_read_from_the_app_managers_argument() {

@@ -11,6 +11,7 @@ use crate::text::Shadow;
 use crate::weather::{self, Weather};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub const COLS: usize = 6;
 const PLATE_MARGIN: f32 = 70.0;
@@ -183,6 +184,7 @@ pub enum Action {
     Open(String),
     Top(&'static str),
     Move(String, isize),
+    FinishMove(bool),
     Remove(String),
     Uninstall(String),
     FolderAdd(String, String),
@@ -218,7 +220,7 @@ pub enum Zone {
     Folder,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuItem {
     Uninstall,
     Remove,
@@ -227,7 +229,45 @@ enum MenuItem {
     TakeOut,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerRegion {
+    Tile(usize),
+    Dock(usize),
+    Top(usize),
+    Folder(usize),
+    Menu(usize, MenuItem),
+    Live(usize),
+}
+
+// The identity includes the item, not just the painted slot: replacing a tile
+// during a pointer press must not turn its release into a click on another app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HomePointerTarget {
+    region: PointerRegion,
+    item: u64,
+}
+
+struct PointerArea {
+    region: PointerRegion,
+    rect: [f32; 4],
+    radius: f32,
+}
+
+impl PointerArea {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        let [left, top, w, h] = self.rect;
+        if x < left || y < top || x >= left + w || y >= top + h {
+            return false;
+        }
+        let r = self.radius.min(w / 2.0).min(h / 2.0);
+        let dx = ((x - left - w / 2.0).abs() - (w / 2.0 - r)).max(0.0);
+        let dy = ((y - top - h / 2.0).abs() - (h / 2.0 - r)).max(0.0);
+        dx * dx + dy * dy <= r * r
+    }
+}
+
 struct Menu {
+    pointer_app: Option<String>,
     from_folder: bool,
     folders: bool,
     confirm: bool,
@@ -285,6 +325,7 @@ pub struct Home {
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
     static_tile_focus: bool,
     pointer_tilt: Option<(usize, [f32; 4])>,
+    pointer_areas: Vec<PointerArea>,
     cols: usize,
     bar_count: usize,
     focus: usize,
@@ -535,6 +576,7 @@ impl Home {
             icon_backgrounds: HashMap::new(),
             static_tile_focus: false,
             pointer_tilt: None,
+            pointer_areas: Vec::new(),
             cols: COLS,
             bar_count: 0,
             focus: 0,
@@ -543,7 +585,7 @@ impl Home {
             top_index: 0,
             top: [Spring::still(0.0); 3],
             moving: None,
-            menu: Menu { from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
+            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
             menu_backdrop: Tex::default(),
             folder: None,
             folder_index: 0,
@@ -698,6 +740,7 @@ impl Home {
         d.let_go(|key| key.starts_with("tile:") || key.starts_with("icon:"));
         self.icon_backgrounds.clear();
         self.pointer_tilt = None;
+        self.pointer_areas.clear();
         self.cols = cols;
         self.bar_count = bar_count;
         self.tiles = apps.into_iter().map(|app| Tile { bg: app.color.or_else(|| app.inside.is_some().then_some(FOLDER_COLOUR)), app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
@@ -708,8 +751,8 @@ impl Home {
             first_of(row, self.bar_count, self.cols) + col.min(row_len(row, self.tiles.len(), self.bar_count, self.cols).max(1) - 1)
         };
         self.focus = kept.unwrap_or_else(near).min(self.tiles.len().saturating_sub(1));
-        if self.moving.as_ref().is_some_and(|id| !self.tiles.iter().any(|t| &t.app.id == id)) {
-            self.moving = None;
+        if self.menu_app().is_some_and(|id| !self.tiles.iter().any(|tile| tile.app.id == id)) {
+            self.cancel_reorder();
         }
         if let Some((name, _)) = &self.folder {
             let name = name.clone();
@@ -747,7 +790,7 @@ impl Home {
         if shown.id == GUIDE_TILE {
             return None;
         }
-        let offset = live_offset(self.live_at, self.live.len(), self.live_slot);
+        let offset = self.live_offset.target();
         let left = ROWS_EDGE + self.live_at as f32 * (TILE_W + TILE_GAP) - offset;
         let top = self.live_top() - self.shift.target() + self.drop.target() * GRID_DROP;
         let (x, y, w, h) = Self::live_tile_box(left, top, self.focus_geometry(1.0));
@@ -879,8 +922,6 @@ impl Home {
                 live.tile.focus.go(focus, focus_ms, &EASE_OUT, now);
             }
         }
-        let offset = live_offset(self.live_at, self.live.len(), self.live_slot);
-        self.live_offset.go(offset, self.ms(look.scroll_ms), &EASE_SCROLL, now);
         let (row, col) = self.place_of(self.focus);
         let shine = if shown && row == 0 { 1.0 } else { 0.0 };
         if static_focus {
@@ -910,6 +951,8 @@ impl Home {
     fn animate_to_state(&mut self, d: &Draw, was_lower: bool, was_shift: f32, now: u32) {
         self.animate_focus(d, now);
         let look = &d.look;
+        let offset = live_offset(self.live_at, self.live.len(), self.live_slot);
+        self.live_offset.go(offset, self.ms(look.scroll_ms), &EASE_SCROLL, now);
         let lower = self.lower();
         let slid = if lower { 1.0 } else { 0.0 };
         let row = self.place_of(self.focus).0;
@@ -927,6 +970,10 @@ impl Home {
             self.shift.go(shift, self.ms(look.scroll_ms), &EASE_SCROLL, now);
             self.peel_rows(self.ms(look.scroll_ms), 0.0, 0.0, &EASE_SCROLL, now);
         }
+        self.animate_panel(now);
+    }
+
+    fn animate_panel(&mut self, now: u32) {
         self.panel_alpha.go(if matches!(self.zone, Zone::Menu | Zone::Folder) { 1.0 } else { 0.0 }, self.ms(200.0), &EASE_OUT, now);
     }
 
@@ -979,13 +1026,34 @@ impl Home {
             let top = row_top(row) - shift + if row > 0 { GRID_DROP } else { 0.0 } - MOVING_RISE;
             (tile_centre(col), top - TILE_H * (LIFT_MOVING - 1.0) / 2.0, top + TILE_H * (1.0 + (LIFT_MOVING - 1.0) / 2.0))
         });
-        self.menu = Menu { from_folder, folders: false, confirm: false, index: 0, anchor };
+        self.menu = Menu { pointer_app: None, from_folder, folders: false, confirm: false, index: 0, anchor };
         self.zone = Zone::Menu;
     }
 
     fn current_menu(&self) -> Vec<MenuItem> {
-        let can_uninstall = self.moving.as_deref().is_some_and(crate::root::can_uninstall);
+        let can_uninstall = self.menu_app().is_some_and(crate::root::can_uninstall);
         menu_items(self.menu.from_folder, self.menu.folders, can_uninstall)
+    }
+
+    fn menu_app(&self) -> Option<&str> {
+        self.moving.as_deref().or(self.menu.pointer_app.as_deref())
+    }
+
+    pub(crate) fn reordering(&self) -> bool {
+        self.moving.is_some()
+    }
+
+    pub(crate) fn cancel_reorder(&mut self) {
+        let was_reordering = self.moving.take().is_some();
+        let had_pointer_menu = self.menu.pointer_app.take().is_some();
+        if self.zone == Zone::Menu && (was_reordering || had_pointer_menu) {
+            self.zone = Zone::Rows;
+            self.panel_alpha.set(0.0);
+        }
+        if was_reordering || had_pointer_menu {
+            self.pointer_areas.clear();
+            self.pointer_tilt = None;
+        }
     }
 
     pub fn key(&mut self, d: &Draw, key: Key, now: u32) -> Option<Action> {
@@ -993,6 +1061,9 @@ impl Home {
     }
 
     pub fn key_from(&mut self, d: &Draw, key: Key, source: KeySource, now: u32) -> Option<Action> {
+        if self.moving.is_some() && self.zone == Zone::Rows && source != KeySource::Dpad {
+            return None;
+        }
         if key.is_direction() {
             self.static_tile_focus = source == KeySource::Dpad;
         }
@@ -1130,7 +1201,7 @@ impl Home {
                 Key::Ok | Key::Back => {
                     self.moving = None;
                     self.focus_changed = true;
-                    None
+                    Some(Action::FinishMove(key == Key::Ok))
                 }
                 Key::Digit(_) => None,
             };
@@ -1201,6 +1272,7 @@ impl Home {
                     self.menu.folders = false;
                     self.menu.index = self.current_menu().len().saturating_sub(1);
                 } else {
+                    self.menu.pointer_app = None;
                     self.zone = if self.menu.from_folder { Zone::Folder } else { Zone::Rows };
                 }
             }
@@ -1220,7 +1292,7 @@ impl Home {
                     self.menu.confirm = true;
                     return None;
                 }
-                let id = self.moving.take()?;
+                let id = self.moving.take().or_else(|| self.menu.pointer_app.take())?;
                 self.zone = Zone::Rows;
                 self.focus_changed = true;
                 return Some(match pick {
@@ -1235,42 +1307,58 @@ impl Home {
         None
     }
 
-    pub fn hit(&self, x: f32, y: f32, now: u32) -> Option<(Zone, usize)> {
-        if !matches!(self.zone, Zone::Rows | Zone::Top) || self.moving.is_some() {
-            return None;
-        }
-        if self.status_alpha.at(now) > 0.5 {
-            for at in 0..TOP_ITEMS.len() {
-                let (cx, cy) = (pill_left(at) + PILL / 2.0, PILL_TOP + PILL / 2.0);
-                if (x - cx).powi(2) + (y - cy).powi(2) <= (PILL / 2.0 + 6.0).powi(2) {
-                    return Some((Zone::Top, at));
+    fn pointer_region(&self, region: PointerRegion) -> Option<HomePointerTarget> {
+        let rows = self.resting_zone();
+        let (parent, id) = match region {
+            PointerRegion::Dock(at) if self.dock && rows && at < self.bar_count => ("", self.tiles.get(at)?.app.id.as_str()),
+            PointerRegion::Tile(at) if !self.dock && rows => {
+                if self.place_of(at).0 > 0 && !self.viewport_lower() {
+                    return None;
+                }
+                ("", self.tiles.get(at)?.app.id.as_str())
+            }
+            PointerRegion::Top(_) if !self.dock && rows => ("", ""),
+            PointerRegion::Live(at) if !self.dock && rows && self.viewport_lower() => ("", self.live.get(at)?.shown.id.as_str()),
+            PointerRegion::Folder(at) if !self.dock && self.zone == Zone::Folder => {
+                let (name, items) = self.folder.as_ref()?;
+                (name.as_str(), items.get(at)?.app.id.as_str())
+            }
+            PointerRegion::Menu(at, item) if !self.dock && self.zone == Zone::Menu => {
+                if self.current_menu().get(at) != Some(&item) {
+                    return None;
+                }
+                if self.menu.from_folder {
+                    let (name, items) = self.folder.as_ref()?;
+                    (name.as_str(), items.get(self.folder_index)?.app.id.as_str())
+                } else {
+                    ("", self.menu_app()?)
                 }
             }
+            _ => return None,
+        };
+        let mut hasher = DefaultHasher::new();
+        (parent, id).hash(&mut hasher);
+        Some(HomePointerTarget { region, item: hasher.finish() })
+    }
+
+    pub(crate) fn pointer_hit(&self, x: f32, y: f32, _now: u32) -> Option<HomePointerTarget> {
+        if !(0.0..DESIGN_W).contains(&x) || !(0.0..DESIGN_H).contains(&y) {
+            return None;
         }
-        (0..self.tiles.len()).find_map(|at| {
-            let (row, col) = self.place_of(at);
-            // At the top of Home the next row is only a preview. It belongs
-            // to keyboard/wheel navigation, not to pointer hit-testing.
-            if row > 0 && !self.viewport_lower() {
-                return None;
-            }
-            let top = row_top(row) + self.row_offset(row, now);
-            let left = tile_left(col) - TILE_GAP / 2.0;
-            (x >= left && x < left + TILE_W + TILE_GAP && y >= top - 20.0 && y < top + TILE_H + 20.0).then_some((Zone::Rows, at))
-        })
+        self.pointer_areas.iter().rev().filter(|area| area.contains(x, y))
+            .find_map(|area| self.pointer_region(area.region))
     }
 
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
-        let target = self.hit(x, y, now);
+        let target = self.pointer_hit(x, y, now).map(|hit| hit.region);
         let focus_changed = self.focus_at_pointer(target);
         if focus_changed {
+            // Focus alone must not move either the Home or the Live TV viewport.
             self.animate_focus(d, now);
         }
         let tilt = if self.reduce_motion || self.lab.is_some() { None } else {
-            target.and_then(|(zone, at)| {
-                if zone != Zone::Rows || at != self.focus {
-                    return None;
-                }
+            target.and_then(|target| {
+                let (PointerRegion::Tile(at) | PointerRegion::Dock(at)) = target else { return None };
                 let (row, col) = self.place_of(at);
                 let top = row_top(row) + self.row_offset(row, now);
                 let rot = crate::pointer::tile_tilt(x, y, [tile_left(col) + self.pull_x(row, now), top, TILE_W, TILE_H]);
@@ -1282,37 +1370,99 @@ impl Home {
         focus_changed || tilted
     }
 
+    pub(crate) fn pointer_ok(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> Option<Action> {
+        let target = self.pointer_hit(x, y, now)?.region;
+        if matches!(target, PointerRegion::Dock(_)) {
+            return None;
+        }
+        self.focus_at_pointer(Some(target));
+        let zone = self.zone;
+        let action = self.react(Key::Ok);
+        if let PointerRegion::Tile(at) = target {
+            if !self.reduce_motion {
+                self.tile_moved(at, Key::Ok, &d.look, now);
+            }
+        }
+        if self.zone != zone {
+            self.pointer_areas.clear();
+            self.pointer_tilt = None;
+        }
+        self.focus_changed = false;
+        self.animate_focus(d, now);
+        self.animate_panel(now);
+        action
+    }
+
+    pub(crate) fn pointer_context(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
+        let Some(target) = self.pointer_hit(x, y, now).map(|hit| hit.region) else {
+            return false;
+        };
+        match target {
+            PointerRegion::Tile(at) if self.tiles[at].app.inside.is_none() => {
+                self.focus_at_pointer(Some(target));
+                let (x, y, w, h, _) = self.tile_box(at, now);
+                self.open_menu(false);
+                self.menu.pointer_app = Some(self.tiles[at].app.id.clone());
+                self.menu.anchor = Some((x + w / 2.0, y, y + h));
+            }
+            PointerRegion::Folder(_) => {
+                self.focus_at_pointer(Some(target));
+                self.open_menu(true);
+            }
+            _ => return false,
+        }
+        self.pointer_areas.clear();
+        self.pointer_tilt = None;
+        self.animate_focus(d, now);
+        self.animate_panel(now);
+        true
+    }
+
     pub fn clear_pointer_tilt(&mut self) -> bool {
         self.pointer_tilt.take().is_some()
     }
 
-    fn focus_at_pointer(&mut self, target: Option<(Zone, usize)>) -> bool {
-        let before = (self.engaged, self.zone, self.focus, self.top_index, self.in_live, self.static_tile_focus);
+    fn focus_at_pointer(&mut self, target: Option<PointerRegion>) -> bool {
+        let before = (self.engaged, self.zone, self.focus, self.top_index, self.in_live,
+            self.live_at, self.folder_index, self.menu.index, self.static_tile_focus);
         if target.is_some() {
             self.static_tile_focus = false;
+            self.engaged = true;
         }
         match target {
-            Some((Zone::Top, at)) => {
-                self.engaged = true;
+            Some(PointerRegion::Top(at)) => {
                 self.zone = Zone::Top;
                 self.top_index = at;
+                self.in_live = false;
             }
-            Some((_, at)) => {
-                self.engaged = true;
+            Some(PointerRegion::Tile(at) | PointerRegion::Dock(at)) => {
                 self.zone = Zone::Rows;
                 self.in_live = false;
                 self.focus = at;
             }
-            None if matches!(self.zone, Zone::Rows | Zone::Top) && self.moving.is_none() && !self.viewport_lower() => {
+            Some(PointerRegion::Live(at)) => {
+                self.zone = Zone::Rows;
+                self.in_live = true;
+                self.live_at = at;
+            }
+            Some(PointerRegion::Folder(at)) => self.folder_index = at,
+            Some(PointerRegion::Menu(at, _)) => {
+                if self.menu.index != at {
+                    self.menu.confirm = false;
+                }
+                self.menu.index = at;
+            }
+            None if !self.dock && self.resting_zone() && !self.viewport_lower() => {
                 self.engaged = false;
                 self.zone = Zone::Rows;
             }
             None => {}
         }
-        before != (self.engaged, self.zone, self.focus, self.top_index, self.in_live, self.static_tile_focus)
+        before != (self.engaged, self.zone, self.focus, self.top_index, self.in_live,
+            self.live_at, self.folder_index, self.menu.index, self.static_tile_focus)
     }
 
-    pub fn resting_zone(&self) -> bool {
+    fn resting_zone(&self) -> bool {
         matches!(self.zone, Zone::Rows | Zone::Top) && self.moving.is_none()
     }
 
@@ -1620,11 +1770,19 @@ impl Home {
         (x, y, w, h, f.clamp(0.0, 1.0))
     }
 
-    fn draw_tile(&self, d: &Draw, at: usize, resting: Tex, icon: Tex, now: u32) {
-        let tile = &self.tiles[at];
+    fn record_tile_pointer(&mut self, at: usize, row: usize, rect: [f32; 4]) {
+        if self.resting_zone() && (row == 0 || self.viewport_lower()) {
+            let region = if self.dock { PointerRegion::Dock(at) } else { PointerRegion::Tile(at) };
+            self.pointer_areas.push(PointerArea { region, rect, radius: TILE_RADIUS * rect[2] / TILE_W });
+        }
+    }
+
+    fn draw_tile(&mut self, d: &Draw, at: usize, resting: Tex, icon: Tex, now: u32) {
         let (row, col) = self.place_of(at);
-        let lifting = self.moving.as_ref().is_some_and(|id| *id == tile.app.id);
         let (x, y, w, h, f) = self.tile_box(at, now);
+        self.record_tile_pointer(at, row, [x, y, w, h]);
+        let tile = &self.tiles[at];
+        let lifting = self.moving.as_ref().is_some_and(|id| *id == tile.app.id);
         if f <= 0.0 && !lifting && tile.motion.resting(now) {
             let top = row_top(row) + self.row_offset(row, now);
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
@@ -1899,6 +2057,11 @@ impl Home {
             let f = focus[at];
             let scale = shapes[at].hw / (PILL / 2.0);
             let (cx, cy) = (shapes[at].cx, shapes[at].cy);
+            let (hw, hh) = (shapes[at].hw, shapes[at].hh);
+            if alpha > 0.5 && self.resting_zone() {
+                self.pointer_areas.push(PointerArea { region: PointerRegion::Top(at),
+                    rect: [cx - hw, cy - hh, 2.0 * hw, 2.0 * hh], radius: hw });
+            }
             let icon = d.glyph(glyph, 28, 1.8);
             let g = 28.0 * scale;
             d.inked_picture(icon, cx - g / 2.0, cy - g / 2.0, g, g, [1.0, 1.0, 1.0, 0.62 * alpha]);
@@ -1935,6 +2098,8 @@ impl Home {
             let (cx, cy) = (left + MENU_W / 2.0, top + i as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0);
             let f = if focused { 1.0 } else { 0.0 };
             let glass = Glass { x: cx - w / 2.0, y: cy - h / 2.0, w, h, radius: h / 2.0, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha };
+            self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
+                rect: [glass.x, glass.y, glass.w, glass.h], radius: glass.radius });
             if let Some(uv) = uv {
                 d.glass_over(&glass, self.menu_backdrop, uv);
             } else {
@@ -2027,6 +2192,10 @@ impl Home {
             let (cx, cy) = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H / 2.0 - LIFT_RISE * lift);
             let (w, h) = (FOLDER_TILE_W * scale * sx, FOLDER_TILE_H * scale * sy);
             let (bx, by) = (cx - w / 2.0, cy - h / 2.0);
+            if self.zone == Zone::Folder {
+                self.pointer_areas.push(PointerArea { region: PointerRegion::Folder(i),
+                    rect: [bx, by, w, h], radius: 24.0 * scale * ink_scale });
+            }
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
             let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_GRID[k] - SHADOW_REST[k]) * f);
             let margin = shadow[0] + shadow[1] + 4.0;
@@ -2078,6 +2247,7 @@ impl Home {
     }
 
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
+        self.pointer_areas.clear();
         d.pictures.next_frame();
         let shift = self.shift.at(now);
         let veiled = self.veil_fade.at(now);
@@ -2149,7 +2319,8 @@ impl Home {
                 self.draw_bar(d, lens, gloss, BAR_TILES_TOP - BAR_ABOVE_TILES - shift + asleep * SLEEP_DROP, veiled, faded_in, now);
                 unsafe { glEnable(GL_BLEND) }
             }
-            let in_row = |at: &usize| place(*at, self.bar_count, self.cols).0 == row;
+            let (bar_count, cols) = (self.bar_count, self.cols);
+            let in_row = |at: &usize| place(*at, bar_count, cols).0 == row;
             let last = if lifted.is_some_and(|at| self.place_of(at).0 == row) { lifted } else { (row == focus_row).then_some(self.focus) };
             for at in (0..self.tiles.len()).filter(in_row).filter(|&at| Some(at) != last).chain(last) {
                 if let Some(Some((resting, icon))) = pictures.get(at) {
@@ -2181,6 +2352,7 @@ impl Home {
     }
 
     pub fn draw_dock(&mut self, d: &mut Draw, now: u32) {
+        self.pointer_areas.clear();
         d.pictures.next_frame();
         let mut pictures = Vec::with_capacity(self.bar_count);
         for tile in self.tiles.iter_mut().take(self.bar_count) {
@@ -2210,6 +2382,7 @@ impl Home {
         if shown.iter().eq(self.live.iter().map(|l| &l.shown)) && slot == self.live_slot {
             return;
         }
+        self.pointer_areas.clear();
         let mut old: Vec<LiveTile> = std::mem::take(&mut self.live);
         for s in shown {
             let id = if s.id == GUIDE_TILE { GUIDE_TILE.to_string() } else { format!("{CHANNEL_PREFIX}{}", s.id) };
@@ -2268,6 +2441,10 @@ impl Home {
             let f = self.live[at].tile.focus.at(now);
             let (x, y, w, h) = Self::live_tile_box(left, top, self.focus_geometry(f));
             let scale = w / TILE_W;
+            if self.resting_zone() && self.viewport_lower() {
+                self.pointer_areas.push(PointerArea { region: PointerRegion::Live(at),
+                    rect: [x, y, w, h], radius: TILE_RADIUS * scale });
+            }
             if self.live[at].shown.id == GUIDE_TILE {
                 d.glass(&Glass { x, y, w, h, radius: TILE_RADIUS * scale, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha: 1.0 });
                 let g = TILE_H * 0.58 * scale;
@@ -2542,8 +2719,11 @@ mod tests {
         home.moving = Some("b".into());
         assert_eq!(home.react(Key::Right), Some(Action::Move("b".into(), 1)));
         assert_eq!(home.react(Key::Down), Some(Action::Move("b".into(), 6)));
-        assert_eq!(home.react(Key::Ok), None);
-        assert_eq!(home.moving, None);
+        assert_eq!(home.react(Key::Ok), Some(Action::FinishMove(true)));
+        assert!(!home.reordering());
+        home.moving = Some("b".into());
+        assert_eq!(home.react(Key::Back), Some(Action::FinishMove(false)));
+        assert!(!home.reordering());
     }
 
     #[test]
@@ -2558,28 +2738,100 @@ mod tests {
         assert_eq!(home.react(Key::Ok), Some(Action::Uninstall("bbc.iplayer.3.0".into())));
     }
 
+    fn paint_pointer_tile(home: &mut Home, at: usize, now: u32) {
+        let (x, y, w, h, _) = home.tile_box(at, now);
+        home.record_tile_pointer(at, home.place_of(at).0, [x, y, w, h]);
+    }
+
+    fn pointing_at(home: &Home, x: f32, y: f32, now: u32) -> Option<PointerRegion> {
+        home.pointer_hit(x, y, now).map(|hit| hit.region)
+    }
+
     #[test]
-    fn the_pointer_finds_the_tile_or_top_button_under_it_and_nothing_between() {
+    fn the_pointer_finds_only_painted_tiles_and_never_scrolls_the_home_view() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 6;
-        assert_eq!(home.hit(tile_centre(1), BAR_TILES_TOP + 70.0, 0), Some((Zone::Rows, 1)));
-        assert_eq!(home.hit(tile_centre(0), FIRST_GRID_TOP + 5.0, 0), None, "the clipped row does not take pointer focus");
+        for at in [0, 1, 6] {
+            paint_pointer_tile(&mut home, at, 0);
+        }
+        assert_eq!(pointing_at(&home, tile_centre(1), BAR_TILES_TOP + 70.0, 0), Some(PointerRegion::Tile(1)));
+        assert_eq!(pointing_at(&home, tile_left(1) - 5.0, BAR_TILES_TOP + 70.0, 0), None);
+        assert_eq!(pointing_at(&home, tile_centre(0), FIRST_GRID_TOP + 5.0, 0), None, "the clipped row cannot take pointer focus");
         home.engaged = true;
         home.focus = 6;
         home.settle(0);
-        assert_eq!(home.hit(tile_centre(0), FIRST_GRID_TOP + home.row_offset(1, 0) + 70.0, 0), Some((Zone::Rows, 6)));
+        home.pointer_areas.clear();
+        for at in [0, 6] {
+            paint_pointer_tile(&mut home, at, 0);
+        }
+        assert_eq!(pointing_at(&home, tile_centre(0), FIRST_GRID_TOP + home.row_offset(1, 0) + 70.0, 0), Some(PointerRegion::Tile(6)));
         let offset = home.shift.target();
-        let target = home.hit(tile_centre(0), BAR_TILES_TOP + home.row_offset(0, 0) + 70.0, 0);
+        let target = pointing_at(&home, tile_centre(0), BAR_TILES_TOP + home.row_offset(0, 0) + 70.0, 0);
         assert!(home.focus_at_pointer(target));
         assert_eq!(home.focus, 0);
         assert_eq!(home.shift.target(), offset, "hovering the Dock does not pull the viewport back up");
         assert!(home.viewport_lower());
-        home.engaged = false;
-        home.focus = 0;
-        home.settle(0);
-        assert_eq!(home.hit(pill_left(2) + PILL / 2.0, PILL_TOP + PILL / 2.0, 0), Some((Zone::Top, 2)));
-        assert_eq!(home.hit(960.0, 400.0, 0), None);
+    }
+
+    #[test]
+    fn the_pointer_hits_only_the_visible_dock_tiles_and_tracks_app_identity() {
+        let mut home = Home::new();
+        home.tiles = ["a", "b"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.bar_count = 2;
+        home.dock = true;
+        paint_pointer_tile(&mut home, 0, 0);
+        assert_eq!(pointing_at(&home, tile_centre(0), BAR_TILES_TOP + 70.0, 0), Some(PointerRegion::Dock(0)));
+        assert_eq!(pointing_at(&home, tile_centre(1), BAR_TILES_TOP + 70.0, 0), None);
+        let pressed = home.pointer_hit(tile_centre(0), BAR_TILES_TOP + 70.0, 0);
+        home.tiles[0].app.id = "replacement".into();
+        assert_ne!(pressed, home.pointer_hit(tile_centre(0), BAR_TILES_TOP + 70.0, 0));
+    }
+
+    #[test]
+    fn folder_and_context_pointer_hits_do_not_fall_through_to_the_home_focus() {
+        let mut home = Home::new();
+        let make_tile = |id: &str| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
+        home.tiles = vec![make_tile("old")];
+        home.bar_count = 1;
+        paint_pointer_tile(&mut home, 0, 0);
+        home.folder = Some(("Media".into(), vec![make_tile("a"), make_tile("b")]));
+        home.zone = Zone::Folder;
+        home.pointer_areas.push(PointerArea { region: PointerRegion::Folder(1), rect: [400.0, 400.0, 200.0, 100.0], radius: 20.0 });
+        assert_eq!(pointing_at(&home, tile_centre(0), BAR_TILES_TOP + 70.0, 0), None);
+        assert_eq!(pointing_at(&home, 401.0, 401.0, 0), None);
+        let target = pointing_at(&home, 450.0, 450.0, 0);
+        assert_eq!(target, Some(PointerRegion::Folder(1)));
+        home.focus_at_pointer(target);
+        home.open_menu(true);
+        assert_eq!(pointing_at(&home, 450.0, 450.0, 0), None);
+        home.pointer_areas.push(PointerArea { region: PointerRegion::Menu(0, MenuItem::TakeOut), rect: [400.0, 520.0, 200.0, 70.0], radius: 35.0 });
+        assert_eq!(pointing_at(&home, 450.0, 550.0, 0), Some(PointerRegion::Menu(0, MenuItem::TakeOut)));
+        assert_eq!(home.react(Key::Ok), Some(Action::FolderOut("b".into())));
+        assert_eq!(pointing_at(&home, 450.0, 550.0, 0), None);
+    }
+
+    #[test]
+    fn home_pointer_cannot_retarget_a_dpad_move_and_menu_hits_expire_on_submenu_change() {
+        let mut home = Home::new();
+        home.tiles = vec![Tile { app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
+        home.bar_count = 1;
+        home.engaged = true;
+        paint_pointer_tile(&mut home, 0, 0);
+        home.moving = Some("a".into());
+        assert_eq!(pointing_at(&home, tile_centre(0), BAR_TILES_TOP + 70.0, 0), None);
+        home.open_menu(false);
+        let index = home.current_menu().iter().position(|item| *item == MenuItem::AddToFolder).unwrap();
+        home.pointer_areas.push(PointerArea { region: PointerRegion::Menu(index, MenuItem::AddToFolder), rect: [400.0, 520.0, 200.0, 70.0], radius: 35.0 });
+        let target = pointing_at(&home, 450.0, 550.0, 0);
+        home.focus_at_pointer(target);
+        assert_eq!(home.react(Key::Ok), None);
+        assert!(home.menu.folders);
+        assert!(home.reordering());
+        assert_eq!(pointing_at(&home, 450.0, 550.0, 0), None);
+        home.cancel_reorder();
+        assert!(!home.reordering());
+        assert_eq!(home.zone, Zone::Rows);
     }
 
     #[test]
@@ -2611,7 +2863,8 @@ mod tests {
         home.settle(0);
         let (x, y, w, h, focus) = home.tile_box(0, 50);
         assert_eq!((x, y, w, h, focus), (tile_left(0), BAR_TILES_TOP, TILE_W, TILE_H, 1.0));
-        let target = home.hit(tile_centre(1), BAR_TILES_TOP + 35.0, 50);
+        paint_pointer_tile(&mut home, 1, 50);
+        let target = pointing_at(&home, tile_centre(1), BAR_TILES_TOP + 35.0, 50);
         assert!(home.focus_at_pointer(target));
         assert!(!home.static_tile_focus);
         assert_eq!(home.focus, 1);
@@ -2649,6 +2902,12 @@ mod tests {
         assert_eq!(home.react(Key::Ok), Some(Action::Guide));
         home.react(Key::Up);
         assert_eq!(home.react(Key::Ok), Some(Action::Open("a".into())));
+        home.drop.set(1.0);
+        home.pointer_areas.push(PointerArea { region: PointerRegion::Live(1), rect: [400.0, 520.0, 200.0, 140.0], radius: 34.0 });
+        let target = pointing_at(&home, 450.0, 550.0, 0);
+        assert_eq!(target, Some(PointerRegion::Live(1)));
+        assert!(home.focus_at_pointer(target));
+        assert_eq!(home.react(Key::Ok), Some(Action::Channel("1_41_1".into())));
     }
 
     #[test]

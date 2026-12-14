@@ -136,7 +136,7 @@ impl App {
             return None;
         }
         s.weather = self.home.weather.clone();
-        if s.zoom_frame_due(now) {
+        if s.redraw_due(now) {
             self.redraw = true;
         }
         s.tick(&mut self.draw, now)

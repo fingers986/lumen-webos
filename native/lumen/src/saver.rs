@@ -22,6 +22,14 @@ const SERVER_COPY_WAITS: u32 = 15;
 const ZOOM_PER_MINUTE: f32 = 0.04;
 const ZOOM_MOST: f32 = 0.1;
 const ZOOM_FRAME_MS: u32 = 100;
+const POINTER_IDLE_MS: u32 = 3000;
+const ARROW_RADIUS: f32 = 33.0;
+const ARROW_INSET: f32 = 78.0;
+const ARROW_Y: f32 = DESIGN_H / 2.0;
+const PHOTO_ARROWS: [(Key, f32, &str); 2] = [
+    (Key::Left, ARROW_INSET, "M16 4L8 12L16 20"),
+    (Key::Right, DESIGN_W - ARROW_INSET, "M8 4L16 12L8 20"),
+];
 const SHADE_H: f32 = 520.0;
 const SHADE_STOPS: [(f32, f32); 6] = [(0.0, 0.0), (0.25, 0.03), (0.45, 0.09), (0.65, 0.17), (0.82, 0.24), (1.0, 0.28)];
 const LEFT: f32 = 125.0;
@@ -96,6 +104,19 @@ pub struct Setup {
     pub fetch: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PhotoPointer {
+    x: f32,
+    y: f32,
+    moved_at: u32,
+}
+
+impl PhotoPointer {
+    fn remaining(self, now: u32) -> Option<u32> {
+        POINTER_IDLE_MS.checked_sub(now.wrapping_sub(self.moved_at)).filter(|&ms| ms != 0)
+    }
+}
+
 pub struct Saver {
     pub id: u64,
     setup: Setup,
@@ -110,6 +131,7 @@ pub struct Saver {
     previous: Tex,
     ahead: Tex,
     stepped_from: Option<(Tex, u32, u32, u32)>,
+    pointer: Option<PhotoPointer>,
     swap_at: u32,
     leaving_at: Option<u32>,
     ask_at: Option<u32>,
@@ -198,6 +220,7 @@ impl Saver {
             previous: Tex::default(),
             ahead: Tex::default(),
             stepped_from: None,
+            pointer: None,
             swap_at: 0,
             leaving_at: None,
             ask_at: fetching.then_some(now),
@@ -280,6 +303,7 @@ impl Saver {
         let mut next = [self.ask_at, (self.shown_at.is_none()).then_some(self.opened_at + SHOW_ANYWAY_MS), (self.incoming.tex != 0 || self.gone_back()).then_some(self.swap_at), zoom_frame, step_end];
         next.sort();
         next.into_iter().flatten().find(|&at| at > now).map(|at| at - now)
+            .into_iter().chain(self.pointer.and_then(|p| p.remaining(now))).min()
     }
 
     fn take_incoming(&mut self, d: &mut Draw, now: u32) {
@@ -327,12 +351,60 @@ impl Saver {
         !self.setup.reduce_motion && self.shown.tex != 0
     }
 
-    pub fn zoom_frame_due(&mut self, now: u32) -> bool {
-        if !self.zooms() || now < self.zoom_frame_at {
+    pub fn redraw_due(&mut self, now: u32) -> bool {
+        let pointer_expired = self.pointer.is_some_and(|p| p.remaining(now).is_none());
+        if pointer_expired {
+            self.pointer = None;
+        }
+        let zoom_due = self.zooms() && now >= self.zoom_frame_at;
+        if zoom_due {
+            self.zoom_frame_at = now + ZOOM_FRAME_MS;
+        }
+        pointer_expired || zoom_due
+    }
+
+    fn arrow_available(&self, key: Key, now: u32) -> bool {
+        if self.shown.tex == 0 || self.leaving_at.is_some() {
             return false;
         }
-        self.zoom_frame_at = now + ZOOM_FRAME_MS;
-        true
+        match key {
+            // During a crossfade, Left first promotes the incoming photo and can
+            // then return to the photo that was showing.
+            Key::Left => !self.gone_back() && (self.previous.tex != 0 || (self.incoming.tex != 0 && now >= self.swap_at)),
+            Key::Right => self.gone_back(),
+            _ => false,
+        }
+    }
+
+    fn arrow_at(&self, x: f32, y: f32, now: u32) -> Option<Key> {
+        PHOTO_ARROWS.into_iter().find_map(|(key, cx, _)| {
+            let (dx, dy) = (x - cx, y - ARROW_Y);
+            (dx * dx + dy * dy <= ARROW_RADIUS * ARROW_RADIUS && self.arrow_available(key, now)).then_some(key)
+        })
+    }
+
+    fn active_pointer(&self, now: u32) -> Option<PhotoPointer> {
+        self.pointer.filter(|p| p.remaining(now).is_some())
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32, now: u32) -> bool {
+        if self.shown.tex == 0 || self.leaving_at.is_some() {
+            return false;
+        }
+        let before = self.active_pointer(now);
+        self.pointer = Some(PhotoPointer { x, y, moved_at: now });
+        match before {
+            Some(p) => self.arrow_at(p.x, p.y, now) != self.arrow_at(x, y, now),
+            None => PHOTO_ARROWS.into_iter().any(|(key, _, _)| self.arrow_available(key, now)),
+        }
+    }
+
+    pub fn pointer_key(&self, x: f32, y: f32, now: u32) -> Key {
+        self.active_pointer(now).and_then(|_| self.arrow_at(x, y, now)).unwrap_or(Key::Ok)
+    }
+
+    pub fn pointer_leave(&mut self) -> bool {
+        self.pointer.take().is_some()
     }
 
     fn zoomed(&self, picture: Tex, since: u32, now: u32, alpha: f32, d: &Draw) {
@@ -436,6 +508,22 @@ impl Saver {
         let shade = Self::shade(d);
         d.picture(shade, 0.0, DESIGN_H - SHADE_H, DESIGN_W, SHADE_H, scene);
         self.draw_status(d, scene);
+        self.draw_photo_arrows(d, now, scene);
+    }
+
+    fn draw_photo_arrows(&self, d: &mut Draw, now: u32, alpha: f32) {
+        let Some(pointer) = self.active_pointer(now) else { return };
+        let hovered = self.arrow_at(pointer.x, pointer.y, now);
+        for (key, cx, path) in PHOTO_ARROWS {
+            if !self.arrow_available(key, now) {
+                continue;
+            }
+            let strength = if hovered == Some(key) { 0.65 } else { 0.42 };
+            let diameter = ARROW_RADIUS * 2.0;
+            Self::rect(d, (cx - ARROW_RADIUS, ARROW_Y - ARROW_RADIUS, diameter, diameter), ARROW_RADIUS, [0.0; 3], alpha * strength);
+            let glyph = d.glyph(path, 30, 2.4);
+            d.inked_picture(glyph, cx - 15.0, ARROW_Y - 15.0, 30.0, 30.0, [1.0, 1.0, 1.0, alpha]);
+        }
     }
 
     fn shade(d: &mut Draw) -> Tex {
@@ -659,6 +747,48 @@ pub fn fetch_immich_wallpaper(app_dir: &str, wants: Wants, as_next: bool, then: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saver_with_photo() -> Saver {
+        let wants = Wants { immich: false, sources: String::new(), recent_days: 0, picks: Vec::new() };
+        let setup = Setup { app_dir: String::new(), wants, seconds: 30, night: false, reduce_motion: true, alone: false, fetch: false };
+        let mut saver = Saver::new(setup, Arc::new(|_, _| {}), 0);
+        saver.shown.tex = 1;
+        saver.shown_at = Some(0);
+        saver
+    }
+
+    #[test]
+    fn pointer_arrows_are_transient_and_other_clicks_still_dismiss() {
+        let mut saver = saver_with_photo();
+        saver.previous.tex = 2;
+        assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 1), Key::Ok);
+        assert!(saver.pointer_move(DESIGN_W / 2.0, ARROW_Y, 2));
+        assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 3), Key::Left);
+        assert_eq!(saver.pointer_key(DESIGN_W / 2.0, ARROW_Y, 3), Key::Ok);
+        assert!(saver.pointer_move(ARROW_INSET, ARROW_Y, 4));
+        assert!(!saver.pointer_move(ARROW_INSET + 1.0, ARROW_Y, 5));
+        assert!(!saver.redraw_due(5 + POINTER_IDLE_MS - 1));
+        assert!(saver.redraw_due(5 + POINTER_IDLE_MS));
+        assert!(!saver.redraw_due(6 + POINTER_IDLE_MS));
+        assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 6 + POINTER_IDLE_MS), Key::Ok);
+    }
+
+    #[test]
+    fn pointer_arrows_follow_the_available_photo_history() {
+        let mut saver = saver_with_photo();
+        let right = DESIGN_W - ARROW_INSET;
+        assert!(!saver.pointer_move(ARROW_INSET, ARROW_Y, 10));
+        assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 10), Key::Ok);
+        saver.incoming.tex = 2;
+        saver.swap_at = 12;
+        assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 11), Key::Ok);
+        assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 12), Key::Left);
+        saver.ahead.tex = 3;
+        assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 13), Key::Ok);
+        assert_eq!(saver.pointer_key(right, ARROW_Y, 13), Key::Right);
+        assert!(saver.pointer_leave());
+        assert_eq!(saver.pointer_key(right, ARROW_Y, 13), Key::Ok);
+    }
 
     #[test]
     fn a_photo_grows_by_a_few_percent_a_minute_and_stops_at_a_tenth() {

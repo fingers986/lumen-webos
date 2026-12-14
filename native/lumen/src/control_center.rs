@@ -282,8 +282,8 @@ impl Place {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PointerTarget {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerTarget {
     Cell(usize, usize),
     Menu(usize),
     Input(usize),
@@ -403,8 +403,17 @@ impl ControlCenter {
         }
     }
 
-    pub fn pointer_target(&self, x: f32, y: f32) -> bool {
-        !self.closing && self.pointer_hits.at(x, y).is_some()
+    pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<PointerTarget> {
+        if self.closing {
+            return None;
+        }
+        let at = self.pointer_hits.at(x, y)?;
+        match at {
+            PointerTarget::Cell(..) if self.menu.is_none() => Some(at),
+            PointerTarget::Menu(_) if self.menu.as_ref().is_some_and(|m| m.ends_at.is_none()) => Some(at),
+            PointerTarget::Input(_) => Some(at),
+            _ => None,
+        }
     }
 
     pub fn point(&mut self, x: f32, y: f32, now: u32) -> bool {
@@ -1171,7 +1180,7 @@ mod tests {
         panel.pointer_hits.add(PointerTarget::Cell(1, 2), [10.0, 10.0, 20.0, 20.0], None);
         assert!(panel.point(20.0, 20.0, 100));
         assert_eq!((panel.row, panel.x), (1, 2));
-        assert!(!panel.pointer_target(20.0, 80.0));
+        assert!(panel.pointer_hit(20.0, 80.0).is_none());
         assert!(!panel.point(20.0, 80.0, 101));
         assert_eq!((panel.row, panel.x), (1, 2));
     }
