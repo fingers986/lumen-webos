@@ -1,107 +1,86 @@
-name: Lumen test IPK
+name: Lumen full test IPK bundle
 on:
   push:
     branches: ['build/lumen-ipk-e4be39d']
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
+  package:
+    name: Package and verify four test IPKs
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 10
     env:
-      SDK_RELEASE: 2026.08-webos
-      WEBOS_SDK: /home/runner/toolchains/arm-webos-linux-gnueabi_sdk-buildroot
-      LUMEN_PRIVATE: '0'
-      LUMEN_DEV: '0'
-      LUMEN_BUILD_DIR: ${{ github.workspace }}/test-ipks
-      SOURCE_SHA: e4be39d2a7012ccd99ed9c24e9d94ba03f463893
-      SOURCE_BASE: 08fe2ad4d05cf9d88cdffc1eb19d01f5f9ab0a91
-      SOURCE_TREE: 82c4d455eb0a2f06a3500f353b06a52dca8d511e
+      LUMEN_BUILD_DIR: ${{ runner.temp }}/lumen-ipks
+      LUMEN_SOURCE_TREE: 82c4d455eb0a2f06a3500f353b06a52dca8d511e
+      ORIGINAL_BUILD_SHA: e4be39d2a7012ccd99ed9c24e9d94ba03f463893
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: 2b1959e1c4115eb217b58198a56df8cf9ba73616
           persist-credentials: false
-      - name: Materialize and verify exact Lumen test source
+      - name: Verify the exact app source and shortcut behavior
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/lumen-build-source" "$SOURCE_BASE"
-          cd "$RUNNER_TEMP/lumen-build-source"
-          gzip -dc "$GITHUB_WORKSPACE/.github/lumen-test-e4be39d.patch.gz" | git apply --index --binary -
-          test "$(git write-tree)" = "$SOURCE_TREE"
-          printf "Verified source %s on tree %s\n" "$SOURCE_SHA" "$SOURCE_TREE"
-          python3 tools/test/test_wake_follow.py
+          test "$(git rev-parse HEAD^{tree})" = "$LUMEN_SOURCE_TREE"
           python3 tools/test/test_mahta_keys.py
+          node tools/mahta-shortcuts/relay.test.mjs
+      - name: Retrieve the existing verified ARM packages
+        uses: actions/download-artifact@v4
+        with:
+          name: lumen-3.2.0-e4be39d-arm
+          run-id: 49311374476
+          github-token: ${{ github.token }}
+          path: ${{ env.LUMEN_BUILD_DIR }}
+      - name: Verify the two ARM packages before reusing them
+        run: |
+          set -euo pipefail
+          cd "$LUMEN_BUILD_DIR"
+          test "$(cat SOURCE_COMMIT.txt)" = "$ORIGINAL_BUILD_SHA"
+          sha256sum --check SHA256SUMS.txt
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: app/package-lock.json
-      - name: webOS SDK cache
-        id: sdk
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.WEBOS_SDK }}
-          key: webos-sdk-${{ env.SDK_RELEASE }}
-      - name: Download pinned webOS SDK
-        if: steps.sdk.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p "$(dirname "$WEBOS_SDK")"
-          curl --retry 3 -fsSL "https://github.com/openlgtv/buildroot-nc4/releases/download/$SDK_RELEASE/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz" | tar -xz -C "$(dirname "$WEBOS_SDK")"
-          "$WEBOS_SDK/relocate-sdk.sh"
-      - name: Match the Overlay version to Native, as the release workflow does
-        run: |
-          cd "$RUNNER_TEMP/lumen-build-source"
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          directory = Path('native/lumen')
-          version = json.loads((directory / 'appinfo.json').read_text())['version']
-          p = directory / 'appinfo-overlay.json'
-          overlay = json.loads(p.read_text())
-          overlay['version'] = version
-          p.write_text(json.dumps(overlay, indent=2) + '\n')
-          PY
-      - name: ARM build and packaging
-        id: pack
-        run: |
-          cd "$RUNNER_TEMP/lumen-build-source"
-          node tools/mahta-shortcuts/relay.test.mjs
-          sh tools/build_native.sh
-      - name: Check package IDs, architecture and assets
+      - name: Package the optional Settings and Home shortcuts
         run: |
           set -euo pipefail
+          npm ci --prefix app --no-audit --no-fund
+          sh tools/build_mahta_shortcuts.sh
+      - name: Verify both shortcut IPKs and bundle all four
+        run: |
+          set -euo pipefail
+          cp docs/mahta-shortcuts.md "$LUMEN_BUILD_DIR/MAHTA-SETUP.md"
           cd "$LUMEN_BUILD_DIR"
-          files=(com.samrenfrew.lumen.native_3.2.0_arm.ipk com.samrenfrew.lumen.native.overlay_3.2.0_arm.ipk)
-          sha256sum "${files[@]}" | tee SHA256SUMS.txt
-          printf '%s\n' "$SOURCE_SHA" > SOURCE_COMMIT.txt
-          for ipk in "${files[@]}"; do
-            app="${ipk%_3.2.0_arm.ipk}"
-            unpack="$(mktemp -d)"
-            ar p "$ipk" data.tar.gz | tar -xz -C "$unpack"
-            dir="$unpack/usr/palm/applications/$app"
-            printf 'Contents for %s\n' "$app"
-            find "$dir" -type f | grep -E 'catalog.tsv|chromium|appinfo.json|/lumen(-overlay)?$' || true
-            python3 - "$dir" "$app" <<'PY'
-          import json, os, sys
+          for key in settings home; do
+            id="com.fingers986.lumen.shortcut.$key"
+            pack="${id}_3.2.0_all.ipk"
+            dir=$(mktemp -d)
+            ar p "$pack" data.tar.gz | tar -xz -C "$dir"
+            python3 - "$key" "$dir/usr/palm/applications/$id" <<'PY'
+          import json, sys
           from pathlib import Path
-          d, app = Path(sys.argv[1]), sys.argv[2]
-          info = json.loads((d / 'appinfo.json').read_text())
-          assert (info['id'], info['version']) == (app, '3.2.0'), info
-          f = (d / info['main']).read_bytes()
-          assert f[:6] == bytes.fromhex('7f454c460101') and int.from_bytes(f[18:20], 'little') == 40, 'Expected ARMv7 ELF32'
-          asset = 'chromium-browser-chrome-dark.png'
-          source_png = (Path(os.environ['RUNNER_TEMP']) / 'lumen-build-source/app/public/icons/apps') / asset
-          cat = (d / 'assets/catalog.tsv').read_text()
-          assert asset in cat, 'Chromium catalogue entry missing in package'
-          assert (d / 'icons/apps' / asset).read_bytes() == source_png.read_bytes(), 'Chromium PNG differs from source'
-          print(f"Verified {app} {info['version']}: ARMv7 ELF32, Chromium mapping and exact PNG")
+          key, directory = sys.argv[1:]
+          d = Path(directory)
+          a = json.loads((d / "appinfo.json").read_text())
+          assert (a["id"], a["version"], a["type"], a["visible"]) == (
+              f"com.fingers986.lumen.shortcut.{key}", "3.2.0", "web", False
+          ), a
+          assert (d / "route.js").read_text().strip() == f"window.LUMEN_SHORTCUT = '{key}';"
+          assert (d / "relay.js").stat().st_size > 0
+          print(f"Verified {a['id']} {a['version']}")
           PY
           done
-      - uses: actions/upload-artifact@v4
-        if: success()
+          test "$(find . -maxdepth 1 -name '*.ipk' | wc -l)" -eq 4
+          sha256sum --check SHA256SUMS.txt
+          sha256sum -- *.ipk > SHA256SUMS.txt
+          printf '%s\n' "$LUMEN_SOURCE_TREE" > SOURCE_TREE.txt
+          printf '%s\n' 2b1959e1c4115eb217b58198a56df8cf9ba73616 > FIX_COMMIT.txt
+      - name: Upload all four verified packages
+        uses: actions/upload-artifact@v4
         with:
-          name: lumen-3.2.0-e4be39d-arm
-          path: test-ipks/
+          name: lumen-3.2.0-full-test-with-mahta
+          path: ${{ env.LUMEN_BUILD_DIR }}/
           if-no-files-found: error
           retention-days: 14
