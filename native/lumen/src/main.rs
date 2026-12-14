@@ -200,6 +200,14 @@ fn home_idle_left(since: &mut Option<u32>, eligible: bool, now: u32) -> Option<u
     Some(HOME_DOCK_IDLE_MS.saturating_sub(now.wrapping_sub(*since.get_or_insert(now))))
 }
 
+fn shortcut_input_id<'a>(configured: &'a [String], known: Option<&[inputs::Input]>) -> Option<&'a str> {
+    let [id] = configured else { return None };
+    if id.is_empty() || !known.is_none_or(|inputs| inputs.iter().any(|input| input.app_id == *id)) {
+        return None;
+    }
+    Some(id.as_str())
+}
+
 fn append_installed_apps(before: &[apps::App], after: &[apps::App], settings: &Settings) -> Option<Vec<String>> {
     // No previous roster on a first run: let Home choose its normal initial order.
     if before.is_empty() {
@@ -677,7 +685,13 @@ impl App {
             Action::Guide => self.open_guide(self.settings.guide_full),
             Action::Channel(id) => self.watch(id),
             Action::Top("controls") => self.open_panel(control_center::Kind::Controls),
-            Action::Top("inputs") => self.open_panel(control_center::Kind::Inputs(self.settings.source_ids.clone())),
+            Action::Top("inputs") => {
+                if let Some(id) = shortcut_input_id(&self.settings.source_ids, inputs::last_read().as_deref()) {
+                    self.open(id.to_string());
+                } else {
+                    self.open_panel(control_center::Kind::Inputs(self.settings.source_ids.clone()));
+                }
+            }
             Action::Top("settings") => self.open_settings(),
             Action::Top(which) => {
                 note!("top: {}", which);
@@ -2251,6 +2265,19 @@ fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_shortcut_opens_only_an_explicit_single_available_source() {
+        let hdmi = "com.webos.app.hdmi1".to_string();
+        let other = "com.webos.app.hdmi2".to_string();
+        let available = [inputs::Input { app_id: hdmi.clone(), label: "HDMI 1".into(), icon: "hdmi.png".into() }];
+        let selected = [hdmi.clone()];
+        assert_eq!(shortcut_input_id(&selected, None), Some(hdmi.as_str()));
+        assert_eq!(shortcut_input_id(&selected, Some(&available)), Some(hdmi.as_str()));
+        assert_eq!(shortcut_input_id(&[other.clone()], Some(&available)), None);
+        assert_eq!(shortcut_input_id(&[], Some(&available)), None);
+        assert_eq!(shortcut_input_id(&[hdmi, other], Some(&available)), None);
+    }
 
     #[test]
     fn home_order_preview_preserves_hidden_slots_and_only_ok_can_produce_a_save() {
