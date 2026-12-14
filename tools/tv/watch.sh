@@ -257,7 +257,14 @@ def script(path):
     return {'action': 'exec', 'command': 'sh ' + path}
 
 if gear:
-    want['139'] = script(gear)
+    gear_binding = script(gear)
+    previous_gear = binds.get('139')
+    # Lumen owns the short action here, not the user's Mahta hold command.
+    if isinstance(previous_gear, dict) and previous_gear.get('action') == 'exec':
+        hold = previous_gear.get('hold_command')
+        if isinstance(hold, str) and hold.strip():
+            gear_binding['hold_command'] = hold
+    want['139'] = gear_binding
 elif want.get('139') == script(gear_script):
     want.pop('139', None)
 if lumen and homekey:
