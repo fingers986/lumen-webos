@@ -21,7 +21,7 @@ const TILE_H: f32 = 144.0;
 const TILE_GAP: f32 = 46.0;
 const TILE_RADIUS: f32 = 34.0;
 const ROWS_EDGE: f32 = 125.0;
-const BAR_TILES_TOP: f32 = 846.0;
+const BAR_TILES_TOP: f32 = BAR_TOP + (BAR_H - TILE_H) / 2.0;
 const FIRST_GRID_TOP: f32 = 1060.0;
 const GRID_ROW_STEP: f32 = 257.0;
 const GRID_TOP: f32 = 76.0;
@@ -32,21 +32,14 @@ const GRID_BOTTOM_ROOM: f32 = 30.0;
 const BAR_X: f32 = 85.0;
 const BAR_ABOVE_TILES: f32 = 40.0;
 const BAR_W: f32 = 1750.0;
-const BAR_BASE_H: f32 = 224.0;
-// Keep the old focused tile's centre and the Dock's bottom edge. The
-// extra height gives the resting tile the same new centre, so hover and
-// D-pad can scale the Dock tile without translating it toward the title.
-const BAR_TILE_RAISE: f32 = LEGACY_BAR_FOCUS_RISE * LIFT_BAR;
-// Extend upward by twice the row translation so the glass and tile
-// share a vertical centre while the bottom and title keep their positions.
-const BAR_HEIGHT_ADD: f32 = 2.0 * BAR_TILE_RAISE;
-const BAR_TOP: f32 = BAR_TILES_TOP - BAR_ABOVE_TILES - BAR_HEIGHT_ADD;
-const BAR_H: f32 = BAR_BASE_H + BAR_HEIGHT_ADD;
+// Original Dock bounds. Place the resting tile using the glass midpoint
+// so focus zoom can grow evenly without changing the Dock size.
+const BAR_TOP: f32 = 806.0;
+const BAR_H: f32 = 224.0;
 const BAR_RADIUS: f32 = 74.0;
 const GRID_DROP: f32 = 40.0;
 const LIFT_BAR: f32 = 1.12;
 const LIFT_GRID: f32 = 1.14;
-const LEGACY_BAR_FOCUS_RISE: f32 = 7.5;
 const LIFT_MOVING: f32 = 1.06;
 const MOVING_RISE: f32 = 10.0;
 const WOBBLE_MS: f32 = 260.0;
@@ -73,7 +66,6 @@ const DATE_BASELINE: f32 = 175.0;
 const WEATHER_BASELINE: f32 = 211.0;
 const WEATHER_ICON_TOP: f32 = 185.0;
 const MONOGRAM_PX: i32 = 92;
-const BAR_LABEL_BELOW: f32 = 169.0;
 const GRID_LABEL_BELOW: f32 = 191.5;
 const GRID_LABEL_RISE: f32 = 4.5;
 pub const PILL: f32 = 58.0;
@@ -534,13 +526,9 @@ pub fn row_top(row: usize) -> f32 {
     }
 }
 
-fn tile_row_top(row: usize) -> f32 {
-    row_top(row) - if row == 0 { BAR_TILE_RAISE } else { 0.0 }
-}
-
 fn open_dot_row_y(row: usize) -> f32 {
     if row == 0 {
-        (BAR_TOP + tile_row_top(0)) / 2.0
+        (BAR_TOP + row_top(0)) / 2.0
     } else {
         row_top(row) - BAR_ABOVE_TILES / 2.0
     }
@@ -1267,7 +1255,7 @@ impl Home {
         let anchor = (!from_folder).then(|| {
             let (row, col) = self.place_of(self.focus);
             let shift = self.shift_for(row, self.shift.to_value());
-            let top = tile_row_top(row) - shift + if row > 0 { GRID_DROP } else { 0.0 } - MOVING_RISE;
+            let top = row_top(row) - shift + if row > 0 { GRID_DROP } else { 0.0 } - MOVING_RISE;
             (tile_centre(col), top - TILE_H * (LIFT_MOVING - 1.0) / 2.0, top + TILE_H * (1.0 + (LIFT_MOVING - 1.0) / 2.0))
         });
         self.menu = Menu { pointer_app: None, from_folder, folders: false, confirm: false, index: 0, anchor };
@@ -2137,7 +2125,7 @@ impl Home {
         let (row, col) = self.place_of(at);
         let f = self.tile_focus(at, now);
         let left = tile_left(col) + self.pull_x(row, now);
-        let top = tile_row_top(row) + self.row_offset(row, now);
+        let top = row_top(row) + self.row_offset(row, now);
         let lifting = self.moving.as_ref().is_some_and(|id| *id == self.tiles[at].app.id);
         let scale = if lifting { LIFT_MOVING } else { 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * f };
         let rise = if lifting { MOVING_RISE } else { 0.0 };
@@ -2168,7 +2156,7 @@ impl Home {
         let lifting = self.moving.as_ref().is_some_and(|id| *id == tile.app.id);
         let tilt = if !lifting && matches!(self.zone, Zone::Rows | Zone::Top) { self.tile_tilt_uniform(at, now) } else { None };
         if f <= 0.0 && !lifting && tilt.is_none() && tile.motion.resting(now) {
-            let top = tile_row_top(row) + self.row_offset(row, now);
+            let top = row_top(row) + self.row_offset(row, now);
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
             return d.picture(resting, tile_left(col) + self.pull_x(row, now) - TILE_MARGIN, top - TILE_MARGIN, rw, rh, 1.0);
         }
@@ -2261,8 +2249,8 @@ impl Home {
         }
     }
 
-    fn draw_labels(&mut self, d: &mut Draw, row: usize, now: u32) {
-        if self.hide_names {
+    fn draw_grid_labels(&mut self, d: &mut Draw, row: usize, now: u32) {
+        if row == 0 || self.hide_names {
             return;
         }
         for at in 0..self.tiles.len() {
@@ -2275,7 +2263,7 @@ impl Home {
             }
             let (row, col) = self.place_of(at);
             let top = row_top(row) + self.row_offset(row, now);
-            let baseline = top + if row == 0 { BAR_LABEL_BELOW } else { GRID_LABEL_BELOW - GRID_LABEL_RISE * f };
+            let baseline = top + GRID_LABEL_BELOW - GRID_LABEL_RISE * f;
             let title = self.tiles[at].app.title.clone();
             if let Some(text) = d.text(&title, &TILE_LABEL) {
                 text.draw(d, tile_centre(col) + self.pull_x(row, now) - text.advance / 2.0, baseline, f);
@@ -2513,7 +2501,7 @@ impl Home {
     fn folder_tile_centre(&self, name: &str, now: u32) -> (f32, f32) {
         let at = self.tiles.iter().position(|t| t.app.inside.is_some() && t.app.title == name).unwrap_or(self.focus);
         let (row, col) = self.place_of(at);
-        (tile_centre(col), tile_row_top(row) + self.row_offset(row, now) + TILE_H / 2.0)
+        (tile_centre(col), row_top(row) + self.row_offset(row, now) + TILE_H / 2.0)
     }
 
     fn draw_folder(&mut self, d: &mut Draw, now: u32) {
@@ -2657,7 +2645,7 @@ impl Home {
         let mut pictures: Vec<Option<(Tex, Tex)>> = Vec::with_capacity(self.tiles.len());
         for at in 0..self.tiles.len() {
             let row = self.place_of(at).0;
-            let top = tile_row_top(row) + self.row_offset(row, now);
+            let top = row_top(row) + self.row_offset(row, now);
             // The next row's shadow must not peek in if its tile is outside the grid view.
             let seen = idle < 1.0 && top < DESIGN_H && top + TILE_H + 80.0 >= 0.0;
             pictures.push(if seen {
@@ -2738,7 +2726,7 @@ impl Home {
             }
             if !in_lab {
                 self.draw_open_dots(d, row, now);
-                self.draw_labels(d, row, now);
+                self.draw_grid_labels(d, row, now);
             }
         }
 
@@ -2791,7 +2779,6 @@ impl Home {
             self.draw_tile(d, at, resting, icon, now);
         }
         self.draw_open_dots(d, 0, now);
-        self.draw_labels(d, 0, now);
     }
 
     pub fn set_live(&mut self, d: &mut Draw, shown: Vec<LiveShown>, now: u32) {
@@ -3324,30 +3311,26 @@ mod tests {
     #[test]
     fn dock_open_indicator_is_centred_in_the_gap_above_the_resting_tile() {
         let dot = open_dot_row_y(0);
-        assert!(((dot - BAR_TOP) - (tile_row_top(0) - dot)).abs() < 0.001);
+        assert!(((dot - BAR_TOP) - (row_top(0) - dot)).abs() < 0.001);
         assert_eq!(open_dot_row_y(1), row_top(1) - BAR_ABOVE_TILES / 2.0);
     }
 
     #[test]
-    fn dock_expands_upward_and_zoom_keeps_its_clearance_without_shifting_the_tile_centre() {
-        let old_bar_bottom = BAR_TILES_TOP - BAR_ABOVE_TILES + BAR_BASE_H;
-        let old_focused_bottom = BAR_TILES_TOP + TILE_H * (1.0 + LIFT_BAR) / 2.0 - LEGACY_BAR_FOCUS_RISE * LIFT_BAR;
+    fn original_dock_bounds_keep_tiles_centered_through_zoom() {
         for overlay in [false, true] {
             let mut home = hover_home(overlay, 0);
-            let bottom = home.dock_bar_y(0) + BAR_H;
-            assert!((bottom - old_bar_bottom).abs() < 0.001);
             let top = home.dock_bar_y(0);
+            assert_eq!(top, 806.0);
+            assert_eq!(top + BAR_H, 1030.0);
             let anchor = tile_left(0) + TILE_W / 2.0;
-            let base_y = tile_row_top(0) + TILE_H / 2.0;
-            for scale in [0.0, 0.5, 1.0] {
+            let base_y = top + BAR_H / 2.0;
+            for scale in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 home.tiles[0].motion.lift.set(scale);
                 let (x, y, w, h, _) = home.tile_box(0, 0);
                 assert!((y + h / 2.0 - base_y).abs() < 0.001);
                 assert!((x + w / 2.0 - anchor).abs() < 0.001);
-                assert!(((y - top) - (bottom - (y + h))).abs() < 0.001);
-                if scale == 1.0 {
-                    assert!(((bottom - (y + h)) - (old_bar_bottom - old_focused_bottom)).abs() < 0.001);
-                }
+                assert!(((y - top) - (top + BAR_H - (y + h))).abs() < 0.001);
+                assert!(y >= top && y + h <= top + BAR_H);
             }
         }
     }
@@ -3357,7 +3340,6 @@ mod tests {
         let mut grid = hover_home(false, 6);
         let (row, col) = grid.place_of(6);
         let base_y = row_top(row) + grid.row_offset(row, 0) + TILE_H / 2.0;
-        assert_eq!(tile_row_top(row), row_top(row));
         for focus in [0.0, 0.5, 1.0] {
             grid.tiles[6].motion.lift.set(focus);
             let (x, y, w, h, _) = grid.tile_box(6, 0);
@@ -3402,9 +3384,9 @@ mod tests {
     #[test]
     fn wallpaper_matches_the_open_grid_dock_gap_and_hides_the_first_app_row() {
         let mut home = hover_home(false, 0);
-        let dock_gap = |home: &Home, now| tile_row_top(1) + home.row_offset(1, now) - tile_row_top(0) - home.row_offset(0, now);
+        let dock_gap = |home: &Home, now| row_top(1) + home.row_offset(1, now) - row_top(0) - home.row_offset(0, now);
         let closed_gap = dock_gap(&home, 0);
-        assert!((closed_gap - (FIRST_GRID_TOP - tile_row_top(0) + GRID_DROP)).abs() < 0.001);
+        assert!((closed_gap - (FIRST_GRID_TOP - row_top(0) + GRID_DROP)).abs() < 0.001);
         assert_eq!(home.row_offset(0, 0), 0.0);
         assert!(row_top(1) + home.row_offset(1, 0) >= DESIGN_H);
         assert_eq!(home.row_offset(1, 0), home.row_offset(2, 0));
