@@ -2583,7 +2583,6 @@ impl Home {
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
         self.pointer_areas.clear();
         d.pictures.next_frame();
-        let shift = self.shift.at(now);
         let idle = self.idle_wallpaper.at(now);
         let veiled = self.veil_fade.at(now) * (1.0 - idle);
         let asleep = self.sleep.at(now);
