@@ -258,7 +258,6 @@ void main() {
   face = mix(face, vec4(1.0), lift * u_focus);
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
-  face = mix(face, vec4(1.0), edge * (0.55 * max(-n.y, 0.0) + 0.28 * max(-n.x, 0.0)));
   face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.18 * edge * max(n.y, 0.0));
   // Keep the outer shadow outside the face, even when the face is translucent.
   gl_FragColor = face * a + vec4(0.0, 0.0, 0.0, (1.0 - a) * shadow);
