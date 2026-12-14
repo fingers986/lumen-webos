@@ -32,8 +32,11 @@ const FADE: f32 = 40.0;
 const VALUE_MAX: f32 = 380.0;
 const SIDE_W: f32 = 640.0;
 const CARD: f32 = 480.0;
+const CARD_TOP: f32 = 210.0;
 const DESCRIPTION_W: f32 = 540.0;
 const DESCRIPTION_LINE: f32 = 26.0 * 1.45;
+const DESCRIPTION_TOP: f32 = CARD_TOP + CARD + 40.0;
+const DESCRIPTION_BOTTOM: f32 = VIEW_TOP + VIEW_H;
 const LIFT_PRESS: f32 = 1.03;
 const LIFT_PILL: f32 = 1.08;
 const FOCUS_SHADOW: (f32, f32, f32) = (14.0, 28.0, 0.30);
@@ -434,6 +437,10 @@ fn grid_offset(count: usize, selected: usize, offset: f32, (columns, step, gap, 
     } else {
         offset
     }
+}
+
+fn description_line_height(lines: usize) -> f32 {
+    DESCRIPTION_LINE.min((DESCRIPTION_BOTTOM - DESCRIPTION_TOP) / lines.max(1) as f32)
 }
 
 fn faded_share(top: f32, bottom: f32, view_bottom: f32) -> f32 {
@@ -1556,18 +1563,20 @@ impl SettingsScreen {
             t.draw(d, DESIGN_W / 2.0 - t.advance / 2.0 + dx, baseline(56.0, 72.0, 56.0), 0.62 * alpha);
         }
         let lines = if description.is_empty() { Vec::new() } else { self.wrap(d, description, &DESCRIPTION, DESCRIPTION_W, 12) };
-        let text_h = (lines.len() as f32 * DESCRIPTION_LINE).max(140.0);
-        let top = (DESIGN_H - (CARD + 40.0 + text_h)) / 2.0;
+        // Keep the icon plate anchored while focus changes the description.
+        let line_h = description_line_height(lines.len());
+        let scale = line_h / DESCRIPTION_LINE;
         let left = ROWS_EDGE + (SIDE_W - CARD) / 2.0 + dx;
         let card = Self::shape(d, "set:card", CARD, CARD, 110.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 0.22], rim: 0.0, shadow: None });
-        d.picture(card, left, top, CARD, CARD, alpha);
+        d.picture(card, left, CARD_TOP, CARD, CARD, alpha);
         let size = (CARD * 0.4) as i32;
         let icon = d.glyph(glyph, size, 1.4);
-        d.inked_picture(icon, left + CARD * 0.3, top + CARD * 0.3, size as f32, size as f32, [15.0 / 255.0, 18.0 / 255.0, 28.0 / 255.0, 0.75 * alpha]);
+        d.inked_picture(icon, left + CARD * 0.3, CARD_TOP + CARD * 0.3, size as f32, size as f32, [15.0 / 255.0, 18.0 / 255.0, 28.0 / 255.0, 0.75 * alpha]);
         let centre = ROWS_EDGE + SIDE_W / 2.0 + dx;
         for (i, line) in lines.iter().enumerate() {
             if let Some(t) = d.text(line, &DESCRIPTION) {
-                t.draw(d, centre - t.advance / 2.0, baseline(top + CARD + 40.0 + i as f32 * DESCRIPTION_LINE, DESCRIPTION_LINE, 26.0), 0.62 * alpha);
+                let y = baseline(DESCRIPTION_TOP + i as f32 * line_h, line_h, DESCRIPTION.px as f32 * scale);
+                t.draw_scaled(d, centre - t.advance * scale / 2.0, y, scale, 0.62 * alpha);
             }
         }
     }
@@ -2085,6 +2094,15 @@ mod tests {
             assert!(screen.accepts_key(key, KeySource::Dpad));
         }
         assert!(screen.accepts_key(Key::Back, KeySource::Dpad));
+    }
+
+    #[test]
+    fn descriptions_fit_below_the_fixed_settings_icon() {
+        assert_eq!(description_line_height(0), DESCRIPTION_LINE);
+        assert_eq!(description_line_height(1), DESCRIPTION_LINE);
+        assert_eq!(description_line_height(4), DESCRIPTION_LINE);
+        assert!(description_line_height(12) < DESCRIPTION_LINE);
+        assert!((DESCRIPTION_TOP + 12.0 * description_line_height(12) - DESCRIPTION_BOTTOM).abs() < 0.01);
     }
 
     #[test]
