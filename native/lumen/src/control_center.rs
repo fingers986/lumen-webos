@@ -318,6 +318,10 @@ impl CaptionFade {
             // Captions share one baseline. Fade out before drawing a different word.
             self.opacity.go(0.0, ms * 0.5, &EASE, now);
         }
+        self.visible(now)
+    }
+
+    fn visible(&self, now: u32) -> Option<(&'static str, f32)> {
         self.current.map(|(_, text)| (text, self.opacity.at(now).clamp(0.0, 1.0)))
     }
 }
@@ -862,7 +866,14 @@ impl ControlCenter {
         self.look = look.clone();
         self.closing = true;
         let l = &self.look;
-        self.ink.to(0.0, 110.0, 0.0, now);
+        if self.kind == Kind::Controls {
+            // Keep the current ink strength. The shared panel fade already
+            // fades both the content and the glass on close.
+            self.ink.set(self.ink.at(now));
+            self.focus_caption.opacity.set(self.focus_caption.opacity.at(now));
+        } else {
+            self.ink.to(0.0, 110.0, 0.0, now);
+        }
         let n = self.rows_in.len();
         for (r, s) in self.rows_in.iter_mut().enumerate() {
             s.to_after((n - 1 - r) as f32 * l.cc_row_stagger_ms * 0.5 + 40.0, 0.0, l.cc_close_ms, l.cc_close_bounce, now);
@@ -985,6 +996,10 @@ impl ControlCenter {
     }
 
     fn animated_caption(&mut self, values: &Controls, now: u32) -> Option<(&'static str, f32)> {
+        if self.closing {
+            // Don't replace or fade out the caption separately once the panel is leaving.
+            return self.focus_caption.visible(now);
+        }
         self.focus_caption.sample(self.caption(values), self.look.fade_ms, now)
     }
 
@@ -1345,6 +1360,35 @@ mod tests {
         assert!(place.sy < place.sx, "it pinches top to bottom first");
         assert!(!panel.closed(half));
         assert!(panel.closed(1000 + (look.cc_close_ms * 0.55 + 1500.0) as u32));
+    }
+
+    #[test]
+    fn control_labels_keep_their_visible_opacity_and_fade_with_the_closing_panel() {
+        let look = Look::defaults();
+        let values = tvcontrols::values();
+        for grid in [GRID, QUICK_GRID] {
+            let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
+            panel.grid = grid;
+            // Close while the caption is still fading in. It must not brighten
+            // or disappear independently as focus leaves the panel.
+            panel.focus_caption.sample(Some((Cell::Art, "Screensaver")), 220.0, 1000);
+            let close_at = 1060;
+            let (caption, opacity) = panel.focus_caption.visible(close_at).unwrap();
+            assert_eq!(caption, "Screensaver");
+            assert!(opacity > 0.0 && opacity < 1.0);
+            panel.ink.set(0.7);
+            panel.close(close_at, &look);
+            let before_fade = close_at + 150;
+            assert_eq!(panel.shown.at(before_fade), 1.0);
+            assert_eq!(panel.ink.at(before_fade), 0.7);
+            assert_eq!(panel.animated_caption(&values, before_fade), Some((caption, opacity)));
+
+            let during = close_at + (look.cc_close_ms * 0.55) as u32 + 75;
+            assert!(panel.shown.at(during) > 0.0 && panel.shown.at(during) < 1.0);
+            assert_eq!(panel.ink.at(during), 0.7);
+            assert_eq!(panel.animated_caption(&values, during), Some((caption, opacity)));
+            assert!(panel.closed(close_at + 1600));
+        }
     }
 
     #[test]
