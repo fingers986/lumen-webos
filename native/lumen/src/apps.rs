@@ -153,6 +153,23 @@ mod tests {
     }
 
     #[test]
+    fn the_stable_plxnative_tile_is_not_the_official_plex_tile() {
+        let known = catalogue(include_str!("../assets/catalog.tsv"));
+        let apps = listed(&json!({"launchPoints": [
+            {"id": "com.beb.plxnative", "title": "PlxNative", "largeIcon": "/plxnative/largeIcon.png"},
+            {"id": "cdp-30", "title": "Plex", "largeIcon": "/plex/largeIcon.png"},
+            {"id": "com.beb.plxnative.debug", "title": "PlxNative debug", "largeIcon": "/debug/largeIcon.png"},
+            {"id": "com.beb.plxnative.nightly", "title": "Plyn Nightly", "largeIcon": "/nightly/largeIcon.png"}
+        ]}), &known);
+        assert_eq!(apps[0].title, "PlxNative");
+        assert_eq!(apps[0].icon, Icon::Bundled("com.beb.plxnative.png".into()));
+        assert_eq!(apps[1].title, "Plex");
+        assert_eq!(apps[1].icon, Icon::Bundled("cdp-30.png".into()));
+        assert_eq!(apps[2].icon, Icon::OnTv("/debug/largeIcon.png".into()));
+        assert_eq!(apps[3].icon, Icon::OnTv("/nightly/largeIcon.png".into()));
+    }
+
+    #[test]
     fn an_unknown_app_loses_its_tagline_and_falls_back_to_its_small_icon() {
         let apps = listed(&json!({"launchPoints": [
             {"id": "spotify", "title": "Spotify - Music and Podcasts", "largeIcon": "", "icon": "/a/icon.png"},
