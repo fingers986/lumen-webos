@@ -27,6 +27,14 @@ vec2 rr_normal(vec2 p, vec2 half_size, float r) {
   vec2 n = (q.x > 0.0 && q.y > 0.0) ? normalize(q) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
   return n * vec2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
 }
+// A premultiplied matte coating over the live compositor layer, not a
+// screenshot or a backdrop blur. Shared by the two independent overlays.
+vec4 overlay_frost(vec2 uv, vec4 edge) {
+  float grad = clamp(dot(uv, vec2(0.28, 0.72)), 0.0, 1.0);
+  float opacity = mix(0.55, 0.48, grad);
+  vec3 tint = mix(vec3(0.23, 0.25, 0.28), vec3(0.10, 0.115, 0.14), grad);
+  return vec4(tint * opacity, opacity) * (1.0 - edge.a) + edge;
+}
 "#;
 
 pub const COPY_FRAGMENT: &str = r#"uniform sampler2D u_tex;
@@ -150,13 +158,16 @@ uniform float u_clear;
 vec4 glazed(vec3 col, vec2 q) {
   col = clamp(mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, u_tone.x) * u_tone.y, 0.0, 1.0) * (1.0 - u_tone.z);
   float a = 1.0;
-  if (u_clear > 0.0) { col = vec3(0.0); a = u_tone.z; }
   col = col * (1.0 - u_frost) + u_frost;
   a = a + (1.0 - a) * u_frost;
   vec4 g = texture2D(u_gloss, q);
   return vec4(col * (1.0 - g.a) + g.rgb, a * (1.0 - g.a) + g.a);
 }
-void main() { gl_FragColor = glazed(behind(v_uv + (u_mag.xy - v_px) * u_mag.z / vec2(1920.0, 1080.0)), (v_px - u_plate.xy) / u_plate.zw); }
+void main() {
+  vec2 q = (v_px - u_plate.xy) / u_plate.zw;
+  if (u_clear > 0.0) { gl_FragColor = overlay_frost(q, texture2D(u_gloss, q) * 0.48); return; }
+  gl_FragColor = glazed(behind(v_uv + (u_mag.xy - v_px) * u_mag.z / vec2(1920.0, 1080.0)), q);
+}
 "#;
 
 pub const BAR_RIM_FRAGMENT: &str = r#"uniform sampler2D u_glass;
@@ -186,7 +197,6 @@ uniform float u_clear;
 vec4 glazed(vec3 col, vec2 q) {
   col = clamp(mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, u_tone.x) * u_tone.y, 0.0, 1.0) * (1.0 - u_tone.z);
   float a = 1.0;
-  if (u_clear > 0.0) { col = vec3(0.0); a = u_tone.z; }
   col = col * (1.0 - u_frost) + u_frost;
   a = a + (1.0 - a) * u_frost;
   vec4 g = texture2D(u_gloss, q);
@@ -199,6 +209,11 @@ void main() {
   vec2 q = (v_px - u_plate.xy) / u_plate.zw;
   vec4 lens = texture2D(u_lens, q);
   if (lens.b <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, lens.a); return; }
+  if (u_clear > 0.0) {
+    vec4 c = overlay_frost(q, texture2D(u_gloss, q) * 0.48);
+    gl_FragColor = vec4(c.rgb * lens.b, c.a * lens.b + (1.0 - lens.b) * lens.a);
+    return;
+  }
   // Keep the lens profile everywhere, adding refraction only right
   // inside the contour. Finish and background sampling stay unchanged.
   vec2 half_bar = u_plate.zw * 0.5 - vec2(u_edge_bend.x);
@@ -302,6 +317,7 @@ uniform sampler2D u_prev_glass;
 uniform sampler2D u_home_veil;
 uniform sampler2D u_prev_home_veil;
 uniform float u_home_veil_mix;
+uniform float u_overlay_frost;
 uniform float u_wall_fade;
 uniform float u_shadow_strength;
 uniform vec4 u_box;
@@ -342,6 +358,13 @@ void main() {
   float shadow = u_shadow_strength * (1.0 - smoothstep(-10.0, 18.0, rr(p - vec2(0.0, 8.0), hs, r)));
   if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow * u_alpha); return; }
   vec2 n = rr_normal(p, hs, r);
+  if (u_overlay_frost > 0.0) {
+    float light_edge = 1.0 - smoothstep(0.0, 1.6, -d);
+    float line = light_edge * mix(0.12, 0.29, clamp(0.5 + 0.5 * dot(n, u_light.xy), 0.0, 1.0));
+    vec4 c = overlay_frost(p / max(hs * 2.0, vec2(1.0)) + 0.5, vec4(line));
+    gl_FragColor = vec4(c.rgb * a, c.a * a + (1.0 - c.a * a) * shadow) * u_alpha;
+    return;
+  }
   vec3 seen;
   if (u_bend.x == 0.0 && u_shape.y == 0.0) seen = glass_sample(v_uv);
   else {

@@ -345,7 +345,7 @@ const KEY_TILT_REBOUND_MS: u32 = 125;
 const KEY_TILT_SETTLE_MS: u32 = 100;
 const KEY_TILT_REBOUND: f32 = 0.30;
 const HOME_TILT_DEGREES: f32 = 10.0;
-const HOME_TILT_ORBIT_RADIUS: f32 = 8.0;
+const HOME_TILT_ORBIT_RADIUS: f32 = 3.0;
 const HOME_TILT_ORBIT_SWEEP: f32 = 1.22; // radians from centre to either end of the arc
 
 fn tilt_from_sines(sx: f32, sy: f32) -> Option<[f32; 4]> {
@@ -354,7 +354,7 @@ fn tilt_from_sines(sx: f32, sy: f32) -> Option<[f32; 4]> {
 }
 
 // Keep the projected tile rotated about its own moving centre. With either
-// axis alone, the centre traces an arc around a separate point, radius 8 px.
+// axis alone, the centre traces an arc around a separate point, radius 3 px.
 fn tile_orbit([_, _, sx, sy]: [f32; 4]) -> (f32, f32) {
     let limit = HOME_TILT_DEGREES.to_radians();
     let turn_x = (-sy.asin() / limit).clamp(-1.0, 1.0) * HOME_TILT_ORBIT_SWEEP;
@@ -3877,7 +3877,8 @@ mod tests {
     }
 
     #[test]
-    fn home_tile_centre_moves_on_a_separate_eight_pixel_arc() {
+    fn home_tile_centre_moves_on_a_separate_three_pixel_arc() {
+        assert_eq!(HOME_TILT_ORBIT_RADIUS, 3.0);
         for n in [-1.0_f32, -0.5, 0.5, 1.0] {
             let sine = (n * HOME_TILT_DEGREES).to_radians().sin();
             let (x, y) = tile_orbit(tilt_from_sines(0.0, sine).unwrap());
