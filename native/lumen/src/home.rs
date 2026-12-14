@@ -51,6 +51,7 @@ const LIFT_MOVING: f32 = 1.06;
 const MOVING_RISE: f32 = 10.0;
 const WOBBLE_MS: f32 = 260.0;
 const FREE_TILT_RETURN_MS: f32 = 160.0;
+const TILT_ENTER_MS: f32 = 100.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_BAR: [f32; 3] = [12.0, 22.0, 0.38];
 const SHADOW_GRID: [f32; 3] = [26.0, 40.0, 0.46];
@@ -342,6 +343,34 @@ enum TileHover {
     OutsideTile,
 }
 
+struct HoverTilt {
+    tile: usize,
+    target: [f32; 4],
+    from: [f32; 2],
+    enter: Anim,
+}
+
+impl HoverTilt {
+    fn new(tile: usize, target: [f32; 4], from: Option<[f32; 4]>, now: u32) -> Self {
+        let mut enter = Anim::still(0.0);
+        enter.go(1.0, TILT_ENTER_MS, &EASE_VEIL, now);
+        Self { tile, target, from: from.map_or([0.0; 2], |t| [t[2], t[3]]), enter }
+    }
+
+    fn at(&self, lift: f32, now: u32) -> Option<[f32; 4]> {
+        // Reverse of tilt return: let the first half of the lift remain flat,
+        // then ease toward the current pointer. The timer also softens
+        // entering a tile that D-pad already enlarged.
+        let p = (2.0 * lift - 1.0).clamp(0.0, 1.0);
+        let by = (p * p * (3.0 - 2.0 * p)).min(self.enter.at(now));
+        if by >= 1.0 { return Some(self.target) }
+        let sx = self.from[0] + (self.target[2] - self.from[0]) * by;
+        let sy = self.from[1] + (self.target[3] - self.from[1]) * by;
+        if sx.abs().max(sy.abs()) < 0.0001 { return None }
+        Some([(1.0 - sx * sx).sqrt(), (1.0 - sy * sy).sqrt(), sx, sy])
+    }
+}
+
 struct TiltReturn {
     tile: usize,
     tilt: [f32; 4],
@@ -387,7 +416,7 @@ impl TiltReturn {
 pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
-    pointer_tilt: Option<(usize, [f32; 4])>,
+    pointer_tilt: Option<HoverTilt>,
     returning_tilts: Vec<TiltReturn>,
     tile_hover: TileHover,
     pointer_areas: Vec<PointerArea>,
@@ -1638,22 +1667,36 @@ impl Home {
         if self.reduce_motion || self.lab.is_some() {
             return self.clear_pointer_tilt();
         }
-        self.returning_tilts.retain(|r| Some(r.tile) != hovered && r.at(now).is_some());
-        let previous = std::mem::replace(&mut self.pointer_tilt, next);
-        if let Some((at, tilt)) = previous.filter(|(at, _)| Some(*at) != hovered) {
-            let lift = self.tiles.get(at).map(|tile| tile.motion.lift);
-            self.returning_tilts.retain(|r| r.tile != at);
-            self.returning_tilts.push(TiltReturn::new(at, tilt, lift, now));
+        if let (Some(active), Some((at, rot))) = (self.pointer_tilt.as_mut(), next) {
+            if active.tile == at {
+                let changed = active.target != rot;
+                active.target = rot;
+                return changed; // motion within the tile must not restart the entrance
+            }
         }
-        previous != next
+        let resumed = next.and_then(|(at, _)| self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now)));
+        self.returning_tilts.retain(|r| Some(r.tile) != hovered && r.at(now).is_some());
+        let previous = self.pointer_tilt.take();
+        let changed = previous.is_some() || next.is_some();
+        if let Some(old) = previous.filter(|old| Some(old.tile) != hovered) {
+            let lift = self.tiles.get(old.tile).map(|tile| tile.motion.lift);
+            if let Some(tilt) = old.at(lift.map_or(0.0, |s| s.at(now)), now) {
+                self.returning_tilts.retain(|r| r.tile != old.tile);
+                self.returning_tilts.push(TiltReturn::new(old.tile, tilt, lift, now));
+            }
+        }
+        self.pointer_tilt = next.map(|(tile, target)| HoverTilt::new(tile, target, resumed, now));
+        changed
     }
 
     fn tile_tilt_uniform(&self, at: usize, now: u32) -> Option<[f32; 4]> {
         if self.reduce_motion {
             return None;
         }
-        self.pointer_tilt.filter(|(id, _)| *id == at).map(|(_, tilt)| tilt)
-            .or_else(|| self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now)))
+        if let Some(hover) = self.pointer_tilt.as_ref().filter(|hover| hover.tile == at) {
+            return hover.at(self.tiles.get(at).map_or(0.0, |tile| tile.motion.lift.at(now)), now);
+        }
+        self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now))
     }
 
     pub(crate) fn pointer_ok(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> Option<Action> {
@@ -1891,6 +1934,7 @@ impl Home {
             || self.folder_scroll.busy(now)
             || self.rows_at.iter().any(|a| a.busy(now))
             || self.tiles.iter().any(|t| t.motion.busy(now))
+            || self.pointer_tilt.as_ref().is_some_and(|hover| hover.enter.busy(now))
             || self.returning_tilts.iter().any(|r| r.at(now).is_some())
             || self.row_pull.busy(now)
             || self.live.iter().any(|l| l.tile.focus.busy(now))
@@ -3440,7 +3484,7 @@ mod tests {
     }
 
     #[test]
-    fn entering_another_tile_tilts_it_immediately_without_cutting_the_old_return() {
+    fn entering_another_tile_grows_before_tilting_without_cutting_the_old_return() {
         let look = crate::look::Look::defaults();
         let a = crate::pointer::tile_tilt(220.0, 15.0, [0.0, 0.0, TILE_W, TILE_H]);
         let b = crate::pointer::tile_tilt(15.0, 100.0, [0.0, 0.0, TILE_W, TILE_H]);
@@ -3451,13 +3495,39 @@ mod tests {
         home.update_tile_focus(&look, 100);
         assert!(home.update_pointer_tilt(Some(7), Some((7, b)), 100));
         assert_eq!(home.tile_tilt_uniform(6, 100), Some(a));
-        assert_eq!(home.tile_tilt_uniform(7, 100), Some(b));
+        assert!(home.tile_tilt_uniform(7, 100).is_none());
+        let mut saw_flat_growth = false;
+        let mut saw_gradual_tilt = false;
+        for now in 101..400 {
+            let lift = home.tiles[7].motion.lift.at(now);
+            let t = home.tile_tilt_uniform(7, now);
+            if lift > 0.05 && lift <= 0.5 {
+                saw_flat_growth = true;
+                assert!(t.is_none());
+            }
+            if let Some(tilt) = t {
+                saw_gradual_tilt |= tilt[3].abs() < b[3].abs();
+            }
+        }
+        assert!(saw_flat_growth && saw_gradual_tilt);
         assert_eq!(home.tile_tilt_uniform(7, 400), Some(b));
         assert!(home.tile_tilt_uniform(6, 400).is_none());
         home.focus_at_pointer(None);
         let last = home.focus;
         assert!(home.resume_tile_navigation(&Key::Ok), "first OK only brings the remembered tile back");
         assert_eq!(home.focus, last);
+    }
+
+    #[test]
+    fn hover_on_an_already_lifted_tile_eases_and_reentry_preserves_the_current_angle() {
+        let goal = [0.98, 0.98, 0.12, -0.14];
+        let hover = HoverTilt::new(0, goal, None, 50);
+        assert!(hover.at(1.0, 50).is_none());
+        let midway = hover.at(1.0, 90).unwrap();
+        assert!(midway[2] > 0.0 && midway[2] < goal[2]);
+        let reenter = HoverTilt::new(0, goal, Some(midway), 90);
+        assert_eq!(reenter.at(0.7, 90), Some(midway));
+        assert_eq!(reenter.at(1.0, 200), Some(goal));
     }
 
     #[test]
@@ -3634,7 +3704,7 @@ mod tests {
         }
         let mut dpad = app_home();
         let mut hover = app_home();
-        dpad.pointer_tilt = Some((0, [1.0, 1.0, 0.1, 0.1]));
+        dpad.pointer_tilt = Some(HoverTilt::new(0, [1.0, 1.0, 0.1, 0.1], None, 0));
         assert!(dpad.clear_pointer_tilt());
         assert!(dpad.pointer_tilt.is_none());
         assert_eq!(dpad.react(Key::Right), None);
