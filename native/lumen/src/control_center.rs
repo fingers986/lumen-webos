@@ -472,6 +472,10 @@ impl Drop for ControlCenter {
 }
 
 impl ControlCenter {
+    pub(crate) fn is_controls(&self) -> bool {
+        matches!(self.kind, Kind::Controls)
+    }
+
     pub fn new(kind: Kind, clock_format: &str, look: &Look, wait: f32, origin_x: f32, now: u32) -> ControlCenter {
         let mut panel = ControlCenter::fresh(kind, clock_format, look);
         panel.origin = (origin_x, crate::home::CC_LANDING_Y);

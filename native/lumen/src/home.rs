@@ -555,6 +555,7 @@ pub struct Home {
     reorder_visual: Option<ReorderVisual>,
     menu: Menu,
     menu_backdrop: Tex,
+    panel_grid_backdrop: Tex,
     folder: Option<(String, Vec<Tile>)>,
     folder_index: usize,
     folder_scroll: Anim,
@@ -832,6 +833,7 @@ impl Home {
             reorder_visual: None,
             menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
             menu_backdrop: Tex::default(),
+            panel_grid_backdrop: Tex::default(),
             folder: None,
             folder_index: 0,
             folder_scroll: Anim::still(0.0),
@@ -963,6 +965,22 @@ impl Home {
         self.blurs_made_with = strengths;
     }
 
+    fn panel_shows_app_grid(&self, now: u32) -> bool {
+        !self.dock && self.lab.is_none() && (self.viewport_lower() || self.drop.at(now) > 0.0)
+    }
+
+    pub(crate) fn panel_grid_scene(&mut self, d: &Draw, now: u32, controls: bool) -> Option<(Tex, [f32; 4])> {
+        if !controls || !self.panel_shows_app_grid(now) {
+            d.gfx.free(&mut self.panel_grid_backdrop);
+            return None;
+        }
+        // The right half covers the control rows, their opening path and menu
+        // glass with room for lens distortion. Copy from the Home framebuffer
+        // before the panel draws itself. This does not reach other webOS apps.
+        let uv = d.gfx.capture_screen(&mut self.panel_grid_backdrop, [DESIGN_W * 0.5, 0.0, DESIGN_W * 0.5, DESIGN_H])?;
+        Some((self.panel_grid_backdrop, uv))
+    }
+
     pub(crate) fn glass_home_veil_at(&self, now: u32) -> Option<(Tex, Tex, f32)> {
         let veiled = self.home_veil_at(now);
         if self.veil.tex == 0 || veiled <= 0.0 {
@@ -982,7 +1000,7 @@ impl Home {
     }
 
     pub fn backdrop_bytes(&self) -> usize {
-        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes() + self.menu_backdrop.bytes()
+        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes() + self.menu_backdrop.bytes() + self.panel_grid_backdrop.bytes()
     }
 
     pub fn look_changed(&mut self, d: &mut Draw) {
@@ -2213,6 +2231,7 @@ impl Home {
         self.tile_hover = TileHover::Navigation;
         self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.menu_backdrop);
+        d.gfx.free(&mut self.panel_grid_backdrop);
         d.let_go(|key| !key.starts_with("icon:"));
     }
 
@@ -3840,6 +3859,21 @@ mod tests {
             assert!((home.tile_tilt_uniform(at, 140).unwrap()[3] - expected).abs() < 0.0001);
         }
         assert_eq!(home.departing_tilts.len(), 1);
+    }
+
+    #[test]
+    fn panel_uses_the_grid_during_both_viewport_transitions() {
+        let mut home = hover_home(false, 0);
+        assert!(!home.panel_shows_app_grid(0));
+        home.drop.go(1.0, 200.0, &EASE, 100);
+        assert!(home.panel_shows_app_grid(100));
+        assert!(home.panel_shows_app_grid(300));
+        home.drop.go(0.0, 200.0, &EASE, 300);
+        assert!(home.panel_shows_app_grid(400));
+        assert!(!home.panel_shows_app_grid(500));
+        home.dock = true;
+        home.drop.set(1.0);
+        assert!(!home.panel_shows_app_grid(500));
     }
 
     #[test]

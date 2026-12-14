@@ -1724,15 +1724,16 @@ impl App {
         if let Some(lab) = self.lab.as_mut() {
             lab.draw(&mut self.draw, liquid);
         }
+        let controls = self.panel.as_ref().is_some_and(|p| p.is_controls());
+        let scene = self.home.panel_grid_scene(&self.draw, now, controls);
         if let Some(panel) = self.panel.as_mut() {
-            // Only panels painted on Home inherit the current wallpaper and
-            // the grid veil. This deliberately samples the background, not tiles.
             let fade = self.home.glass_wallpaper_fade_at(now);
             let veil = self.home.glass_home_veil_at(now);
-            self.draw.with_home_glass(fade, veil, |d| panel.draw(d, now));
+            self.draw.with_home_glass(fade, veil, scene, |d| panel.draw(d, now));
         }
         if self.panel.as_ref().is_some_and(|p| p.closed(now)) {
             self.panel = None;
+            self.home.panel_grid_scene(&self.draw, now, false);
         }
     }
 

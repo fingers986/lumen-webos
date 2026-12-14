@@ -124,6 +124,7 @@ pub struct Draw {
     pub glass_backdrop: Tex,
     glass_wallpaper_fade: Option<(Tex, f32)>,
     glass_home_veil: Option<(Tex, Tex, f32)>,
+    glass_home_scene: Option<(Tex, [f32; 4])>,
     pub veil_backdrop: Tex,
     measures: HashMap<String, (f32, f32, f32)>,
     fits: HashMap<String, String>,
@@ -201,6 +202,7 @@ impl Draw {
             glass_backdrop: Tex::default(),
             glass_wallpaper_fade: None,
             glass_home_veil: None,
+            glass_home_scene: None,
             veil_backdrop: Tex::default(),
             measures: HashMap::new(),
             fits: HashMap::new(),
@@ -367,12 +369,14 @@ impl Draw {
         self.gfx.quad(p, x, y, w, h);
     }
 
-    pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, paint: impl FnOnce(&mut Self)) {
+    pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, scene: Option<(Tex, [f32; 4])>, paint: impl FnOnce(&mut Self)) {
         let before = std::mem::replace(&mut self.glass_wallpaper_fade, fade);
         let before_veil = std::mem::replace(&mut self.glass_home_veil, veil);
+        let before_scene = std::mem::replace(&mut self.glass_home_scene, scene);
         paint(self);
         self.glass_wallpaper_fade = before;
         self.glass_home_veil = before_veil;
+        self.glass_home_scene = before_scene;
     }
 
     pub fn glass(&self, g: &Glass) {
@@ -380,6 +384,9 @@ impl Draw {
     }
 
     pub fn glass_bent(&self, g: &Glass, depth: f32, bend: f32) {
+        if let Some((scene, uv)) = self.glass_home_scene {
+            return self.draw_glass(g, depth, bend, scene, uv, None, None);
+        }
         self.draw_glass(g, depth, bend, self.glass_backdrop, [1.0, 1.0, 0.0, 0.0], self.glass_wallpaper_fade, self.glass_home_veil);
     }
 
