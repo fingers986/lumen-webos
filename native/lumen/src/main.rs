@@ -2154,8 +2154,10 @@ fn run() -> i32 {
                 }
                 SDL_KEYUP => {
                     let (sym, scancode) = unsafe { (e.key.keysym.sym, e.key.keysym.scancode) };
-                    if key_of(sym, scancode) == Some(Key::Ok) {
-                        app.ok_up();
+                    match key_of(sym, scancode) {
+                        Some(Key::Ok) => app.ok_up(),
+                        Some(key) if key.is_direction() => app.redraw |= app.home.release_directional_key(key, ticks()),
+                        _ => {}
                     }
                 }
                 _ => {}
