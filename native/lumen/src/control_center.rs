@@ -117,7 +117,7 @@ const SUN: &str = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2.5v2M12 19.5v2M2.5 12h
 const EYE: &str = "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z";
 const STAND_IN_ICON: &str = "hdmigeneric.png";
 
-static BACKLIGHT_WAITING: Mutex<Option<(u64, i32)>> = Mutex::new(None);
+static BACKLIGHT_WAITING: Mutex<Option<(u64, i32, tvcontrols::PictureEdit)>> = Mutex::new(None);
 static BACKLIGHT_TURN: AtomicU64 = AtomicU64::new(0);
 
 fn toast_later(text: &'static str) {
@@ -128,9 +128,10 @@ fn toast_later(text: &'static str) {
 }
 
 fn backlight_soon(level: i32) {
+    let Some(edit) = tvcontrols::edit_backlight(level) else { return };
     let turn = BACKLIGHT_TURN.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut waiting) = BACKLIGHT_WAITING.lock() {
-        *waiting = Some((turn, level));
+        *waiting = Some((turn, level, edit));
     }
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BACKLIGHT_DELAY_MS));
@@ -141,7 +142,7 @@ fn backlight_soon(level: i32) {
 fn send_waiting_backlight(only: Option<u64>) {
     let level = BACKLIGHT_WAITING.lock().ok().and_then(|mut waiting| {
         let taken = match *waiting {
-            Some((turn, level)) if only.is_none_or(|o| o == turn) => Some(level),
+            Some((turn, level, edit)) if only.is_none_or(|o| o == turn) => Some((level, edit)),
             _ => None,
         };
         if taken.is_some() {
@@ -149,8 +150,8 @@ fn send_waiting_backlight(only: Option<u64>) {
         }
         taken
     });
-    if let Some(level) = level {
-        tvcontrols::set_backlight(level, |done| {
+    if let Some((level, edit)) = level {
+        tvcontrols::set_backlight(edit, level, |done| {
             if done.is_err() {
                 toast_later("Couldn't change the backlight");
             }
@@ -825,7 +826,6 @@ impl ControlCenter {
                 let by = if key == Key::Left { -BACKLIGHT_STEP } else { BACKLIGHT_STEP };
                 let Some(backlight) = tvcontrols::values().backlight else { return Outcome::Stay };
                 let level = (backlight + by).clamp(0, 100);
-                tvcontrols::patch(|c| c.backlight = Some(level));
                 backlight_soon(level);
                 Outcome::Stay
             }
@@ -870,10 +870,8 @@ impl ControlCenter {
             Cell::Eye => {
                 let Some(before) = values.eye_comfort else { return Outcome::Stay };
                 let on = !before;
-                let generation = tvcontrols::generation();
-                tvcontrols::patch(|c| c.eye_comfort = Some(on));
-                tvcontrols::set_eye_comfort(on, move |done| {
-                    if done.is_err() && tvcontrols::patch_for(generation, |c| c.eye_comfort = Some(before)) {
+                tvcontrols::set_eye_comfort(on, before, move |done| {
+                    if done.is_err() {
                         toast_later("Couldn't change Eye Comfort");
                     }
                 });
