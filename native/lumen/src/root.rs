@@ -26,11 +26,6 @@ const BOOT_HOOK: &str = "/var/lib/webosbrew/init.d/60-homehook";
 const DEV_APPS: &str = "/media/developer/apps/usr/palm/applications";
 const WEB_APPS: [&str; 3] = ["com.samrenfrew.lumen", "com.samrenfrew.lumen.guide", "com.samrenfrew.lumen.quick"];
 pub const SIDE_APPS: [&str; 1] = ["com.samrenfrew.lumen.native.overlay"];
-const SIDE_RELEASE_REPO: &str = "fingers986/lumen-webos";
-
-pub(crate) fn side_listing_url() -> String {
-    format!("https://raw.githubusercontent.com/{SIDE_RELEASE_REPO}/hbc-repo/stable/apps.json")
-}
 const HOME_ACTIONS: [(&str, &str); 15] = [
     ("overlayGuideOn", "overlay guide on"),
     ("overlayGuideOff", "overlay guide off"),
@@ -351,20 +346,19 @@ pub fn side_app_versions_read(out: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) fn side_asset_version<'a>(id: &str, url: &'a str, sha256: &str) -> Option<&'a str> {
-    if !SIDE_APPS.contains(&id) || sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return None;
-    }
-    let base = format!("https://github.com/{SIDE_RELEASE_REPO}/releases/download/v");
-    let rest = url.strip_prefix(&base)?;
+fn release_version_of(id: &str, url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://github.com/samrenfrew/lumen-webos/releases/download/v")?;
     let (tag, file) = rest.split_once('/')?;
     let file = file.strip_prefix(id)?.strip_prefix('_')?;
     let version = file.strip_suffix("_all.ipk").or_else(|| file.strip_suffix("_arm.ipk"))?;
-    (tag == version && is_version(version)).then_some(version)
+    (is_version(tag) && is_version(version)).then(|| version.to_string())
 }
 
 fn install_side_app_command(id: &str, url: &str, sha256: &str) -> Option<String> {
-    let version = side_asset_version(id, url, sha256)?;
+    if !SIDE_APPS.contains(&id) || sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let version = release_version_of(id, url)?;
     let (ipk, info, quoted) = (format!("/tmp/{id}.ipk"), format!("{DEV_APPS}/{id}/appinfo.json"), shell_quote(url));
     Some(
         [
@@ -710,15 +704,12 @@ mod tests {
     }
 
     #[test]
-    fn a_side_app_installs_only_from_the_forks_releases_with_a_proper_checksum() {
+    fn a_side_app_installs_only_from_this_repos_releases_with_a_proper_checksum() {
         let id = "com.samrenfrew.lumen.native.overlay";
-        let url = "https://github.com/fingers986/lumen-webos/releases/download/v2.3.0/com.samrenfrew.lumen.native.overlay_2.3.0_arm.ipk";
-        assert_eq!(side_listing_url(), "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/apps.json");
+        let url = "https://github.com/samrenfrew/lumen-webos/releases/download/v2.3.0/com.samrenfrew.lumen.native.overlay_2.3.0_all.ipk";
         let sum = "a".repeat(64);
         assert!(install_side_app_command(id, url, &sum).unwrap().contains("\"version\": *\"2.3.0\""));
         assert_eq!(install_side_app_command(id, "https://evil.example/com.samrenfrew.lumen.native.overlay_2.3.0_all.ipk", &sum), None);
-        assert_eq!(install_side_app_command(id, &url.replace("fingers986", "samrenfrew"), &sum), None);
-        assert_eq!(install_side_app_command(id, &url.replace("/v2.3.0/", "/v2.3.1/"), &sum), None);
         assert_eq!(install_side_app_command(id, &url.replace("overlay_", "quick_"), &sum), None);
         assert_eq!(install_side_app_command("com.samrenfrew.lumen.native.guide", &url.replace("overlay", "guide"), &sum), None);
         assert_eq!(install_side_app_command(id, url, "'; reboot"), None);

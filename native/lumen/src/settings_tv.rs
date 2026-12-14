@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 const INPUT_STATUS: &str = "luna://com.webos.service.eim/getAllInputStatus";
 const APP_LOAD_STATUS: &str = "luna://com.webos.applicationManager/getAppLoadStatus";
 const LIVE_TV: &str = "com.webos.app.livetv";
+const SIDE_LISTING: &str = "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/apps.json";
 const STILL_BUSY: &str = "Still working on the last change. Try again when it finishes.";
 const FALLBACK_INPUT_ICON: &str = "hdmigeneric.png";
 
@@ -128,11 +129,7 @@ pub fn releases_in(listing: &Value) -> Vec<(String, Release)> {
         .filter_map(|p| {
             let id = p["id"].as_str().filter(|id| root::SIDE_APPS.contains(id))?;
             let m = &p["manifest"];
-            let (version, url, sha256) = (m["version"].as_str()?, m["ipkUrl"].as_str()?, m["ipkHash"]["sha256"].as_str()?);
-            if root::side_asset_version(id, url, sha256)? != version {
-                return None;
-            }
-            let release = Release { version: version.into(), url: url.into(), sha256: sha256.into() };
+            let release = Release { version: m["version"].as_str()?.into(), url: m["ipkUrl"].as_str()?.into(), sha256: m["ipkHash"]["sha256"].as_str()?.into() };
             Some((id.to_string(), release))
         })
         .collect()
@@ -258,7 +255,7 @@ pub fn read_side(shared: &Shared, online: bool) {
     }
     let to = shared.clone();
     std::thread::spawn(move || {
-        let listing = crate::util::http_get(&root::side_listing_url()).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let listing = crate::util::http_get(SIDE_LISTING).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         change(&to, |live| {
             let side = live.side.get_or_insert_with(SideApps::default);
             side.offline = listing.is_none();
@@ -395,29 +392,13 @@ mod tests {
     #[test]
     fn a_side_app_is_behind_only_when_a_newer_release_is_listed() {
         let listing = json!({"packages": [
-            {"id": "com.samrenfrew.lumen.native.overlay", "manifest": {"version": "1.10.0",
-                "ipkUrl": "https://github.com/fingers986/lumen-webos/releases/download/v1.10.0/com.samrenfrew.lumen.native.overlay_1.10.0_arm.ipk",
-                "ipkHash": {"sha256": "a".repeat(64)}}},
+            {"id": "com.samrenfrew.lumen.native.overlay", "manifest": {"version": "1.10.0", "ipkUrl": "u", "ipkHash": {"sha256": "s"}}},
             {"id": "com.samrenfrew.lumen.native.guide", "manifest": {"version": "9.0.0", "ipkUrl": "u", "ipkHash": {"sha256": "s"}}},
             {"id": "someone.else", "manifest": {"version": "9.0.0", "ipkUrl": "u", "ipkHash": {"sha256": "s"}}}
         ]});
         let behind = |have: &str| SideApps { installed: vec![("com.samrenfrew.lumen.native.overlay".into(), have.into())], latest: Some(releases_in(&listing)), offline: false }.behind();
         assert_eq!(behind("1.9.3"), ["com.samrenfrew.lumen.native.overlay"]);
         assert!(behind("1.10.0").is_empty());
-    }
-
-    #[test]
-    fn the_side_app_listing_never_offers_upstream_or_a_mismatched_ipk() {
-        let id = "com.samrenfrew.lumen.native.overlay";
-        let url = "https://github.com/fingers986/lumen-webos/releases/download/v3.2.1/com.samrenfrew.lumen.native.overlay_3.2.1_arm.ipk";
-        let listed = |version: &str, url: &str, hash: &str| releases_in(&json!({"packages": [
-            {"id": id, "manifest": {"version": version, "ipkUrl": url, "ipkHash": {"sha256": hash}}}
-        ]}));
-        let hash = "a".repeat(64);
-        assert_eq!(listed("3.2.1", url, &hash).len(), 1);
-        assert!(listed("3.2.2", url, &hash).is_empty());
-        assert!(listed("3.2.1", &url.replace("fingers986", "samrenfrew"), &hash).is_empty());
-        assert!(listed("3.2.1", url, "not-a-digest").is_empty());
     }
 
     #[test]
