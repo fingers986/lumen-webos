@@ -1085,6 +1085,31 @@ impl SettingsScreen {
         }
     }
 
+    pub(crate) fn wheel(&mut self, rows: i32, now: u32) -> bool {
+        if self.held.is_some() || rows == 0 {
+            return false;
+        }
+        let ms = self.ms(260.0);
+        let grid = match self.page() {
+            Page::Grid(tab) => Some((self.grid_list(tab).0.len(), (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, GRID_END_ROOM))),
+            Page::Wallpaper => Some((self.wp_list(self.wp_shown).len(), (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0))),
+            _ => None,
+        };
+        if let Some((len, geometry)) = grid {
+            let current = self.grid_scroll.to_value();
+            let end = grid_offset(len, len.saturating_sub(1), 0.0, geometry);
+            let target = (current + rows as f32 * geometry.1).clamp(0.0, end);
+            self.grid_scroll.go(target, ms, &EASE_SCROLL, now);
+            return target != current;
+        }
+        let Some(count) = self.list_page().map(|list| list.rows.len()) else { return false };
+        let Some(entry) = self.stack.last_mut() else { return false };
+        let current = entry.scroll_top;
+        entry.scroll_top = current.saturating_add_signed(rows as isize).min(count.saturating_sub(LIST_ROWS_IN_VIEW));
+        self.scroll.go(entry.scroll_top as f32 * ROW_STEP, ms, &EASE_SCROLL, now);
+        entry.scroll_top != current
+    }
+
     fn settle_grid(&mut self, now: u32, at_once: bool) {
         let offset = self.grid_scroll.to_value();
         let target = match self.page() {
@@ -1149,7 +1174,7 @@ impl SettingsScreen {
     }
 
     fn accepts_key(&self, key: Key, source: KeySource) -> bool {
-        // The wheel also emits directional keys, but only the remote moves a picked-up tile.
+        // Pointer clicks cannot move a picked-up tile; only D-pad navigation can.
         self.held.is_none() || source == KeySource::Dpad || !(key.is_direction() || key == Key::Ok)
     }
 
@@ -2098,6 +2123,49 @@ mod tests {
             assert!(screen.accepts_key(key, KeySource::Dpad));
         }
         assert!(screen.accepts_key(Key::Back, KeySource::Dpad));
+    }
+
+    #[test]
+    fn the_wheel_leaves_settings_choice_and_wallpaper_focus_unchanged() {
+        let mut screen = SettingsScreen::new(json!({"brightnessOn": true}), Vec::new(), 0);
+        screen.push(Page::Choice("brightness-day"), 2, 0);
+        assert!(screen.wheel(1, 1));
+        assert_eq!(screen.scroll.to_value(), ROW_STEP);
+        assert_eq!(screen.focus(), 2);
+        assert_eq!(screen.config["blDay"], Value::Null);
+        screen.wheel(i32::MAX, 2);
+        assert_eq!(screen.top().scroll_top, 21 - LIST_ROWS_IN_VIEW);
+        assert!(!screen.wheel(1, 3));
+        screen.pictures = (0..40).map(|id| Picture {
+            id: id.to_string(), url: String::new(), title: format!("Picture {id}"), category: "Landscapes".into(),
+        }).collect();
+        screen.push(Page::Wallpaper, 0, 4);
+        screen.zone = Zone::Content;
+        screen.wp_index = 3;
+        assert!(screen.wheel(1, 5));
+        assert_eq!(screen.grid_scroll.to_value(), WP_ROW_STEP);
+        assert_eq!((screen.wp_index, screen.zone), (3, Zone::Content));
+        assert!(screen.wheel(-1, 6));
+        assert_eq!(screen.grid_scroll.to_value(), 0.0);
+    }
+
+    #[test]
+    fn settings_grid_wheel_moves_one_row_without_changing_focus_or_reordering() {
+        let apps = (0..60).map(|id| App {
+            id: format!("app.{id}"), title: format!("App {id:02}"), color: None, icon: Icon::Missing,
+        }).collect();
+        let mut screen = SettingsScreen::new(json!({}), apps, 0);
+        screen.push(Page::Grid(Tab::Apps), 0, 0);
+        screen.grid_index = 1;
+        assert!(screen.wheel(1, 1));
+        assert_eq!(screen.grid_scroll.to_value(), GRID_STEP);
+        assert_eq!(screen.grid_index, 1);
+        assert_eq!(screen.zone, Zone::Content);
+        assert!(screen.wheel(-1, 2));
+        assert_eq!(screen.grid_scroll.to_value(), 0.0);
+        screen.held = Some(Held { index: 1, original: Vec::new() });
+        assert!(!screen.wheel(1, 3));
+        assert_eq!(screen.held.as_ref().unwrap().index, 1);
     }
 
     #[test]

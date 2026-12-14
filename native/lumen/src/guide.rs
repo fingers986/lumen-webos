@@ -316,6 +316,18 @@ impl Guide {
         self.scroll.go(self.top_row(count) as f32, look.scroll_ms, &EASE_SCROLL, now);
     }
 
+    pub(crate) fn wheel(&mut self, rows: i32, count: usize, look: &Look, now: u32) -> Option<usize> {
+        let (in_view, _) = self.list_window();
+        let top = self.scroll.to_value() as usize;
+        let next = top.saturating_add_signed(rows as isize).min(count.saturating_sub(in_view));
+        if next == top {
+            return None;
+        }
+        self.moved = true;
+        self.scroll.go(next as f32, look.scroll_ms, &EASE_SCROLL, now);
+        Some((next + in_view / 2).min(count.saturating_sub(1)))
+    }
+
     fn open_rail(&mut self, now: u32) {
         self.rail_at = self.rail_items().iter().position(|r| r.0 == self.view).unwrap_or(0);
         self.on_rail = true;
@@ -1145,6 +1157,25 @@ mod tests {
         assert_eq!(rows_in_view(36.0, 6, 40), 36..40);
         assert_eq!(rows_in_view(0.0, 6, 3), 0..3);
         assert_eq!(rows_in_view(0.0, 6, 0), 0..0);
+    }
+
+    #[test]
+    fn guide_wheel_scrolls_the_visible_rows_without_changing_channel_or_airtime() {
+        let look = Look::defaults();
+        for (full, over) in [(false, false), (false, true), (true, true)] {
+            let mut guide = Guide::new(full, over, AT_21_17);
+            guide.tv_channel(2, 32);
+            let before = (guide.at, guide.win, guide.anchor, guide.on_rail);
+            let start = guide.scroll.to_value();
+            assert!(guide.wheel(1, 32, &look, 0).is_some());
+            assert_eq!(guide.scroll.to_value(), start + 1.0);
+            assert_eq!((guide.at, guide.win, guide.anchor, guide.on_rail), before);
+            guide.wheel(i32::MAX, 32, &look, 1);
+            assert_eq!(guide.scroll.to_value(), (32 - guide.list_window().0) as f32);
+            assert!(guide.wheel(i32::MAX, 32, &look, 2).is_none());
+            guide.wheel(i32::MIN, 32, &look, 3);
+            assert_eq!(guide.scroll.to_value(), 0.0);
+        }
     }
 
     #[test]

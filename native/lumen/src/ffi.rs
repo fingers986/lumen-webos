@@ -119,6 +119,7 @@ pub const SDL_MOUSEMOTION: u32 = 0x400;
 pub const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 pub const SDL_MOUSEBUTTONUP: u32 = 0x402;
 pub const SDL_MOUSEWHEEL: u32 = 0x403;
+pub const SDL_MOUSEWHEEL_FLIPPED: u32 = 1;
 pub const SDLK_0: i32 = 48;
 pub const SDLK_1: i32 = 49;
 pub const SDLK_9: i32 = 57;

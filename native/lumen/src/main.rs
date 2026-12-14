@@ -1130,6 +1130,31 @@ impl App {
         }
     }
 
+    fn wheel(&mut self, rows: i32) {
+        if rows == 0 || self.hidden || self.quit_at.is_some() {
+            return;
+        }
+        self.pointer_press = None;
+        let now = ticks();
+        self.touched_at = now;
+        if self.wake_idle_dock(now) || self.held_since.is_some()
+            || self.saver.is_some() || self.saver_at.is_some() || self.lab.is_some()
+        {
+            return;
+        }
+        if let Some(guide) = self.guide.as_mut() {
+            if let Some(row) = guide.wheel(rows, self.live.channels.len(), &self.draw.look, now) {
+                // This steers the schedule reader toward what's visible; it is not the UI focus.
+                self.live.focus.store(row, std::sync::atomic::Ordering::Relaxed);
+                self.redraw = true;
+            }
+        } else if let Some(screen) = self.screen.as_mut() {
+            self.redraw |= screen.wheel(rows, now);
+        } else if self.side.is_none() && self.panel.is_none() {
+            self.redraw |= self.home.wheel(rows, &self.draw.look, now);
+        }
+    }
+
     fn pointer_coords(&self, x: i32, y: i32) -> (f32, f32) {
         (x as f32 * DESIGN_W / self.draw.gfx.screen_w as f32, y as f32 * DESIGN_H / self.draw.gfx.screen_h as f32)
     }
@@ -2032,11 +2057,9 @@ fn run() -> i32 {
                     app.pointer_up(x, y, button);
                 }
                 SDL_MOUSEWHEEL => {
-                    let y = unsafe { e.wheel.y };
-                    if y != 0 {
-                        app.pointer_press = None;
-                        app.key_from(if y > 0 { Key::Up } else { Key::Down }, KeySource::Wheel);
-                    }
+                    let (y, direction) = unsafe { (e.wheel.y, e.wheel.direction) };
+                    // SDL reports positive y as up; a flipped device reverses it.
+                    app.wheel(if direction == SDL_MOUSEWHEEL_FLIPPED { y } else { y.saturating_neg() });
                 }
                 SDL_KEYUP => {
                     let (sym, scancode) = unsafe { (e.key.keysym.sym, e.key.keysym.scancode) };

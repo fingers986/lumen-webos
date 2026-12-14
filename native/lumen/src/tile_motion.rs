@@ -36,7 +36,8 @@ impl TileMotion {
         self.lift.to(want, ms, if want > 0.0 { look.row_lift_bounce } else { 0.0 }, now);
     }
 
-    pub fn snap_focus(&mut self, focus: f32) {
+    #[cfg(test)]
+    fn snap_focus(&mut self, focus: f32) {
         self.lift.set(focus);
         self.stretch.set(0.0);
     }
