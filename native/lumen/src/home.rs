@@ -44,7 +44,10 @@ const LIFT_BAR: f32 = 1.12;
 const LIFT_GRID: f32 = 1.14;
 const LIFT_MOVING: f32 = 1.06;
 const MOVING_RISE: f32 = 10.0;
-const WOBBLE_MS: f32 = 260.0;
+const REORDER_IN_MS: u32 = 150;
+const REORDER_OUT_MS: u32 = 170;
+const WOBBLE_PERIOD_MS: u32 = 520;
+const WOBBLE_RAMP_MS: u32 = 100;
 const FREE_TILT_RETURN_MS: f32 = 160.0;
 const TILT_ENTER_MS: f32 = 100.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
@@ -458,6 +461,44 @@ impl TiltReturn {
     }
 }
 
+struct ReorderVisual {
+    id: String,
+    lifting: bool,
+    since: u32,
+    from_mix: f32,
+    from_angle: f32,
+}
+
+impl ReorderVisual {
+    fn smooth(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn pose(&self, now: u32) -> (f32, f32) {
+        let elapsed = now.wrapping_sub(self.since);
+        if !self.lifting {
+            let left = 1.0 - Self::smooth(elapsed as f32 / REORDER_OUT_MS as f32);
+            return (self.from_mix * left, self.from_angle * left);
+        }
+        let t = Self::smooth(elapsed as f32 / REORDER_IN_MS as f32);
+        let mix = self.from_mix + (1.0 - self.from_mix) * t;
+        // Finish shrinking before starting the sinusoidal sway.
+        let angle = if elapsed < REORDER_IN_MS {
+            self.from_angle * (1.0 - t)
+        } else {
+            let age = elapsed - REORDER_IN_MS;
+            let phase = (age % WOBBLE_PERIOD_MS) as f32 / WOBBLE_PERIOD_MS as f32 * std::f32::consts::TAU;
+            1.5_f32.to_radians() * Self::smooth(age as f32 / WOBBLE_RAMP_MS as f32) * phase.sin()
+        };
+        (mix, angle)
+    }
+
+    fn active(&self, now: u32) -> bool {
+        self.lifting || now.wrapping_sub(self.since) < REORDER_OUT_MS
+    }
+}
+
 pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
@@ -474,6 +515,7 @@ pub struct Home {
     top_index: usize,
     top: [Spring; 3],
     moving: Option<String>,
+    reorder_visual: Option<ReorderVisual>,
     menu: Menu,
     menu_backdrop: Tex,
     folder: Option<(String, Vec<Tile>)>,
@@ -749,6 +791,7 @@ impl Home {
             top_index: 0,
             top: [Spring::still(0.0); 3],
             moving: None,
+            reorder_visual: None,
             menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
             menu_backdrop: Tex::default(),
             folder: None,
@@ -1154,6 +1197,7 @@ impl Home {
     }
 
     fn animate_to_state(&mut self, d: &Draw, was_lower: bool, was_shift: f32, now: u32) {
+        self.update_reorder_visual(now);
         self.animate_focus(d, now);
         let look = &d.look;
         let offset = live_offset(self.live_at, self.live.len(), self.live_slot);
@@ -1332,6 +1376,7 @@ impl Home {
 
     pub(crate) fn cancel_reorder(&mut self) {
         let was_reordering = self.moving.take().is_some();
+        self.reorder_visual = None;
         let had_pointer_menu = self.menu.pointer_app.take().is_some();
         if self.zone == Zone::Menu && (was_reordering || had_pointer_menu) {
             self.zone = Zone::Rows;
@@ -1939,6 +1984,7 @@ impl Home {
     pub fn open_as_dock(&mut self, d: &mut Draw, tint: Tex, app: Option<&str>, now: u32) {
         self.tile_hover = TileHover::Navigation;
         self.dock = true;
+        self.reorder_visual = None;
         self.glass = tint;
         self.veil = tint;
         d.glass_backdrop = tint;
@@ -2010,7 +2056,7 @@ impl Home {
             || self.preview_loading.is_some()
             || self.top.iter().any(|b| b.busy(now))
             || self.folder_motion.busy(now)
-            || (self.moving.is_some() && !self.reduce_motion)
+            || (!self.reduce_motion && self.reorder_visual.as_ref().is_some_and(|v| v.active(now)))
             || self.toast.is_some()
     }
 
@@ -2174,14 +2220,30 @@ impl Home {
         (lens, gloss)
     }
 
-    fn wobble(&self, now: u32) -> f32 {
-        if self.reduce_motion {
-            return 0.0;
+    fn update_reorder_visual(&mut self, now: u32) {
+        match (self.moving.as_ref(), self.reorder_visual.as_mut()) {
+            (Some(id), Some(visual)) if visual.id == *id && visual.lifting => {}
+            (Some(id), visual) => {
+                let (from_mix, from_angle) = visual.filter(|v| v.id == *id).map_or((0.0, 0.0), |v| v.pose(now));
+                self.reorder_visual = Some(ReorderVisual { id: id.clone(), lifting: true, since: now, from_mix, from_angle });
+            }
+            (None, Some(visual)) if visual.lifting => {
+                let (mix, angle) = visual.pose(now);
+                visual.since = now;
+                visual.lifting = false;
+                visual.from_mix = mix;
+                visual.from_angle = angle;
+            }
+            (None, Some(visual)) if !visual.active(now) => self.reorder_visual = None,
+            _ => {}
         }
-        let phase = (now as f32 % (2.0 * WOBBLE_MS)) / WOBBLE_MS;
-        let swing = if phase < 1.0 { phase } else { 2.0 - phase };
-        let eased = crate::anim::eased(&EASE, swing);
-        (-1.5 + 3.0 * eased).to_radians()
+    }
+
+    fn reorder_pose(&self, id: &str, now: u32) -> (f32, f32) {
+        if self.reduce_motion {
+            return (if self.moving.as_deref() == Some(id) { 1.0 } else { 0.0 }, 0.0);
+        }
+        self.reorder_visual.as_ref().filter(|v| v.id == id).map_or((0.0, 0.0), |v| v.pose(now))
     }
 
     fn tile_focus(&self, at: usize, now: u32) -> f32 {
@@ -2206,9 +2268,10 @@ impl Home {
         let f = self.tile_focus(at, now);
         let left = tile_left(col) + self.pull_x(row, now);
         let top = row_top(row) + self.row_offset(row, now);
-        let lifting = self.moving.as_ref().is_some_and(|id| *id == self.tiles[at].app.id);
-        let scale = if lifting { LIFT_MOVING } else { 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * f };
-        let rise = if lifting { MOVING_RISE } else { 0.0 };
+        let (carry, _) = self.reorder_pose(&self.tiles[at].app.id, now);
+        let normal_scale = 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * f;
+        let scale = normal_scale + (LIFT_MOVING - normal_scale) * carry;
+        let rise = MOVING_RISE * carry;
         let frame = centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0 - rise), (TILE_W * scale, TILE_H * scale));
         let (x, y, w, h) = self.tiles[at].motion.shape(frame, now);
         (x, y, w, h, f.clamp(0.0, 1.0))
@@ -2233,21 +2296,27 @@ impl Home {
         let (x, y, w, h, f) = self.tile_box(at, now);
         self.record_tile_pointer(at, row, [x, y, w, h]);
         let tile = &self.tiles[at];
-        let lifting = self.moving.as_ref().is_some_and(|id| *id == tile.app.id);
-        let tilt = if !lifting && matches!(self.zone, Zone::Rows | Zone::Top) { self.tile_tilt_uniform(at, now) } else { None };
-        if f <= 0.0 && !lifting && tilt.is_none() && tile.motion.resting(now) {
+        let (carry, angle) = self.reorder_pose(&tile.app.id, now);
+        let tilt = if carry < 1.0 && matches!(self.zone, Zone::Rows | Zone::Top) {
+            self.tile_tilt_uniform(at, now).map(|tilt| {
+                if carry == 0.0 { return tilt; }
+                let [_, _, sx, sy] = tilt;
+                let (sx, sy) = (sx * (1.0 - carry), sy * (1.0 - carry));
+                [(1.0 - sx * sx).sqrt(), (1.0 - sy * sy).sqrt(), sx, sy]
+            })
+        } else { None };
+        if f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
             let top = row_top(row) + self.row_offset(row, now);
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
             return d.picture(resting, tile_left(col) + self.pull_x(row, now) - TILE_MARGIN, top - TILE_MARGIN, rw, rh, 1.0);
         }
         let lifted = if row > 0 { SHADOW_GRID } else { SHADOW_BAR };
-        let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(if lifting { 1.0 } else { 0.0 })), if row > 0 { d.look.grid_shadow } else { 1.0 });
+        let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(carry)), if row > 0 { d.look.grid_shadow } else { 1.0 });
         let margin = shadow[0] + shadow[1] + 4.0;
         Self::tile_uniforms(d, tile, icon, (x, y, w, h), TILE_RADIUS * w / TILE_W, shadow, f);
         if let Some([cx, cy, sx, sy]) = tilt {
             d.p.tile.set4(c"u_tilt", cx, cy, sx, sy);
         }
-        let angle = if lifting { self.wobble(now) } else { 0.0 };
         d.p.tile.set1(c"u_turn", angle);
         d.gfx.quad(&d.p.tile, x - margin - 8.0, y - margin - 8.0, w + 2.0 * margin + 16.0, h + 2.0 * margin + 16.0);
         d.p.tile.set1(c"u_turn", 0.0);
@@ -3429,10 +3498,39 @@ mod tests {
             assert!((h - TILE_H * (1.0 + (LIFT_GRID - 1.0) * focus)).abs() < 0.001);
         }
         grid.moving = Some(grid.tiles[6].app.id.clone());
-        let (x, y, w, h, _) = grid.tile_box(6, 0);
+        grid.update_reorder_visual(20);
+        let start = grid.tile_box(6, 20);
+        assert!((start.3 - TILE_H * LIFT_GRID).abs() < 0.001);
+        let halfway = grid.tile_box(6, 20 + REORDER_IN_MS / 2);
+        assert!(halfway.3 < start.3 && halfway.3 > TILE_H * LIFT_MOVING);
+        let dropped_at = 20 + REORDER_IN_MS + 110;
+        let (x, y, w, h, _) = grid.tile_box(6, dropped_at);
         assert!((x + w / 2.0 - tile_centre(col)).abs() < 0.001);
         assert!((y + h / 2.0 - (base_y - MOVING_RISE)).abs() < 0.001);
         assert!((h - TILE_H * LIFT_MOVING).abs() < 0.001);
+        let angle = grid.reorder_pose(&grid.tiles[6].app.id, dropped_at).1;
+        assert!(angle > 0.0);
+        assert_eq!(grid.rows_key(Key::Ok), Some(Action::FinishMove(true)));
+        grid.update_reorder_visual(dropped_at);
+        assert_eq!(grid.tile_box(6, dropped_at), (x, y, w, h, 1.0));
+        assert_eq!(grid.reorder_pose(&grid.tiles[6].app.id, dropped_at).1, angle);
+        assert!(grid.tile_box(6, dropped_at + REORDER_OUT_MS / 2).3 > h);
+        assert!((grid.tile_box(6, dropped_at + REORDER_OUT_MS).3 - start.3).abs() < 0.001);
+        assert_eq!(grid.reorder_pose(&grid.tiles[6].app.id, dropped_at + REORDER_OUT_MS), (0.0, 0.0));
+    }
+
+    #[test]
+    fn reorder_sway_starts_after_shrinking_and_loops_without_restarting() {
+        let visual = ReorderVisual { id: "app".into(), lifting: true, since: u32::MAX - 30, from_mix: 0.0, from_angle: 0.0 };
+        let pose_at = |elapsed| visual.pose(visual.since.wrapping_add(elapsed));
+        assert_eq!(pose_at(0), (0.0, 0.0));
+        assert_eq!(pose_at(REORDER_IN_MS), (1.0, 0.0));
+        let elapsed = REORDER_IN_MS + WOBBLE_PERIOD_MS / 4;
+        assert!((pose_at(elapsed).1 - 1.5_f32.to_radians()).abs() < 0.0001);
+        assert_eq!(pose_at(elapsed), pose_at(elapsed + WOBBLE_PERIOD_MS));
+        let boundary = REORDER_IN_MS + WOBBLE_PERIOD_MS;
+        assert!(pose_at(boundary - 1).1 < 0.0 && pose_at(boundary + 1).1 > 0.0);
+        assert!((pose_at(boundary - 1).1 + pose_at(boundary + 1).1).abs() < 0.0001);
     }
 
     #[test]
