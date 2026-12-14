@@ -1712,7 +1712,9 @@ impl App {
             lab.draw(&mut self.draw, liquid);
         }
         if let Some(panel) = self.panel.as_mut() {
-            panel.draw(&mut self.draw, now);
+            // Only the panel painted over Home inherits its wallpaper crossfade.
+            let fade = self.home.glass_wallpaper_fade_at(now);
+            self.draw.with_glass_wallpaper_fade(fade, |d| panel.draw(d, now));
         }
         if self.panel.as_ref().is_some_and(|p| p.closed(now)) {
             self.panel = None;

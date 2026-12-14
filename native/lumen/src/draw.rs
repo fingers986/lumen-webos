@@ -121,6 +121,7 @@ pub struct Draw {
     pub fonts: Fonts,
     pub app_dir: String,
     pub glass_backdrop: Tex,
+    glass_wallpaper_fade: Option<(Tex, f32)>,
     pub veil_backdrop: Tex,
     measures: HashMap<String, (f32, f32, f32)>,
     fits: HashMap<String, String>,
@@ -195,6 +196,7 @@ impl Draw {
             fonts,
             app_dir: app_dir.to_string(),
             glass_backdrop: Tex::default(),
+            glass_wallpaper_fade: None,
             veil_backdrop: Tex::default(),
             measures: HashMap::new(),
             fits: HashMap::new(),
@@ -361,23 +363,33 @@ impl Draw {
         self.gfx.quad(p, x, y, w, h);
     }
 
+    pub(crate) fn with_glass_wallpaper_fade(&mut self, fade: Option<(Tex, f32)>, paint: impl FnOnce(&mut Self)) {
+        let before = std::mem::replace(&mut self.glass_wallpaper_fade, fade);
+        paint(self);
+        self.glass_wallpaper_fade = before;
+    }
+
     pub fn glass(&self, g: &Glass) {
         self.glass_bent(g, 0.5, 1.0);
     }
 
     pub fn glass_bent(&self, g: &Glass, depth: f32, bend: f32) {
-        self.draw_glass(g, depth, bend, self.glass_backdrop, [1.0, 1.0, 0.0, 0.0]);
+        self.draw_glass(g, depth, bend, self.glass_backdrop, [1.0, 1.0, 0.0, 0.0], self.glass_wallpaper_fade);
     }
 
     pub fn glass_over(&self, g: &Glass, sampled: Tex, uv: [f32; 4]) {
         self.p.glass.activate();
-        self.draw_glass(g, 0.5, 1.0, sampled, uv);
+        self.draw_glass(g, 0.5, 1.0, sampled, uv, None);
     }
 
-    fn draw_glass(&self, g: &Glass, depth: f32, bend: f32, backdrop: Tex, [sx, sy, dx, dy]: [f32; 4]) {
+    fn draw_glass(&self, g: &Glass, depth: f32, bend: f32, backdrop: Tex, [sx, sy, dx, dy]: [f32; 4], previous: Option<(Tex, f32)>) {
         let p = &self.p.glass;
         p.set2(c"u_depth", depth, bend);
+        if let Some((old, _)) = previous {
+            p.bind(1, c"u_prev_glass", old.tex);
+        }
         p.bind(0, c"u_glass", backdrop.tex);
+        p.set1(c"u_wall_fade", previous.map_or(1.0, |(_, fade)| fade));
         p.set4(c"u_glass_uv", sx, sy, dx, dy);
         p.set4(c"u_box", g.x, g.y, g.w, g.h);
         let blur = if self.see_through { 0.0 } else if self.liquid { 1.0 } else { g.blur };
