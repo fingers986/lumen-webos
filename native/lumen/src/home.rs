@@ -1393,30 +1393,38 @@ impl Home {
         Some(HomePointerTarget { region, item: hasher.finish() })
     }
 
-    pub(crate) fn pointer_hit(&self, x: f32, y: f32, _now: u32) -> Option<HomePointerTarget> {
+    fn painted_hit(&self, x: f32, y: f32) -> Option<(HomePointerTarget, [f32; 4])> {
         if !(0.0..DESIGN_W).contains(&x) || !(0.0..DESIGN_H).contains(&y) {
             return None;
         }
         self.pointer_areas.iter().rev().filter(|area| area.contains(x, y))
-            .find_map(|area| self.pointer_region(area.region))
+            .find_map(|area| self.pointer_region(area.region).map(|target| (target, area.rect)))
+    }
+
+    pub(crate) fn pointer_hit(&self, x: f32, y: f32, _now: u32) -> Option<HomePointerTarget> {
+        self.painted_hit(x, y).map(|(target, _)| target)
+    }
+
+    fn tilt_at_hit(&self, x: f32, y: f32, hit: Option<(HomePointerTarget, [f32; 4])>) -> Option<(usize, [f32; 4])> {
+        if self.reduce_motion || self.lab.is_some() {
+            return None;
+        }
+        let (target, rect) = hit?;
+        let (PointerRegion::Tile(at) | PointerRegion::Dock(at)) = target.region else { return None };
+        // Use the same painted bounds that took focus, including the lift.
+        // Normalizing against the smaller resting tile cancels tilt at its old edge.
+        let rot = crate::pointer::tile_tilt(x, y, rect);
+        (rot[0] > 0.0).then_some((at, rot))
     }
 
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
-        let target = self.pointer_hit(x, y, now).map(|hit| hit.region);
-        let focus_changed = self.focus_at_pointer(target);
+        let hit = self.painted_hit(x, y);
+        let focus_changed = self.focus_at_pointer(hit.map(|(target, _)| target.region));
         if focus_changed {
             // Focus alone must not move either the Home or the Live TV viewport.
             self.animate_focus(d, now);
         }
-        let tilt = if self.reduce_motion || self.lab.is_some() { None } else {
-            target.and_then(|target| {
-                let (PointerRegion::Tile(at) | PointerRegion::Dock(at)) = target else { return None };
-                let (row, col) = self.place_of(at);
-                let top = row_top(row) + self.row_offset(row, now);
-                let rot = crate::pointer::tile_tilt(x, y, [tile_left(col) + self.pull_x(row, now), top, TILE_W, TILE_H]);
-                (rot[0] > 0.0).then_some((at, rot))
-            })
-        };
+        let tilt = self.tilt_at_hit(x, y, hit);
         let tilted = tilt != self.pointer_tilt;
         self.pointer_tilt = tilt;
         focus_changed || tilted
@@ -2878,6 +2886,34 @@ mod tests {
         assert_eq!(home.focus, 0);
         assert_eq!(home.shift.target(), offset, "hovering the Dock does not pull the viewport back up");
         assert!(home.viewport_lower());
+    }
+
+    #[test]
+    fn tilt_stays_continuous_past_the_resting_edge_of_a_lifted_tile() {
+        for (dock, at) in [(false, 0), (false, 6), (true, 0)] {
+            let mut home = Home::new();
+            home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+            home.bar_count = 6;
+            home.dock = dock;
+            home.engaged = true;
+            home.focus = at;
+            home.settle(0);
+            let (_row, col) = home.place_of(at);
+            let old_edge = tile_left(col) + TILE_W;
+            let (x, y, w, h, _) = home.tile_box(at, 0);
+            let painted_edge = x + w;
+            assert!(painted_edge > old_edge + 1.0);
+            let cy = y + h / 2.0;
+            paint_pointer_tile(&mut home, at, 0);
+            let tilt = |x| home.tilt_at_hit(x, cy, home.painted_hit(x, cy));
+            let before = tilt(old_edge - 0.5).unwrap();
+            let after = tilt(old_edge + 0.5).unwrap();
+            assert_eq!((before.0, after.0), (at, at));
+            assert!(after.1[3] > before.1[3] && before.1[3] > 0.0);
+            assert!((after.1[3] - before.1[3]).abs() < 0.002);
+            assert!(tilt(painted_edge - 0.5).is_some(), "the lifted edge still tilts");
+            assert!(tilt(painted_edge + 1.0).is_none(), "outside the tile resets tilt");
+        }
     }
 
     #[test]
