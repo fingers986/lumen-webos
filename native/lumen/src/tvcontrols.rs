@@ -454,7 +454,7 @@ mod tests {
     fn an_open_panel_follows_a_new_picture_bank_without_replacing_other_controls() {
         let mut last = ReadState::new();
         let generation = last.begin();
-        let sample = |range, mode, level| root::LivePicture {
+        let sample = |range: &str, mode: &str, level: i32| root::LivePicture {
             signal: Some(root::PictureSignal { input: "default".into(), range: range.into() }),
             mode: mode.into(), backlight: Some(level), eye_comfort: Some(false),
         };
