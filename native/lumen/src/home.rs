@@ -355,14 +355,16 @@ fn tilt_from_sines(sx: f32, sy: f32) -> Option<[f32; 4]> {
 
 // Keep the projected tile rotated about its own moving centre. With either
 // axis alone, the centre traces an arc around a separate point, radius 3 px.
-fn tile_orbit([_, _, sx, sy]: [f32; 4]) -> (f32, f32) {
+fn tile_orbit([_, _, sx, sy]: [f32; 4], travel_arc: bool) -> (f32, f32) {
     let limit = HOME_TILT_DEGREES.to_radians();
     let turn_x = (-sy.asin() / limit).clamp(-1.0, 1.0) * HOME_TILT_ORBIT_SWEEP;
     let turn_y = (sx.asin() / limit).clamp(-1.0, 1.0) * HOME_TILT_ORBIT_SWEEP;
     let (sin_x, cos_x) = turn_x.sin_cos();
     let (sin_y, cos_y) = turn_y.sin_cos();
-    let x = sin_x + 1.0 - cos_y;
-    let y = sin_y + 1.0 - cos_x;
+    // Keep the perpendicular bend for moving between tiles only. A held
+    // direction or a pointer exactly on an axis shouldn't drift off that axis.
+    let x = sin_x + if travel_arc { 1.0 - cos_y } else { 0.0 };
+    let y = sin_y + if travel_arc { 1.0 - cos_x } else { 0.0 };
     (x * HOME_TILT_ORBIT_RADIUS, y * HOME_TILT_ORBIT_RADIUS)
 }
 
@@ -385,6 +387,24 @@ impl DirectionalTilt {
             _ => return None,
         };
         Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, from: [0.0; 2] })
+    }
+
+    fn opposite(key: Key) -> Key {
+        match key {
+            Key::Left => Key::Right,
+            Key::Right => Key::Left,
+            Key::Up => Key::Down,
+            Key::Down => Key::Up,
+            _ => key,
+        }
+    }
+
+    fn at_edge(tile: usize, key: Key, now: u32) -> Option<Self> {
+        // An arrival leans back toward the previous tile; pushing an edge
+        // leans toward the pressed direction instead, like a pointer there.
+        let mut pulse = Self::new(tile, Self::opposite(key), now)?;
+        pulse.edge_key = Some(key);
+        Some(pulse)
     }
 
     fn starting_at(mut self, pose: Option<[f32; 4]>) -> Self {
@@ -1503,23 +1523,13 @@ impl Home {
                     self.returning_tilts.retain(|r| r.tile != self.focus && r.tile != from);
                     self.departing_tilts.retain(|p| p.tile != from && p.tile != self.focus && p.active(now));
                     self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.starting_at(prior));
-                    let opposite = match key {
-                        Key::Left => Key::Right,
-                        Key::Right => Key::Left,
-                        Key::Up => Key::Down,
-                        Key::Down => Key::Up,
-                        _ => unreachable!("directional key required"),
-                    };
-                    if let Some(pulse) = DirectionalTilt::new(from, opposite, now) {
+                    if let Some(pulse) = DirectionalTilt::new(from, DirectionalTilt::opposite(key), now) {
                         self.departing_tilts.push(pulse.starting_at(departing));
                     }
                 } else if !self.directional_tilt.as_ref().is_some_and(|p| p.tile == self.focus && p.edge_key == Some(key)) {
                     self.release_directional_tilt(now);
                     self.returning_tilts.retain(|r| r.tile != self.focus);
-                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|mut p| {
-                        p.edge_key = Some(key);
-                        p.starting_at(prior)
-                    });
+                    self.directional_tilt = DirectionalTilt::at_edge(self.focus, key, now).map(|p| p.starting_at(prior));
                 }
             }
         } else if !self.in_rows() || !key.is_direction() {
@@ -2433,7 +2443,10 @@ impl Home {
         }
         // The moving centre is a rendering offset only. The stable pointer
         // target prevents oscillating hover enter/leave when tilting at an edge.
-        let (dx, dy) = tilt.map_or((0.0, 0.0), tile_orbit);
+        let in_flight = !self.pointer_tilt.as_ref().is_some_and(|p| p.tile == at)
+            && self.directional_tilt.iter().chain(self.departing_tilts.iter())
+                .any(|p| p.tile == at && p.edge_key.is_none() && p.active(now));
+        let (dx, dy) = tilt.map_or((0.0, 0.0), |pose| tile_orbit(pose, in_flight));
         let (x, y) = (x + dx, y + dy);
         let lifted = if row > 0 { SHADOW_GRID } else { SHADOW_BAR };
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(carry)), if row > 0 { d.look.grid_shadow } else { 1.0 });
@@ -3881,10 +3894,10 @@ mod tests {
         assert_eq!(HOME_TILT_ORBIT_RADIUS, 3.0);
         for n in [-1.0_f32, -0.5, 0.5, 1.0] {
             let sine = (n * HOME_TILT_DEGREES).to_radians().sin();
-            let (x, y) = tile_orbit(tilt_from_sines(0.0, sine).unwrap());
+            let (x, y) = tile_orbit(tilt_from_sines(0.0, sine).unwrap(), true);
             assert!((x.hypot(y - HOME_TILT_ORBIT_RADIUS) - HOME_TILT_ORBIT_RADIUS).abs() < 0.001);
             assert_eq!(x.signum(), -n.signum());
-            let (x, y) = tile_orbit(tilt_from_sines(sine, 0.0).unwrap());
+            let (x, y) = tile_orbit(tilt_from_sines(sine, 0.0).unwrap(), true);
             assert!(((x - HOME_TILT_ORBIT_RADIUS).hypot(y) - HOME_TILT_ORBIT_RADIUS).abs() < 0.001);
             assert_eq!(y.signum(), n.signum());
         }
@@ -3898,14 +3911,39 @@ mod tests {
         home.directional_tile_feedback(Some(0), Key::Left, KeySource::Dpad, 130);
         assert!(home.directional_tilt.as_ref().unwrap().animating(140));
         let peak = home.tile_tilt_uniform(0, 190).unwrap();
-        assert!((peak[3].asin().to_degrees() - 10.0).abs() < 0.001);
+        assert!((peak[3].asin().to_degrees() + 10.0).abs() < 0.001);
         assert_eq!(home.tile_tilt_uniform(0, 1_100), Some(peak));
         assert!(!home.directional_tilt.as_ref().unwrap().animating(1_100));
         assert!(!home.release_directional_key(Key::Right, 1_100));
         assert!(home.release_directional_key(Key::Left, 1_100));
         assert_eq!(home.tile_tilt_uniform(0, 1_100), Some(peak));
-        assert!(home.tile_tilt_uniform(0, 1_110).unwrap()[3] < peak[3]);
+        assert!(home.tile_tilt_uniform(0, 1_110).unwrap()[3] > peak[3]);
         assert!(home.tile_tilt_uniform(0, 1_300).is_none());
+    }
+
+    #[test]
+    fn held_dpad_edges_match_pointer_cardinals_without_cross_axis_drift() {
+        let home = hover_home(false, 0);
+        let rect = [0.0, 0.0, 240.0, 144.0];
+        let target = home.pointer_region(PointerRegion::Tile(0)).unwrap();
+        for (key, (x, y), horizontal, sign) in [
+            (Key::Left, (0.01, 72.0), true, -1.0_f32),
+            (Key::Right, (239.99, 72.0), true, 1.0),
+            (Key::Up, (120.0, 0.01), false, 1.0),
+            (Key::Down, (120.0, 143.99), false, -1.0),
+        ] {
+            let cursor = home.tilt_at_hit(x, y, Some((target, rect))).unwrap().1;
+            let held = DirectionalTilt::at_edge(0, key, 0).unwrap().at(KEY_TILT_ATTACK_MS).unwrap();
+            let (axis, cross) = if horizontal { (3, 2) } else { (2, 3) };
+            assert_eq!(cursor[axis].signum(), sign);
+            assert_eq!(held[axis].signum(), sign);
+            assert_eq!(cursor[cross], 0.0);
+            assert_eq!(held[cross], 0.0);
+            for pose in [cursor, held] {
+                let (dx, dy) = tile_orbit(pose, false);
+                assert_eq!(if horizontal { dy } else { dx }, 0.0);
+            }
+        }
     }
 
     #[test]
