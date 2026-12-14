@@ -82,6 +82,8 @@ IMMICH_CONFIG=/var/lib/homehook/immich.json
 GEAR=/var/lib/homehook/gear.sh
 LIVETV=com.webos.app.livetv
 KEYBINDS=/home/root/.config/lginputhook/keybinds.json
+MANUAL_OPEN=/media/developer/lumen/manual-open
+last_side_binds=""
 prev=""
 prevapp=""
 last=0
@@ -99,6 +101,7 @@ wakeuntil=$((tick + 90))   # a boot counts as a wake; LG Home may take a while t
 wakefrom=0   # when the wake began, as YYYYMMDDHHMMSS in UTC; 0 for a boot, since the TV's log starts empty at each boot
 # a restart of the scripts (TV up over 5 minutes) is not a boot, so it leaves the app in front alone
 up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+wake_epoch=$((tick - ${up:-0}))
 [ "${up:-0}" -gt 300 ] && wakeuntil=0
 preloadat=$((tick + 60))   # once, after the boot rush; 0 when done
 STANDBY_PRELOAD_SECS=10
@@ -196,7 +199,7 @@ PY
 # the app in front changed from $2 to $1: into Live TV, the binds for it and the guide started hidden; out of it, the other binds and the guide closed
 guide_follow() {
   pick_side_apps
-  if [ ! -d "$APPS/$GUIDE" ]; then [ "$GUIDE" = none ] && guide_binds away; return; fi
+  if [ ! -d "$APPS/$GUIDE" ]; then guide_binds away; return; fi
   if [ "$1" = "$LIVETV" ]; then
     guide_binds live
     case "$GUIDE" in "$NATIVE_GUIDE"|"$OVERLAY") return ;; esac
@@ -326,12 +329,33 @@ quick_start() {
     echo "$(date +%T) quick settings: start hidden ($1): $r" >> /tmp/homehook.log ) &
 }
 
+# Re-read the key bindings when a side app is enabled, installed or removed
+# without a foreground change. Do not launch an overlay to refresh its keys.
+side_bind_state() {
+  for id in "$GUIDE" "$QUICK" "$OVERLAY"; do
+    [ -d "$APPS/$id" ] && printf '%s:' "$id" || printf 'none:'
+  done
+  [ ! -f "$OVERLAY_OFF-dock-off" ] && printf 'dock' || printf 'no-dock'
+}
+
+# Lumen records an explicit launch before it requests it. Limit it to the
+# current wake and the launch time; a saved launch must never affect the next boot.
+opened_from_lumen() {
+  [ -r "$MANUAL_OPEN" ] || return 1
+  IFS=' ' read -r stamp target extra < "$MANUAL_OPEN" || return 1
+  case "$stamp" in ''|*[!0-9]*) return 1 ;; esac
+  [ -n "$target" ] && [ -z "$extra" ] && [ "$stamp" -ge "$wake_epoch" ] &&
+    [ "$stamp" -le "$now" ] && [ $((now - stamp)) -le 10 ] || return 1
+  [ -z "$1" ] || [ "$target" = "$1" ]
+}
+
 # with power-on set to last input, a switch-on leaves the TV's own app in front
 wake_wanted () { [ ! -f "$NOWAKE_FLAG" ] && [ -f "$POWERON_SUM" ]; }
 # true if app $1 was opened by hand since the wake began: the TV's log has a launch of it that the TV's own last-input restore did not make.
 # One of LG's own apps counts only when Lumen opened it, since the TV opens those by itself too.
 opened_by_hand() {
   [ -n "$1" ] || return 1
+  opened_from_lumen "$1" && return 0
   line=$(grep "NL_APP_LAUNCH_BEGIN {\"app_id\":\"$1\"" /var/log/messages 2>/dev/null | grep -v '"mode":"last_input"' | tail -n 1)
   [ -n "$line" ] || return 1
   at=$(printf '%s' "$line" | cut -c1-19 | tr -dc 0-9)
@@ -342,6 +366,7 @@ opened_by_hand() {
 }
 # opens Lumen without waiting (a launch can take seconds right after a wake), unless the last one is still in flight; $1 is the app in front
 wake_open() {
+  opened_from_lumen "" && return
   [ "$launchpid" -gt 0 ] && [ -d "/proc/$launchpid" ] && return
   target=$(me_target) || return
   ( r=$(luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$target\"}" </dev/null 2>&1)
@@ -471,7 +496,7 @@ while true; do
   if [ "$pwstate" = Active ] && [ -n "$pwlast" ] && [ "$pwlast" != Active ] && [ "$pwlast" != "Screen Saver" ]; then woke=1; fi
   [ -n "$pwstate" ] && pwlast=$pwstate
   if [ "$woke" -eq 1 ]; then
-    wakeuntil=$((now + WAKE_SECS)); last=0; wakefrom=$(date -u +%Y%m%d%H%M%S)
+    wakeuntil=$((now + WAKE_SECS)); last=0; wakefrom=$(date -u +%Y%m%d%H%M%S); wake_epoch=$now
     quickat=$((now + QUICK_WAKE_SECS))
     echo "$(date +%T) wake (gap ${gap}s, power $pwstate)" >> /tmp/homehook.log
     # before the foreground query: right after a wake each query can take seconds
@@ -482,7 +507,15 @@ while true; do
   out=$(luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{}' </dev/null 2>/dev/null)
   front=$(me_in_front "$out") && lastme=$front
   app=$(printf '%s' "$out" | sed -n 's/.*"appId":"\([^"]*\)".*/\1/p')
-  if [ -n "$app" ] && [ "$app" != "$prevapp" ]; then guide_follow "$app" "$prevapp"; gear_bind; quick_start "$app in front"; prevapp=$app; note_recent "$app"; blsoon=$((now + 3)); fi
+  side_binds=$(side_bind_state)
+  if [ -n "$app" ] && [ "$app" != "$prevapp" ]; then
+    guide_follow "$app" "$prevapp"; gear_bind; quick_start "$app in front"
+    prevapp=$app; note_recent "$app"; blsoon=$((now + 3)); last_side_binds=$side_binds
+  elif [ -n "$app" ] && [ "$side_binds" != "$last_side_binds" ]; then
+    if [ "$app" = "$LIVETV" ] && [ -d "$APPS/$GUIDE" ]; then guide_binds live; else guide_binds away; fi
+    gear_bind
+    last_side_binds=$side_binds
+  fi
   if [ "$quickat" -gt 0 ] && [ "$now" -ge "$quickat" ]; then quickat=0; [ "$pwstate" = Active ] && quick_start "after a wake"; fi
   # wake: Lumen in front as soon as the screen is on, whatever the TV opened
   if [ -n "$front" ]; then [ "$mesince" -eq 0 ] && mesince=$now; else mesince=0; fi

@@ -812,10 +812,12 @@ impl Home {
         }
     }
 
-    fn animate_to_state(&mut self, d: &Draw, was_lower: bool, was_shift: f32, now: u32) {
+    fn viewport_lower(&self) -> bool {
+        self.drop.target() > 0.0
+    }
+
+    fn animate_focus(&mut self, d: &Draw, now: u32) {
         let look = &d.look;
-        let lower = self.lower();
-        let slid = if lower { 1.0 } else { 0.0 };
         let shown = self.focused_tile();
         let focus_ms = self.ms(look.focus_ms);
         let reduce_motion = self.reduce_motion;
@@ -840,6 +842,14 @@ impl Home {
             self.shine_x.go(tile_centre(col), self.ms(look.scroll_ms), &EASE_SCROLL, now);
         }
         self.shine_alpha.go(if shown && row == 0 { 1.0 } else { 0.0 }, self.ms(200.0), &EASE, now);
+    }
+
+    fn animate_to_state(&mut self, d: &Draw, was_lower: bool, was_shift: f32, now: u32) {
+        self.animate_focus(d, now);
+        let look = &d.look;
+        let lower = self.lower();
+        let slid = if lower { 1.0 } else { 0.0 };
+        let row = self.place_of(self.focus).0;
         let shift = if lower { self.shift_for(row) } else { 0.0 };
         if lower != was_lower {
             self.shift.go(shift, self.ms(if lower { look.down_ms } else { look.up_ms }), &if lower { [look.down_x1, look.down_y1, look.down_x2, look.down_y2] } else { [look.up_x1, look.up_y1, look.up_x2, look.up_y2] }, now);
@@ -884,7 +894,7 @@ impl Home {
     }
 
     pub fn hold(&mut self, d: &Draw, now: u32) {
-        let (was_lower, was_shift) = (self.lower(), self.shift.to_value());
+        let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         match self.zone {
             Zone::Folder if self.engaged => self.open_menu(true),
             Zone::Rows if self.engaged => {
@@ -916,7 +926,7 @@ impl Home {
     }
 
     pub fn key(&mut self, d: &Draw, key: Key, now: u32) -> Option<Action> {
-        let (was_lower, was_shift) = (self.lower(), self.shift.to_value());
+        let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         let was_top = (self.engaged && self.zone == Zone::Top).then_some(self.top_index);
         let was_in_rows = self.in_rows().then_some(self.focus);
         let action = self.react(key);
@@ -1170,6 +1180,11 @@ impl Home {
         }
         (0..self.tiles.len()).find_map(|at| {
             let (row, col) = self.place_of(at);
+            // At the top of Home the next row is only a preview. It belongs
+            // to keyboard/wheel navigation, not to pointer hit-testing.
+            if row > 0 && !self.viewport_lower() {
+                return None;
+            }
             let top = row_top(row) + self.row_offset(row, now);
             let left = tile_left(col) - TILE_GAP / 2.0;
             (x >= left && x < left + TILE_W + TILE_GAP && y >= top - 20.0 && y < top + TILE_H + 20.0).then_some((Zone::Rows, at))
@@ -1177,9 +1192,16 @@ impl Home {
     }
 
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
+        if !self.focus_at_pointer(x, y, now) {
+            return false;
+        }
+        self.animate_focus(d, now);
+        true
+    }
+
+    fn focus_at_pointer(&mut self, x: f32, y: f32, now: u32) -> bool {
         let target = self.hit(x, y, now);
-        let (was_lower, was_shift) = (self.lower(), self.shift.to_value());
-        let before = (self.engaged, self.zone, self.focus, self.top_index);
+        let before = (self.engaged, self.zone, self.focus, self.top_index, self.in_live);
         match target {
             Some((Zone::Top, at)) => {
                 self.engaged = true;
@@ -1192,17 +1214,13 @@ impl Home {
                 self.in_live = false;
                 self.focus = at;
             }
-            None if matches!(self.zone, Zone::Rows | Zone::Top) && self.moving.is_none() && !self.lower() => {
+            None if matches!(self.zone, Zone::Rows | Zone::Top) && self.moving.is_none() && !self.viewport_lower() => {
                 self.engaged = false;
                 self.zone = Zone::Rows;
             }
             None => {}
         }
-        let changed = before != (self.engaged, self.zone, self.focus, self.top_index);
-        if changed {
-            self.animate_to_state(d, was_lower, was_shift, now);
-        }
-        changed
+        before != (self.engaged, self.zone, self.focus, self.top_index, self.in_live)
     }
 
     pub fn resting_zone(&self) -> bool {
@@ -1210,7 +1228,7 @@ impl Home {
     }
 
     pub fn go_to_bar(&mut self, d: &Draw, now: u32) {
-        let (was_lower, was_shift) = (self.lower(), self.shift.to_value());
+        let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.engaged = true;
         self.zone = Zone::Rows;
         self.in_live = false;
@@ -1223,7 +1241,7 @@ impl Home {
         if self.tiles.len() <= self.bar_count {
             return;
         }
-        let (was_lower, was_shift) = (self.lower(), self.shift.to_value());
+        let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.engaged = true;
         self.zone = Zone::Rows;
         self.moving = None;
@@ -1233,7 +1251,7 @@ impl Home {
     }
 
     pub fn go_home(&mut self, d: &Draw, now: u32) {
-        let (was_lower, was_shift) = (self.lower(), self.shift.to_value());
+        let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.zone = Zone::Rows;
         self.moving = None;
         self.folder = None;
@@ -1273,7 +1291,7 @@ impl Home {
         if at >= self.bar_count {
             return false;
         }
-        let (was_lower, was_shift) = (self.lower(), self.shift.to_value());
+        let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.focus = at;
         self.animate_to_state(d, was_lower, was_shift, now);
         true
@@ -2469,7 +2487,19 @@ mod tests {
         home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { app: app(id), bg: [0.0; 3], focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 6;
         assert_eq!(home.hit(tile_centre(1), BAR_TILES_TOP + 70.0, 0), Some((Zone::Rows, 1)));
-        assert_eq!(home.hit(tile_centre(0), FIRST_GRID_TOP + 70.0, 0), Some((Zone::Rows, 6)));
+        assert_eq!(home.hit(tile_centre(0), FIRST_GRID_TOP + 5.0, 0), None, "the clipped row does not take pointer focus");
+        home.engaged = true;
+        home.focus = 6;
+        home.settle(0);
+        assert_eq!(home.hit(tile_centre(0), FIRST_GRID_TOP + home.row_offset(1, 0) + 70.0, 0), Some((Zone::Rows, 6)));
+        let offset = home.shift.target();
+        assert!(home.focus_at_pointer(tile_centre(0), BAR_TILES_TOP + home.row_offset(0, 0) + 70.0, 0));
+        assert_eq!(home.focus, 0);
+        assert_eq!(home.shift.target(), offset, "hovering the Dock does not pull the viewport back up");
+        assert!(home.viewport_lower());
+        home.engaged = false;
+        home.focus = 0;
+        home.settle(0);
         assert_eq!(home.hit(pill_left(2) + PILL / 2.0, PILL_TOP + PILL / 2.0, 0), Some((Zone::Top, 2)));
         assert_eq!(home.hit(960.0, 400.0, 0), None);
     }

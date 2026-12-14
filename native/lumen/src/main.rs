@@ -25,6 +25,7 @@ mod look;
 mod picker;
 mod preview;
 mod pictures;
+mod pointer;
 mod root;
 mod saver;
 mod saver_mode;
@@ -68,6 +69,7 @@ const PREFERENCES: &str = "luna://com.webos.service.systemservice/getPreferences
 const SETTINGS_FILE: &str = "lumen-config.json";
 const LAUNCH_POINTS_FILE: &str = "launch-points.json";
 const LOOK_FILE: &str = "look";
+const MANUAL_OPEN_FILE: &str = "manual-open";
 const APPS_WITHOUT_SETTINGS: usize = 24;
 const PLAIN_W: i32 = 384;
 const PLAIN_H: i32 = 216;
@@ -781,6 +783,11 @@ impl App {
 
     fn open(&mut self, id: String) {
         note!("open {}", id);
+        // The boot watcher must not pull Home back over an app or input the
+        // user just picked here, even before SAM's launch appears in its log.
+        if let Ok(since_epoch) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            store::write(MANUAL_OPEN_FILE, format!("{} {}\n", since_epoch.as_secs(), id).as_bytes());
+        }
         bus::call(LAUNCH, json!({"id": id}), 6000, move |reply| {
             if let Err(why) = reply {
                 note!("open {}: {}", id, why);
@@ -908,10 +915,21 @@ impl App {
 
     fn pointer_moved(&mut self, x: i32, y: i32) {
         self.touched_at = ticks();
-        if self.screen.is_some() || self.panel.is_some() || self.saver.is_some() || self.guide.is_some() || self.side.is_some() || self.hidden {
+        if self.saver.is_some() || self.guide.is_some() || self.hidden {
             return;
         }
         let (dx, dy) = (x as f32 * DESIGN_W / self.draw.gfx.screen_w as f32, y as f32 * DESIGN_H / self.draw.gfx.screen_h as f32);
+        if let Some(screen) = self.screen.as_mut() {
+            self.redraw |= screen.point(dx, dy, ticks());
+            return;
+        }
+        if let Some(panel) = self.panel.as_mut() {
+            self.redraw |= panel.point(dx, dy, ticks());
+            return;
+        }
+        if self.side.is_some() {
+            return;
+        }
         if let Some(lab) = self.lab.as_mut() {
             if lab.point(dx, dy) {
                 self.redraw = true;
@@ -925,7 +943,16 @@ impl App {
 
     fn pointer_on_something(&self, x: i32, y: i32) -> bool {
         let (dx, dy) = (x as f32 * DESIGN_W / self.draw.gfx.screen_w as f32, y as f32 * DESIGN_H / self.draw.gfx.screen_h as f32);
-        self.panel.is_some() || self.saver.is_some() || self.home.hit(dx, dy, ticks()).is_some() || !self.home.resting_zone()
+        if self.hidden {
+            return false;
+        }
+        if let Some(screen) = self.screen.as_ref() {
+            return screen.pointer_target(dx, dy);
+        }
+        if let Some(panel) = self.panel.as_ref() {
+            return panel.pointer_target(dx, dy);
+        }
+        self.saver.is_some() || self.home.hit(dx, dy, ticks()).is_some() || !self.home.resting_zone()
     }
 
     fn ok_down(&mut self) {

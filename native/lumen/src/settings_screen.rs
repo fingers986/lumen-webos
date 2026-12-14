@@ -217,7 +217,18 @@ struct Picture {
     category: String,
 }
 
+#[derive(Clone, Copy)]
+enum PointerTarget {
+    Row(usize),
+    Grid(usize),
+    Button,
+    Chip(usize),
+    Wallpaper(usize),
+    Key(usize, usize),
+}
+
 pub struct SettingsScreen {
+    pointer_hits: crate::pointer::Hits<PointerTarget>,
     config: Value,
     apps: Vec<App>,
     pub channels: Vec<ChannelTile>,
@@ -413,6 +424,7 @@ impl SettingsScreen {
         let mut enter = Anim::still(0.0);
         enter.go(1.0, if reduce_motion { 1.0 } else { 220.0 }, &EASE_OUT, now);
         SettingsScreen {
+            pointer_hits: crate::pointer::Hits::new(),
             config: if config.is_object() { config } else { json!({}) },
             apps,
             channels: Vec::new(),
@@ -1022,7 +1034,58 @@ impl SettingsScreen {
         }
     }
 
+    pub fn pointer_target(&self, x: f32, y: f32) -> bool {
+        self.pointer_hits.at(x, y).is_some_and(|target| {
+            self.held.as_ref().is_none_or(|held| matches!(target, PointerTarget::Grid(at) if at == held.index))
+        })
+    }
+
+    pub fn point(&mut self, x: f32, y: f32, now: u32) -> bool {
+        if !self.pointer_target(x, y) {
+            return false;
+        }
+        let before = (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at);
+        match self.pointer_hits.at(x, y) {
+            Some(PointerTarget::Row(at)) => {
+                if let Some(top) = self.stack.last_mut() {
+                    top.focus = at;
+                }
+            }
+            Some(PointerTarget::Grid(at)) => {
+                self.zone = Zone::Content;
+                self.grid_index = at;
+                self.button_lift.go(0.0, self.ms(160.0), &EASE_OUT, now);
+            }
+            Some(PointerTarget::Button) => {
+                self.zone = Zone::Button;
+                self.button_lift.go(1.0, self.ms(160.0), &EASE_OUT, now);
+            }
+            Some(PointerTarget::Chip(at)) => {
+                self.zone = Zone::Chips;
+                if self.wp_cat != at {
+                    self.wp_cat = at;
+                    self.wp_index = 0;
+                    self.wp_changed_at = now;
+                }
+                self.pill_alpha.go(1.0, self.ms(160.0), &EASE_OUT, now);
+            }
+            Some(PointerTarget::Wallpaper(at)) => {
+                self.zone = Zone::Content;
+                self.wp_index = at;
+                self.pill_alpha.go(0.22, self.ms(160.0), &EASE_OUT, now);
+            }
+            Some(PointerTarget::Key(row, col)) => self.key_at = (row, col),
+            None => return false,
+        }
+        let changed = before != (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at);
+        if changed {
+            self.lift_to(self.focus_code(), now);
+        }
+        changed
+    }
+
     pub fn key(&mut self, d: &Draw, key: Key, now: u32) -> Outcome {
+        self.pointer_hits.clear();
         self.start(d);
         let out = self.react(key, now);
         if matches!(self.page(), Page::Grid(_) | Page::Wallpaper) {
@@ -1376,6 +1439,7 @@ impl SettingsScreen {
     }
 
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
+        self.pointer_hits.clear();
         self.start(d);
         if self.drop_tiles {
             d.let_go(|key| key.starts_with("stile:") || key.starts_with("sicon:"));
@@ -1464,6 +1528,7 @@ impl SettingsScreen {
             let plate = Self::row_plate(d, focused);
             Self::plate(d, plate, x, y, ROW_W, ROW_H, scale, a);
             let (cx, cy) = (x + ROW_W / 2.0, y + ROW_H / 2.0);
+            self.pointer_hits.add(PointerTarget::Row(i), [cx - ROW_W * scale / 2.0, cy - ROW_H * scale / 2.0, ROW_W * scale, ROW_H * scale], Some([VIEW_TOP, view_bottom]));
             let at = |px: f32| cx + (px - cx) * scale;
             let base = cy + (baseline(y, ROW_H, 32.0) - cy) * scale;
             let ink = if focused { FOCUS_INK } else { WHITE };
@@ -1551,6 +1616,9 @@ impl SettingsScreen {
             let style = if focused { &KEY_FOCUS } else { &KEY_TEXT };
             let w = self.measure(d, &label, style);
             let (cx, cy) = (kx + kw / 2.0, ky + KEY_H / 2.0);
+            if alpha > 0.05 {
+                self.pointer_hits.add(PointerTarget::Key(r, c), [cx - kw * scale / 2.0, cy - KEY_H * scale / 2.0, kw * scale, KEY_H * scale], None);
+            }
             Self::write_scaled(d, &label, style, cx - w / 2.0 * scale, cy + (baseline(ky, KEY_H, 28.0) - cy) * scale, scale, alpha * if focused { 1.0 } else { 0.94 });
         }
     }
@@ -1698,6 +1766,9 @@ impl SettingsScreen {
             let (scale, rise) = if is_lifted { (LIFTED, 6.0) } else { (1.0 + (LIFT - 1.0) * f, LIFT_RISE * f) };
             let (w, h) = (TILE_W * scale, TILE_H * scale);
             let (bx, by) = (x + TILE_W / 2.0 - w / 2.0, y + TILE_H / 2.0 - rise - h / 2.0);
+            if alpha > 0.05 {
+                self.pointer_hits.add(PointerTarget::Grid(i), [bx, by, w, h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
+            }
             if f <= 0.0 && !is_lifted {
                 d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN, tile_alpha);
             } else {
@@ -1741,6 +1812,9 @@ impl SettingsScreen {
         let cy = HEADER_TOP + 36.0;
         let (sw, sh) = (w * scale, h * scale);
         let (x, y) = (right - sw, cy - sh / 2.0);
+        if alpha > 0.05 {
+            self.pointer_hits.add(PointerTarget::Button, [x, y, sw, sh], None);
+        }
         let key = format!("set:button:{}:{}:{}", w as i32, focused, self.reordering);
         let look = if focused {
             ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: Some((14.0, 30.0, 0.3)) }
@@ -1796,6 +1870,9 @@ impl SettingsScreen {
         }
         for (i, name) in categories.iter().enumerate() {
             let Some(&(cx, cw)) = chips.get(i) else { continue };
+            if alpha > 0.05 {
+                self.pointer_hits.add(PointerTarget::Chip(i), [cx + dx, CONTENT_TOP + 6.0, cw, CHIP_H], None);
+            }
             let on = i == self.wp_cat;
             let style = if on && chips_focused { &CHIP_FOCUS } else if on { &CHIP_ON } else { &CHIP };
             let w = self.measure(d, name, style);
@@ -1820,6 +1897,9 @@ impl SettingsScreen {
             let scale = 1.0 + 0.1 * f;
             let (w, h) = (WP_THUMB_W * scale, WP_THUMB_H * scale);
             let (tx, ty) = (x + WP_THUMB_W / 2.0 - w / 2.0, y + WP_THUMB_H / 2.0 - 6.0 * f - h / 2.0);
+            if alpha > 0.05 {
+                self.pointer_hits.add(PointerTarget::Wallpaper(i), [tx, ty, w, h], Some([top - 20.0, top + WP_VIEW_H]));
+            }
             if f > 0.0 {
                 let shadow = Self::shape(d, "set:thumb-shadow", WP_THUMB_W, WP_THUMB_H, 22.0, SHAPE_MARGIN, ShapeLook { fill: [0.0, 0.0, 0.0, 0.0], rim: 0.0, shadow: Some((26.0, 40.0, 0.42)) });
                 d.picture(shadow, tx - SHAPE_MARGIN * scale, ty - SHAPE_MARGIN * scale, w + 2.0 * SHAPE_MARGIN * scale, h + 2.0 * SHAPE_MARGIN * scale, alpha * f);
@@ -1883,6 +1963,17 @@ fn install_each(side: tv::SideApps, mut left: Vec<&'static str>, mut lines: Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_focus_ignores_empty_space_below_a_visible_row() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.pointer_hits.add(PointerTarget::Row(2), [0.0, 10.0, 100.0, 30.0], Some([20.0, 30.0]));
+        assert!(screen.point(30.0, 25.0, 0));
+        assert_eq!(screen.focus(), 2);
+        assert!(!screen.pointer_target(30.0, 38.0));
+        assert!(!screen.point(30.0, 38.0, 1));
+        assert_eq!(screen.focus(), 2);
+    }
 
     #[test]
     fn a_long_list_keeps_the_focused_row_in_the_middle_until_its_end() {

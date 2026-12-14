@@ -282,7 +282,15 @@ impl Place {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PointerTarget {
+    Cell(usize, usize),
+    Menu(usize),
+    Input(usize),
+}
+
 pub struct ControlCenter {
+    pointer_hits: crate::pointer::Hits<PointerTarget>,
     kind: Kind,
     grid: Grid,
     corner: (f32, f32),
@@ -346,6 +354,7 @@ impl ControlCenter {
         };
         let button = if kind == Kind::Controls { CONTROLS_BUTTON } else { INPUTS_BUTTON };
         ControlCenter {
+            pointer_hits: crate::pointer::Hits::new(),
             kind,
             grid: GRID,
             corner: (RIGHT_EDGE, PANEL_TOP),
@@ -394,7 +403,43 @@ impl ControlCenter {
         }
     }
 
+    pub fn pointer_target(&self, x: f32, y: f32) -> bool {
+        !self.closing && self.pointer_hits.at(x, y).is_some()
+    }
+
+    pub fn point(&mut self, x: f32, y: f32, now: u32) -> bool {
+        if self.closing {
+            return false;
+        }
+        let before = self.focused_bead();
+        match self.pointer_hits.at(x, y) {
+            Some(PointerTarget::Cell(row, col)) if self.menu.is_none() => {
+                if self.row != row || cell_at(self.grid, row, self.x).1 != col {
+                    self.go_to(row, col);
+                }
+            }
+            Some(PointerTarget::Menu(index)) => {
+                if let Some(menu) = self.menu.as_mut().filter(|m| m.ends_at.is_none()) {
+                    menu.index = index;
+                }
+            }
+            Some(PointerTarget::Input(index)) => {
+                if self.input_index != index {
+                    self.input_index = index;
+                    self.bottom_down = None;
+                }
+            }
+            _ => return false,
+        }
+        let changed = self.focused_bead() != before;
+        if changed {
+            self.lift_focused(before, now);
+        }
+        changed
+    }
+
     pub fn key(&mut self, d: &Draw, key: Key, now: u32) -> Outcome {
+        self.pointer_hits.clear();
         if self.look != d.look {
             self.look = d.look.clone();
         }
@@ -880,7 +925,12 @@ impl ControlCenter {
                 let (cx, cy) = (rx + (cx - rx) * rk, ry + (cy - (top + r as f32 * step)) * rk);
                 let (cx, cy) = place.at(cx, cy);
                 let k = rk * place.ink() * (sx * sy).sqrt();
-                self.draw_cell(d, cell, cx, cy, w * sx * rk * place.sx, h * sy * rk * place.sy, k, f.clamp(0.0, 1.0), alpha, ink, &values);
+                let (w, h) = (w * sx * rk * place.sx, h * sy * rk * place.sy);
+                if self.menu.is_none() && alpha > 0.05 {
+                    let col = (x / step).round() as usize;
+                    self.pointer_hits.add(PointerTarget::Cell(r, col), [cx - w / 2.0, cy - h / 2.0, w, h], None);
+                }
+                self.draw_cell(d, cell, cx, cy, w, h, k, f.clamp(0.0, 1.0), alpha, ink, &values);
             }
         }
         if self.menu.is_none() {
@@ -949,6 +999,9 @@ impl ControlCenter {
             if a <= 0.0 {
                 continue;
             }
+            if menu.ends_at.is_none() && a > 0.05 {
+                self.pointer_hits.add(PointerTarget::Menu(j), [s.cx - s.hw, s.cy - s.hh, 2.0 * s.hw, 2.0 * s.hh], None);
+            }
             let k = (s.hh / (OPT_H / 2.0)).min(s.hw / (CONTROLS_W / 2.0));
             let row = Row { width: CONTROLS_W, mark: Mark::Glyph(list_glyph(cell), 34), mark_box: 34.0, name: label, sub: None, ink: if *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
             Self::row_inside(d, &row, s.cx, s.cy, k, a);
@@ -991,6 +1044,9 @@ impl ControlCenter {
             let lift = 1.0 + (PRESS_LIFT - 1.0) * f;
             let (w, h) = (INPUTS_W * lift * (1.0 + p * 0.45) * rk * place.sx, OPT_H * lift * (1.0 - p) * rk * place.sy);
             let k = lift * rk * place.ink();
+            if seen > 0.05 {
+                self.pointer_hits.add(PointerTarget::Input(i), [cx - w / 2.0, cy - h / 2.0, w, h], None);
+            }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
             let icon = Self::input_icon(d, &input.icon);
             let row = Row { width: INPUTS_W, mark: Mark::Picture(icon), mark_box: 40.0, name: &input.label, sub: None, ink: GLYPH_INK };
@@ -1003,6 +1059,7 @@ impl ControlCenter {
     }
 
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
+        self.pointer_hits.clear();
         if self.look != d.look {
             self.look = d.look.clone();
         }
@@ -1107,6 +1164,17 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_focus_uses_the_painted_cell_and_ignores_empty_space() {
+        let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &Look::defaults());
+        panel.pointer_hits.add(PointerTarget::Cell(1, 2), [10.0, 10.0, 20.0, 20.0], None);
+        assert!(panel.point(20.0, 20.0, 100));
+        assert_eq!((panel.row, panel.x), (1, 2));
+        assert!(!panel.pointer_target(20.0, 80.0));
+        assert!(!panel.point(20.0, 80.0, 101));
+        assert_eq!((panel.row, panel.x), (1, 2));
+    }
 
     #[test]
     fn closing_pinches_back_toward_its_button_and_is_gone_once_it_has_faded() {
