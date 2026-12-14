@@ -18,11 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify test source
         run: |
-          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           test "$(git diff --name-only "$SOURCE_SHA" HEAD)" = ".github/workflows/lumen-test-ipk.yml"
       - uses: actions/setup-node@v4
         with:
@@ -41,28 +41,53 @@ jobs:
           mkdir -p "$(dirname "$WEBOS_SDK")"
           curl --retry 3 -fsSL "https://github.com/openlgtv/buildroot-nc4/releases/download/$SDK_RELEASE/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz" | tar -xz -C "$(dirname "$WEBOS_SDK")"
           "$WEBOS_SDK/relocate-sdk.sh"
+      - name: Match the Overlay version to Native, as the release workflow does
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          directory = Path('native/lumen')
+          version = json.loads((directory / 'appinfo.json').read_text())['version']
+          p = directory / 'appinfo-overlay.json'
+          overlay = json.loads(p.read_text())
+          overlay['version'] = version
+          p.write_text(json.dumps(overlay, indent=2) + '\n')
+          PY
       - name: ARM build and packaging
+        id: pack
         run: sh tools/build_native.sh
-      - name: Check packages and write checksums
+      - name: Check package IDs, architecture and assets
         run: |
           set -euo pipefail
           cd "$LUMEN_BUILD_DIR"
           files=(com.samrenfrew.lumen.native_3.2.0_arm.ipk com.samrenfrew.lumen.native.overlay_3.2.0_arm.ipk)
-          for ipk in "${files[@]}"; do
-            test -s "$ipk"
-            ar t "$ipk"
-            unpack="$(mktemp -d)"
-            ar p "$ipk" data.tar.gz | tar -xz -C "$unpack"
-            payload="$(find "$unpack" -type f \( -name lumen -o -name lumen-overlay \) -print -quit)"
-            test -n "$payload"
-            file "$payload" | tee /dev/stderr | grep -F 'ELF 32-bit LSB'
-            readelf -h "$payload" | grep -E 'Machine:[[:space:]]+ARM'
-            grep -Fq 'chromium-browser-chrome-dark.png' "$(find "$unpack" -name catalog.tsv -print -quit)"
-            test -n "$(find "$unpack" -name chromium-browser-chrome-dark.png -print -quit)"
-          done
           sha256sum "${files[@]}" | tee SHA256SUMS.txt
           printf '%s\n' "$SOURCE_SHA" > SOURCE_COMMIT.txt
+          for ipk in "${files[@]}"; do
+            app="${ipk%_3.2.0_arm.ipk}"
+            unpack="$(mktemp -d)"
+            ar p "$ipk" data.tar.gz | tar -xz -C "$unpack"
+            dir="$unpack/usr/palm/applications/$app"
+            printf 'Contents for %s\n' "$app"
+            find "$dir" -type f | grep -E 'catalog.tsv|chromium|appinfo.json|/lumen(-overlay)?$' || true
+            python3 - "$dir" "$app" <<'PY'
+          import json, sys
+          from pathlib import Path
+          d, app = Path(sys.argv[1]), sys.argv[2]
+          info = json.loads((d / 'appinfo.json').read_text())
+          assert (info['id'], info['version']) == (app, '3.2.0'), info
+          f = (d / info['main']).read_bytes()
+          assert f[:6] == bytes.fromhex('7f454c460101') and int.from_bytes(f[18:20], 'little') == 40, 'Expected ARMv7 ELF32'
+          asset = 'chromium-browser-chrome-dark.png'
+          source_png = Path('${{ github.workspace }}/app/public/icons/apps') / asset
+          cat = (d / 'assets/catalog.tsv').read_text()
+          assert asset in cat, 'Chromium catalogue entry missing in package'
+          assert (d / 'icons/apps' / asset).read_bytes() == source_png.read_bytes(), 'Chromium PNG differs from source'
+          print(f"Verified {app} {info['version']}: ARMv7 ELF32, Chromium mapping and exact PNG")
+          PY
+          done
       - uses: actions/upload-artifact@v4
+        if: always() && steps.pack.outcome == 'success'
         with:
           name: lumen-3.2.0-f069643-arm
           path: test-ipks/
