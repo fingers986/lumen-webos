@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      LUMEN_BUILD_DIR: ${{ runner.temp }}/lumen-ipks
+      LUMEN_BUILD_DIR: ${{ github.workspace }}/test-ipks
       LUMEN_SOURCE_TREE: 82c4d455eb0a2f06a3500f353b06a52dca8d511e
       ORIGINAL_BUILD_SHA: e4be39d2a7012ccd99ed9c24e9d94ba03f463893
     steps:
