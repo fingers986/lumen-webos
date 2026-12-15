@@ -1562,6 +1562,10 @@ impl SettingsScreen {
         d.picture(tex, cx - sw / 2.0, cy - sh / 2.0, sw, sh, alpha);
     }
 
+    pub(crate) fn dim_backdrop(d: &Draw, shown: f32) {
+        d.fill(0.0, 0.0, DESIGN_W, DESIGN_H, 0.0, [0.0, 0.0, 0.0, 0.25 * shown]);
+    }
+
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
         self.pointer_hits.clear();
         self.start(d);
@@ -1590,6 +1594,9 @@ impl SettingsScreen {
         }
         d.veil();
         d.blend_over(GL_ZERO, GL_ONE);
+        if !d.gfx.drawing_layer() {
+            Self::dim_backdrop(d, 1.0);
+        }
         let t = self.enter.at(now);
         let (dx, alpha) = (36.0 * (1.0 - t), t);
         match self.page() {

@@ -147,7 +147,7 @@ impl Curtain {
         self.leaving.is_none() || first
     }
 
-    pub fn show(&mut self, d: &Draw, bands: &[[f32; 4]], now: u32) {
+    pub fn show(&mut self, d: &Draw, bands: &[[f32; 4]], settings_backdrop: bool, now: u32) {
         let shown = self.shown(now);
         d.gfx.into_screen();
         unsafe {
@@ -155,6 +155,9 @@ impl Curtain {
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         }
         d.picture(d.veil_backdrop, 0.0, 0.0, DESIGN_W, DESIGN_H, shown);
+        if settings_backdrop {
+            SettingsScreen::dim_backdrop(d, shown);
+        }
         if self.leaving.is_some() {
             return d.picture_part(self.layer, WHOLE, [0.0, d.look.screen_drop * (1.0 - shown), DESIGN_W, DESIGN_H], shown);
         }

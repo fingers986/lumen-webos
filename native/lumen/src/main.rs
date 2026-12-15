@@ -1706,7 +1706,12 @@ impl App {
                 (None, None, Some(screen)) => screen.bands(),
                 _ => Vec::new(),
             };
-            c.show(&self.draw, &bands, now);
+            let settings_backdrop = match c.leaving.as_ref() {
+                Some(curtain::Leaving::Settings(_)) => true,
+                Some(curtain::Leaving::Guide(_)) => false,
+                None => self.guide.is_none() && self.screen.is_some(),
+            };
+            c.show(&self.draw, &bands, settings_backdrop, now);
             self.home.toast_over(&mut self.draw, now);
         }
         if c.done(&self.draw.look, now) {
