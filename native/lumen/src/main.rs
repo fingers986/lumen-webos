@@ -75,7 +75,7 @@ const APPS_WITHOUT_SETTINGS: usize = 24;
 const PLAIN_W: i32 = 384;
 const PLAIN_H: i32 = 216;
 const BOOT_WINDOW_MS: u128 = 5000;
-const HOME_SAVER_IDLE_MS: u32 = 30_000;
+const HOME_DOCK_IDLE_MS: u32 = 30_000;
 const APP_LIST_REFRESH_MS: u32 = 15_000;
 const TILE_CONTEXT_HOLD_MS: u32 = 300;
 const SHOT_SETTLED_MS: u32 = 100_000;
@@ -191,13 +191,13 @@ fn preview_app_order(order: &[String], visible: &HashSet<String>, id: &str, by: 
     }).collect())
 }
 
-// Count uninterrupted time on eligible Home for the 30-second screensaver shortcut.
+// Count only uninterrupted time on an eligible Home, independent of the screensaver.
 fn home_idle_left(since: &mut Option<u32>, eligible: bool, now: u32) -> Option<u32> {
     if !eligible {
         *since = None;
         return None;
     }
-    Some(HOME_SAVER_IDLE_MS.saturating_sub(now.wrapping_sub(*since.get_or_insert(now))))
+    Some(HOME_DOCK_IDLE_MS.saturating_sub(now.wrapping_sub(*since.get_or_insert(now))))
 }
 
 fn shortcut_input_id<'a>(configured: &'a [String], known: Option<&[inputs::Input]>) -> Option<&'a str> {
@@ -394,33 +394,28 @@ impl App {
         self.show_live();
     }
 
-    fn current_home_wallpaper(&self) -> Option<(Decoded, bool)> {
+    fn show_wallpaper(&mut self) {
         if self.settings.wallpaper_type == "plain" {
+            self.home.night = self.is_night();
+            self.home.print = false;
             let (w, h) = (PLAIN_W, PLAIN_H);
-            return Some((Decoded { rgba: wallpaper::plain(w, h), w, h }, false));
+            let fade = self.shown_once;
+            self.home.set_wallpaper(&mut self.draw, &Decoded { rgba: wallpaper::plain(w, h), w, h }, fade, ticks());
+            self.home.caption = None;
+            self.redraw = true;
+            return;
         }
         let bundled = format!("{}/wallpaper.jpg", self.draw.app_dir);
-        decoded(&store::path(wallpaper::SHOWN)).map(|picture| (picture, true))
-            .or_else(|| decoded(&bundled).map(|picture| (picture, false)))
-    }
-
-    fn show_wallpaper(&mut self) {
-        let Some((picture, from_store)) = self.current_home_wallpaper() else { return note!("wallpaper: none could be read") };
-        let plain = self.settings.wallpaper_type == "plain";
+        let kept = decoded(&store::path(wallpaper::SHOWN));
+        let from_store = kept.is_some();
+        let Some(picture) = kept.or_else(|| decoded(&bundled)) else { return note!("wallpaper: none could be read") };
         self.home.night = self.is_night();
-        self.home.print = !plain && self.settings.print_look;
-        let now = ticks();
-        self.home.set_wallpaper(&mut self.draw, &picture, self.shown_once, now);
-        if let Some(idle) = self.saver.as_mut().filter(|s| s.uses_home_wallpaper()) {
-            idle.set_home_wallpaper(&mut self.draw, &picture, self.home.night, now);
-        }
-        self.home.caption = if plain {
-            None
-        } else {
-            let listed = std::fs::read_to_string(format!("{}/assets/wallpapers.tsv", self.draw.app_dir)).unwrap_or_default();
-            let pick = if from_store { store::read(wallpaper::SHOWN_PICK) } else { None };
-            pick.and_then(|pick| wallpaper::caption_of(&listed, pick.trim())).filter(|_| self.settings.captions)
-        };
+        self.home.print = self.settings.print_look;
+        let fade = self.shown_once;
+        self.home.set_wallpaper(&mut self.draw, &picture, fade, ticks());
+        let listed = std::fs::read_to_string(format!("{}/assets/wallpapers.tsv", self.draw.app_dir)).unwrap_or_default();
+        let pick = if from_store { store::read(wallpaper::SHOWN_PICK) } else { None };
+        self.home.caption = pick.and_then(|pick| wallpaper::caption_of(&listed, pick.trim())).filter(|_| self.settings.captions);
         self.redraw = true;
     }
 
@@ -1041,7 +1036,7 @@ impl App {
     fn change_wallpaper_if_due(&mut self) {
         let minutes = self.settings.wp_auto_minutes;
         let in_lumen = !self.hidden && self.guide.is_none() && self.screen.is_none();
-        let on_home = in_lumen && self.saver.as_ref().is_none_or(saver::Saver::uses_home_wallpaper);
+        let on_home = in_lumen && self.saver.is_none();
         if !self.wallpaper_clock.due(on_home, in_lumen, ticks(), minutes) {
             return;
         }
@@ -1148,7 +1143,9 @@ impl App {
         if self.quit_at.is_some() {
             return;
         }
-        self.home_idle_since = None;
+        if self.wake_idle_dock(self.touched_at) {
+            return;
+        }
         if self.saver.is_some() {
             return self.saver_key(key);
         }
@@ -1189,8 +1186,7 @@ impl App {
         self.pointer_press = None;
         let now = ticks();
         self.touched_at = now;
-        self.home_idle_since = None;
-        if self.held_since.is_some()
+        if self.wake_idle_dock(now) || self.held_since.is_some()
             || self.saver.is_some() || self.saver_at.is_some() || self.lab.is_some()
         {
             return;
@@ -1217,7 +1213,9 @@ impl App {
         if self.hidden || self.quit_at.is_some() || self.saver_at.is_some() {
             return;
         }
-        self.home_idle_since = None;
+        if self.wake_idle_dock(self.touched_at) {
+            return;
+        }
         let (dx, dy) = self.pointer_coords(x, y);
         if let Some(press) = self.pointer_press.as_mut() {
             if press.near((dx, dy)) {
@@ -1294,7 +1292,9 @@ impl App {
         }
         self.touched_at = ticks();
         self.pointer_press = None;
-        self.home_idle_since = None;
+        if self.wake_idle_dock(self.touched_at) {
+            return;
+        }
         let start = self.pointer_coords(x, y);
         let at = ticks();
         let Some(target) = self.pointer_target(start, at) else { return };
@@ -1392,9 +1392,7 @@ impl App {
 
     fn ok_down(&mut self) {
         self.pointer_press = None;
-        self.touched_at = ticks();
-        self.home_idle_since = None;
-        if self.held_since.is_some() {
+        if self.wake_idle_dock(ticks()) || self.held_since.is_some() {
             return;
         }
         let can_hold = match &self.screen {
@@ -1428,26 +1426,50 @@ impl App {
         }
     }
 
-    fn idle_wait_ms(&mut self, now: u32) -> Option<u32> {
-        let on_home = !self.hidden && self.shown_once && !self.on_its_own()
+    fn wake_idle_dock(&mut self, now: u32) -> bool {
+        self.home_idle_since = None;
+        let woke = self.home.show_idle_wallpaper(false, now);
+        self.redraw |= woke;
+        woke
+    }
+
+    fn home_dock_wait_ms(&mut self, now: u32) -> Option<u32> {
+        let eligible = self.settings.home_dock_after_idle && self.shown_once && !self.hidden && !self.on_its_own()
             && self.quit_at.is_none() && self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
             && self.lab.is_none() && self.saver.is_none() && self.saver_at.is_none() && self.curtain.is_none()
-            && self.held_since.is_none() && self.pointer_press.is_none() && self.home.can_start_idle_saver();
-        let shortcut = home_idle_left(&mut self.home_idle_since, on_home && self.settings.home_dock_after_idle, now);
-        let timer_ms = self.settings.idle_seconds * 1000;
-        let timer = (on_home && self.settings.saver_enabled && timer_ms != 0)
-            .then(|| timer_ms.saturating_sub(now.wrapping_sub(self.touched_at)));
-        if shortcut == Some(0) {
-            self.home_idle_since = None;
-            self.open_idle_saver(now);
+            && self.held_since.is_none() && self.pointer_press.is_none() && self.home.can_hide_idle_dock();
+        let Some(left) = home_idle_left(&mut self.home_idle_since, eligible, now) else {
+            self.wake_idle_dock(now);
+            return None;
+        };
+        if self.home.idle_wallpaper_active() {
             return None;
         }
-        if timer == Some(0) {
-            self.home_idle_since = None;
+        if left == 0 {
+            self.redraw |= self.home.show_idle_wallpaper(true, now);
+            return None;
+        }
+        Some(left)
+    }
+
+    fn idle_wait_ms(&mut self) -> Option<u32> {
+        // This is the standalone slideshow timer. Home's After idle retains
+        // its own wallpaper and has priority while the shortcut is enabled.
+        if self.settings.home_dock_after_idle || !self.settings.saver_enabled {
+            return None;
+        }
+        let idle_ms = self.settings.idle_seconds * 1000;
+        let on_home = self.screen.is_none() && self.lab.is_none() && self.panel.is_none() && self.saver.is_none() && self.guide.is_none();
+        if idle_ms == 0 || self.hidden || self.on_its_own() || !on_home || self.saver_at.is_some() {
+            return None;
+        }
+        let left_alone = ticks().wrapping_sub(self.touched_at);
+        if left_alone >= idle_ms {
             self.open_saver();
+            self.redraw = true;
             return None;
         }
-        shortcut.into_iter().chain(timer).min()
+        Some(idle_ms - left_alone)
     }
 
     fn hold_wait_ms(&mut self, now: u32) -> Option<u32> {
@@ -1479,7 +1501,7 @@ impl App {
 
     fn relaunched(&mut self, parameters: Value) {
         self.touched_at = ticks();
-        self.home_idle_since = None;
+        self.wake_idle_dock(self.touched_at);
         if self.alone && side_apps::is_home_press(&parameters) {
             note!("relaunch {}: Home pressed over the screensaver, so it closes", parameters);
             return self.close_saver();
@@ -1581,8 +1603,7 @@ impl App {
             }
             SDL_WINDOWEVENT_FOCUS_GAINED => {
                 self.hidden = false;
-                self.touched_at = ticks();
-                self.home_idle_since = None;
+                self.wake_idle_dock(ticks());
                 self.redraw = true;
                 self.read_open_apps();
                 self.refresh_launch_points();
@@ -2174,7 +2195,8 @@ fn run() -> i32 {
         let now = ticks();
         let hold_wait = app.hold_wait_ms(now);
         let pointer_hold_wait = app.pointer_hold_wait_ms(now);
-        let idle_saver_wait = app.idle_wait_ms(now);
+        let idle_saver_wait = app.idle_wait_ms();
+        let idle_dock_wait = app.home_dock_wait_ms(ticks());
         let app_list_wait = app.launch_points_wait_ms(ticks());
         let sound_mode_wait = if app.hidden { None } else { app.panel.as_mut().and_then(|panel| panel.sound_mode_wait_ms(ticks())) };
         app.preview_tick(ticks());
@@ -2185,7 +2207,7 @@ fn run() -> i32 {
             app.panel.as_mut().and_then(|panel| panel.open_wait_ms(ticks()))
         };
         let hold_wait = hold_wait.into_iter().chain(pointer_hold_wait).chain(app.guide_wait_ms()).chain(idle_saver_wait)
-            .chain(app_list_wait).chain(app.preview.wait_ms(ticks())).chain(sound_mode_wait).chain(side_wait).chain(cache_wait).chain(panel_open_wait).min();
+            .chain(idle_dock_wait).chain(app_list_wait).chain(app.preview.wait_ms(ticks())).chain(sound_mode_wait).chain(side_wait).chain(cache_wait).chain(panel_open_wait).min();
         if !app.boot_written && first_frame_shown && app.began.elapsed().as_millis() >= BOOT_WINDOW_MS {
             app.write_boot_line();
         }

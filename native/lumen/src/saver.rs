@@ -121,7 +121,6 @@ pub struct Saver {
     pub id: u64,
     setup: Setup,
     print_layer: Tex,
-    home_wallpaper: bool,
     deliver: Deliver,
     photo_ms: u32,
     opened_at: u32,
@@ -157,6 +156,35 @@ pub fn clock_spot(d: &mut Draw, weather: Option<&Weather>, forecast: Forecast, u
     let row2 = 14.0 + DATE_LINE;
     let extra = ((need - CLOCK_H - row2) / 2.0).max(0.0);
     (CLOCK_LEFT, BOTTOM - row2 - extra - CLOCK_BELOW)
+}
+
+pub(crate) fn draw_idle_right(d: &mut Draw, date: &str, weather: Option<&Weather>, alpha: f32) {
+    if alpha <= 0.0 { return; }
+    if let Some(t) = d.text(date, &LINE) {
+        t.draw(d, RIGHT - t.advance, DATE_BASELINE, alpha);
+    }
+    if let Some(weather) = weather {
+        draw_weather_right(d, weather, alpha);
+    }
+}
+
+fn draw_weather_right(d: &mut Draw, w: &Weather, alpha: f32) -> f32 {
+    let temp = d.text(&format!("{}°", w.temp), &LINE);
+    let cond = d.text(&w.label, &LINE);
+    let width = WEATHER_ICON + 10.0 + temp.map_or(0.0, |t| t.advance) + cond.map_or(0.0, |c| 12.0 + c.advance);
+    let x = RIGHT - width;
+    let icon = d.glyph(weather::icon(w.kind, w.day), WEATHER_ICON as i32, 1.8);
+    d.inked_picture(icon, x, WEATHER_ICON_TOP + 2.0, WEATHER_ICON, WEATHER_ICON, [0.0, 0.0, 0.0, 0.6 * alpha]);
+    d.inked_picture(icon, x, WEATHER_ICON_TOP, WEATHER_ICON, WEATHER_ICON, [INK[0], INK[1], INK[2], alpha]);
+    let mut at = x + WEATHER_ICON + 10.0;
+    if let Some(t) = temp {
+        t.draw(d, at, WEATHER_BASELINE, alpha);
+        at += t.advance + 12.0;
+    }
+    if let Some(c) = cond {
+        c.draw(d, at, WEATHER_BASELINE, alpha);
+    }
+    width
 }
 
 fn ease(x: f32) -> f32 {
@@ -212,7 +240,6 @@ impl Saver {
             id: OPENED.fetch_add(1, Ordering::Relaxed) + 1,
             setup,
             print_layer: Tex::default(),
-            home_wallpaper: false,
             deliver,
             photo_ms,
             opened_at: now,
@@ -247,35 +274,6 @@ impl Saver {
         self.ask_at = None;
         let (id, deliver) = (self.id, self.deliver.clone());
         fetch(&self.setup, w, h, move |frame| deliver(id, frame));
-    }
-
-    pub(crate) fn follow_home_wallpaper(&mut self) {
-        self.home_wallpaper = true;
-        self.ask_at = None;
-    }
-
-    pub(crate) fn uses_home_wallpaper(&self) -> bool {
-        self.home_wallpaper
-    }
-
-    pub(crate) fn set_home_wallpaper(&mut self, d: &mut Draw, picture: &Decoded, night: bool, now: u32) {
-        if !self.home_wallpaper || self.leaving_at.is_some() {
-            return;
-        }
-        let mut raw = d.gfx.upload_rgba(&picture.rgba, picture.w, picture.h);
-        let frame = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
-        d.gfx.stretched_over(&frame);
-        unsafe { glDisable(GL_BLEND); }
-        d.copy_dimmed(raw, crate::wallpaper::home_crop(raw.w, raw.h), crate::wallpaper::home_light(night));
-        d.gfx.free(&mut raw);
-        d.gfx.into_screen();
-        d.gfx.free(&mut self.previous);
-        self.previous = std::mem::replace(&mut self.shown, frame);
-        self.stepped_from = (self.previous.tex != 0).then_some((self.previous, self.shown_since, now, self.fade_ms(CROSSFADE_MS)));
-        self.shown_since = now;
-        if self.shown_at.is_none() {
-            self.show(now);
-        }
     }
 
     pub fn arrived(&mut self, d: &mut Draw, frame: Option<Decoded>, now: u32) {
@@ -325,11 +323,8 @@ impl Saver {
         if !self.gone_back() && self.incoming.tex != 0 && now >= self.swap_at + crossfade {
             self.take_incoming(d, now);
         }
-        if self.stepped_from.is_some_and(|(_, _, at, ms)| now.wrapping_sub(at) >= ms) {
+        if self.stepped_from.is_some_and(|(_, _, at, ms)| now >= at + ms) {
             self.stepped_from = None;
-            if self.home_wallpaper {
-                d.gfx.free(&mut self.previous);
-            }
         }
         if self.leaving_at.is_none() && !self.asking && self.incoming.tex == 0 && self.ask_at.is_some_and(|at| now >= at) {
             self.ask(DESIGN_W as i32, DESIGN_H as i32);
@@ -384,7 +379,7 @@ impl Saver {
     }
 
     fn zooms(&self) -> bool {
-        !self.home_wallpaper && !self.setup.reduce_motion && self.shown.tex != 0
+        !self.setup.reduce_motion && self.shown.tex != 0
     }
 
     pub fn redraw_due(&mut self, now: u32) -> bool {
@@ -400,7 +395,7 @@ impl Saver {
     }
 
     fn arrow_available(&self, key: Key, now: u32) -> bool {
-        if self.home_wallpaper || self.shown.tex == 0 || self.leaving_at.is_some() {
+        if self.shown.tex == 0 || self.leaving_at.is_some() {
             return false;
         }
         match key {
@@ -444,7 +439,7 @@ impl Saver {
     }
 
     fn zoomed(&self, picture: Tex, since: u32, now: u32, alpha: f32, d: &Draw) {
-        let grown = if self.home_wallpaper || self.setup.reduce_motion { 0.0 } else { zoom_after(now.saturating_sub(since)) };
+        let grown = if self.setup.reduce_motion { 0.0 } else { zoom_after(now.saturating_sub(since)) };
         let (w, h) = (DESIGN_W * (1.0 + grown), DESIGN_H * (1.0 + grown));
         d.picture(picture, (DESIGN_W - w) / 2.0, (DESIGN_H - h) / 2.0, w, h, alpha);
     }
@@ -460,7 +455,6 @@ impl Saver {
     }
 
     pub fn key(&mut self, d: &mut Draw, key: Key, now: u32) -> Outcome {
-        if self.home_wallpaper { return self.close_on_key(now); }
         if self.shown.tex != 0 && self.leaving_at.is_none() {
             match key {
                 Key::Left => self.step_back(d, now),
@@ -649,22 +643,7 @@ impl Saver {
         }
         let large = self.forecast == Forecast::Large;
         if let Some(w) = self.weather.clone().filter(|_| self.weather_line && !large) {
-            let temp = d.text(&format!("{}°", w.temp), &LINE);
-            let cond = d.text(&w.label, &LINE);
-            let width = WEATHER_ICON + 10.0 + temp.map_or(0.0, |t| t.advance) + cond.map_or(0.0, |c| 12.0 + c.advance);
-            let x = RIGHT - width;
-            let icon = d.glyph(weather::icon(w.kind, w.day), WEATHER_ICON as i32, 1.8);
-            d.inked_picture(icon, x, WEATHER_ICON_TOP + 2.0, WEATHER_ICON, WEATHER_ICON, [0.0, 0.0, 0.0, 0.6 * alpha]);
-            d.inked_picture(icon, x, WEATHER_ICON_TOP, WEATHER_ICON, WEATHER_ICON, [INK[0], INK[1], INK[2], alpha]);
-            let mut at = x + WEATHER_ICON + 10.0;
-            if let Some(t) = temp {
-                t.draw(d, at, WEATHER_BASELINE, alpha);
-                at += t.advance + 12.0;
-            }
-            if let Some(c) = cond {
-                c.draw(d, at, WEATHER_BASELINE, alpha);
-            }
-            row_w = row_w.max(width);
+            row_w = row_w.max(draw_weather_right(d, &w, alpha));
         }
         let Some(w) = self.weather.clone().filter(|_| self.forecast != Forecast::Off) else { return };
         let hours = weather::hours_ahead(&w, self.unix_now, CAST_HOURS);
@@ -825,18 +804,6 @@ mod tests {
         saver.shown.tex = 1;
         saver.shown_at = Some(0);
         saver
-    }
-
-    #[test]
-    fn home_idle_does_not_fetch_or_offer_slideshow_navigation() {
-        let mut saver = saver_with_photo();
-        saver.ask_at = Some(0);
-        saver.previous.tex = 2;
-        saver.follow_home_wallpaper();
-        assert!(saver.uses_home_wallpaper());
-        assert_eq!(saver.ask_at, None);
-        assert!(!saver.zooms());
-        assert!(!saver.arrow_available(Key::Left, 1));
     }
 
     #[test]

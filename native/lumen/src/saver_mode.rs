@@ -33,13 +33,12 @@ impl App {
         }
     }
 
-    fn start_saver(&mut self, fetch: bool, follow_home: bool) {
+    fn start_saver(&mut self, fetch: bool) {
         if let Some(mut old) = self.saver.take() {
             old.let_go(&mut self.draw);
         }
         let deliver: saver::Deliver = Arc::new(|id: u64, frame: Option<Decoded>| post(move |app: &mut App| app.saver_frame(id, frame)));
         let mut s = Saver::new(self.saver_setup(fetch), deliver, ticks());
-        if follow_home { s.follow_home_wallpaper(); }
         s.weather_line = self.settings.show_weather;
         s.forecast = self.settings.saver_forecast;
         s.weather = self.home.weather.clone();
@@ -58,20 +57,11 @@ impl App {
                 note!("saver: Immich server not copied: {}", why);
             }
         });
-        self.start_saver(self.fetch_wallpapers, false);
-    }
-
-    pub(crate) fn open_idle_saver(&mut self, now: u32) {
-        self.start_saver(false, true);
-        let night = self.is_night();
-        let wallpaper = self.current_home_wallpaper();
-        if let (Some(s), Some((picture, _))) = (self.saver.as_mut(), wallpaper) {
-            s.set_home_wallpaper(&mut self.draw, &picture, night, now);
-        }
+        self.start_saver(self.fetch_wallpapers);
     }
 
     pub(crate) fn open_saver_for_shot(&mut self) {
-        self.start_saver(false, false);
+        self.start_saver(false);
         let photo = crate::draw::decoded(SHOT_PHOTO);
         let frame = photo.as_ref().and_then(|p| crate::compose::frame(&[crate::compose::Placed { picture: p, x: 0.5, y: 0.5 }], 1920, 1080, false));
         if let Some(s) = self.saver.as_mut() {

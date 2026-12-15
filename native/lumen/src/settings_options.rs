@@ -203,7 +203,7 @@ pub fn options(config: &Value, facts: &Facts) -> Vec<Opt> {
     r.counted("first-row", Group::Home, "Apps per row", "How many apps a row holds: the dock, and each row of the grid below it. With 7 the tiles are a little smaller, with 5 a little bigger.", words(&["5", "6", "7"]), &[5.0, 6.0, 7.0], "firstRow", 6.0);
     r.switch("hide-names", Group::Home, "Hide app names", "No names under the apps on the home screen, not even the one in focus. Settings still shows them.", "hideNames", false);
     r.switch("show-recents", Group::Home, "Show recents indicator", "A dot over the apps that are open.", "showRecents", true);
-    r.yes_no("home-dock-idle", Group::Home, "Start the screensaver", "After idle: show the screensaver clock and your current Home wallpaper after 30 seconds. Pictures follow the Home wallpaper schedule.", &["Off", "After idle"], "homeDockAfterIdle", crate::settings::home_dock_after_idle(c));
+    r.yes_no("home-dock-idle", Group::Home, "Hide the dock", "After idle: keep the Home wallpaper, slide the app rows away and move the clock to the bottom. Press a key, scroll or move the pointer to return.", &["Off", "After idle"], "homeDockAfterIdle", crate::settings::home_dock_after_idle(c));
     r.switch("wallpaper-captions", Group::Home, "Wallpaper captions", "The picture's title and artist at the bottom right.", "wallpaperCaptions", true);
     r.switch("show-weather", Group::Home, "Date and weather", "Today's date and the temperature at the top left. The temperature needs a Weather city in Settings > Region; it comes from open-meteo.com.", "showWeather", true);
     let home_cast = if flag(c, "homeForecast", false) { text(c, "homeForecastSize", "small") } else { "off" };
