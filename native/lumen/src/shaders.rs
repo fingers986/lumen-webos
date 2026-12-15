@@ -319,9 +319,11 @@ void main() {
     near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
     float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
     // The pigment colors both the face and the bevel. A small neutral
-    // floor appears with tilt only, so a black tile has no white rim at rest.
+    // floor appears with tilt only while idle. Focus uses neutral light,
+    // transitioning along with the existing focus animation.
     vec3 dye = clamp(1.35 * u_bg.rgb, 0.0, 1.0);
-    vec3 tint = mix(dye, vec3(1.0), 0.18 * inclination);
+    vec3 idle_tint = mix(dye, vec3(1.0), 0.18 * inclination);
+    vec3 tint = mix(idle_tint, vec3(1.0), clamp(u_focus, 0.0, 1.0));
     face = tile_coat_light(face, tint, reflection);
     vec2 direction = near / max(0.00001, length(near));
     vec2 uv = p / hs;
