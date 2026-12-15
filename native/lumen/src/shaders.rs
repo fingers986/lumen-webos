@@ -326,10 +326,12 @@ void main() {
     // footprint with a broad and a narrow specular lobe in view space, not
     // by translating a disk painted onto the tile. There is no hard cutoff.
     vec3 eye = normalize(vec3(0.0, 0.0, 900.0) - surface);
-    // Bias the fixed source so its reflection peaks in the upper-left
-    // quadrant. Cursor focus still blends into the straight-on area light.
-    vec2 aim = hs * vec2(-0.56, -0.52) * (1.0 - follow);
-    vec3 lamp = normalize(vec3(aim, 900.0));
+    // A tilted mirror and a tilted incoming ray move the same specular
+    // lobe. For the fixed state, keep the lighting plane straight and tip
+    // the source toward 9–12 o'clock instead. Let that lobe spill past the
+    // tile naturally; don't mask or crop the face.
+    vec3 tilted_lamp = normalize(vec3(-0.287, -0.287, 1.0));
+    vec3 lamp = normalize(mix(tilted_lamp, vec3(0.0, 0.0, 1.0), follow));
     vec3 halfway_light = normalize(eye + lamp);
     float alignment = max(0.0, dot(normal, halfway_light));
     float spread = pow(alignment, 24.0);
@@ -338,13 +340,8 @@ void main() {
     float strength = mix(0.05, 0.11, clamp(u_focus, 0.0, 1.0));
     // Shrink the original focused specular footprint to about 50% of its original area.
     // Raise the lobe powers by 1/0.50; keep the same peak and the rim's original spread.
-    float focus_lobe = mix(1.0, 2.0, clamp(u_focus, 0.0, 1.0));
-    // For the fixed light, feather the lobe out within the 9–12 o'clock
-    // side of the face. Its nonzero footprint covers less than 40% of the tile.
-    // Blend out the aperture in cursor focus; the bevel has its own light.
-    float toward_lamp = dot(p / max(hs, vec2(1.0)), normalize(vec2(-0.56, -0.52)));
-    float aperture = mix(smoothstep(0.26, 0.76, toward_lamp), 1.0, follow);
-    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe)) * aperture;
+    float focus_lobe = mix(2.0, mix(1.0, 2.0, clamp(u_focus, 0.0, 1.0)), follow);
+    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe));
     vec2 near = vec2(basis_x.z, basis_y.z);
     near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
     float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
