@@ -326,7 +326,11 @@ void main() {
     // footprint with a broad and a narrow specular lobe in view space, not
     // by translating a disk painted onto the tile. There is no hard cutoff.
     vec3 eye = normalize(vec3(0.0, 0.0, 900.0) - surface);
-    vec3 halfway_light = normalize(eye + vec3(0.0, 0.0, 1.0));
+    // Bias the fixed source so its reflection peaks in the lower-right
+    // quadrant. Cursor focus still blends into the straight-on area light.
+    vec2 aim = hs * vec2(0.56, 0.52) * (1.0 - follow);
+    vec3 lamp = normalize(vec3(aim, 900.0));
+    vec3 halfway_light = normalize(eye + lamp);
     float alignment = max(0.0, dot(normal, halfway_light));
     float spread = pow(alignment, 24.0);
     float core = pow(alignment, 112.0);
