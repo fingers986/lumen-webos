@@ -430,6 +430,25 @@ wake_open() {
   launchpid=$!
 }
 
+# bootd starts before this watcher. Its foreground history survives an input
+# switch, and /var/log resets at boot. A launch request (including a preload)
+# does not count: only an actual foreground transition completes cold Home.
+boot_home_was_foreground() {
+  [ "$wakefrom" = 0 ] && [ -r /var/log/bootd.log ] || return 1
+  awk -v homes="$ME" '
+    BEGIN { n = split(homes, ids, /[[:space:]]+/) }
+    /Respawn\) foregroundAppId:/ {
+      app = $0
+      sub(/^.*Respawn\) foregroundAppId:[[:space:]]*/, "", app)
+      sub(/[[:space:]]+$/, "", app)
+      for (i = 1; i <= n; i++) {
+        if (ids[i] != "" && app == ids[i]) { found = 1; exit }
+      }
+    }
+    END { exit !found }
+  ' /var/log/bootd.log
+}
+
 # The first foreground Home completes this wake, even if the user immediately
 # leaves it. A manual launch also ends the whole wake window, not just one retry.
 wake_follow() {
@@ -437,6 +456,9 @@ wake_follow() {
   if [ -n "$front" ]; then
     wakeuntil=0
     echo "$(date +%T) wake: Lumen reached foreground; automatic Home finished" >> "$WAKE_LOG"
+  elif boot_home_was_foreground; then
+    wakeuntil=0
+    echo "$(date +%T) wake: bootd already foregrounded Lumen; leaving ${app:-foreground} alone" >> "$WAKE_LOG"
   elif opened_from_lumen "" || opened_by_hand "$app"; then
     wakeuntil=0
     echo "$(date +%T) wake: manual app or input launch; automatic Home stopped" >> "$WAKE_LOG"
