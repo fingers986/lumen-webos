@@ -331,14 +331,21 @@ void main() {
     // flat. Tilt replaces them with one continuous response around the rim
     // using the curved rim normal, so a facing corner cannot go dark just
     // because it happens to be the end of both straight edges.
-    float at_rest = 0.32 * abs(n.y) * (1.0 - smoothstep(0.0, 1.0, abs(uv.x)));
+    float dye_max = max(dye.r, max(dye.g, dye.b));
+    float chroma = dye_max - min(dye.r, min(dye.g, dye.b));
+    float colored_idle = smoothstep(0.035, 0.35, chroma) * (1.0 - clamp(u_focus, 0.0, 1.0));
+    float at_rest = (0.32 + 0.18 * colored_idle) * abs(n.y)
+                  * (1.0 - smoothstep(0.0, 1.0, abs(uv.x)));
     float facing = dot(n, direction);
     float forward = clamp(dot(uv, direction), 0.0, 1.0);
     float rim_light = min(0.70, 0.36 * pow(max(facing, 0.0), 1.6) + 0.45 * forward * forward);
     rim_light *= 0.77 + 0.23 * spread;
     float recess = 0.14 * inclination * pow(max(-facing, 0.0), 1.35);
     face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), edge * recess);
-    face = tile_coat_light(face, tint, edge * mix(at_rest, 0.75 * rim_light, inclination));
+    // A small lift toward this color's own peak helps saturated rims
+    // remain readable without introducing a white outline on dark tiles.
+    vec3 rim_tint = mix(tint, vec3(dye_max), 0.12 * colored_idle * (1.0 - inclination));
+    face = tile_coat_light(face, rim_tint, edge * mix(at_rest, 0.75 * rim_light, inclination));
   } else {
     float g = dot(p, vec2(0.342, 0.940)) / (u_box.z * 0.342 + u_box.w * 0.940) + 0.5;
     float light = g < 0.3 ? mix(0.20, 0.06, g / 0.3) : mix(0.06, 0.0, clamp((g - 0.3) / 0.25, 0.0, 1.0));
