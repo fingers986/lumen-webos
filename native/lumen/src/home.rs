@@ -343,6 +343,8 @@ enum TileHover {
 const KEY_TILT_ATTACK_MS: u32 = 85;
 const KEY_TILT_REBOUND_MS: u32 = 125;
 const KEY_TILT_SETTLE_MS: u32 = 100;
+const DEPARTING_TILT_REBOUND_MS: u32 = 170;
+const DEPARTING_TILT_SETTLE_MS: u32 = 135;
 const KEY_TILT_REBOUND: f32 = 0.30;
 const HOME_TILT_DEGREES: f32 = 10.0;
 const HOME_TILT_ORBIT_RADIUS: f32 = 3.0;
@@ -387,6 +389,7 @@ struct DirectionalTilt {
     target: [f32; 4],
     started: u32,
     edge_key: Option<Key>,
+    departing: bool,
     from: [f32; 2],
 }
 
@@ -400,7 +403,21 @@ impl DirectionalTilt {
             Key::Down => (limit, 0.0),
             _ => return None,
         };
-        Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, from: [0.0; 2] })
+        Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, departing: false, from: [0.0; 2] })
+    }
+
+    fn leaving(tile: usize, key: Key, now: u32) -> Option<Self> {
+        let mut pulse = Self::new(tile, Self::opposite(key), now)?;
+        pulse.departing = true;
+        Some(pulse)
+    }
+
+    fn return_times(&self) -> (u32, u32) {
+        if self.departing {
+            (DEPARTING_TILT_REBOUND_MS, DEPARTING_TILT_SETTLE_MS)
+        } else {
+            (KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS)
+        }
     }
 
     fn opposite(key: Key) -> Key {
@@ -429,7 +446,8 @@ impl DirectionalTilt {
     }
 
     fn active(&self, now: u32) -> bool {
-        self.edge_key.is_some() || now.wrapping_sub(self.started) < KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + KEY_TILT_SETTLE_MS
+        let (rebound_ms, settle_ms) = self.return_times();
+        self.edge_key.is_some() || now.wrapping_sub(self.started) < KEY_TILT_ATTACK_MS + rebound_ms + settle_ms
     }
 
     fn animating(&self, now: u32) -> bool {
@@ -451,10 +469,11 @@ impl DirectionalTilt {
             let angle = |from: f32, goal: f32| (from.asin() * (1.0 - n) + goal.asin() * n).sin();
             return tilt_from_sines(angle(self.from[0], self.target[2]), angle(self.from[1], self.target[3]));
         }
-        let amount = if t <= KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS {
-            1.0 - (1.0 + KEY_TILT_REBOUND) * ease(t - KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS)
+        let (rebound_ms, settle_ms) = self.return_times();
+        let amount = if t <= KEY_TILT_ATTACK_MS + rebound_ms {
+            1.0 - (1.0 + KEY_TILT_REBOUND) * ease(t - KEY_TILT_ATTACK_MS, rebound_ms)
         } else {
-            -KEY_TILT_REBOUND * (1.0 - ease(t - KEY_TILT_ATTACK_MS - KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS))
+            -KEY_TILT_REBOUND * (1.0 - ease(t - KEY_TILT_ATTACK_MS - rebound_ms, settle_ms))
         };
         // Scale the angle, not its sine, so the rebound is exactly 30%.
         tilt_from_sines((self.target[2].asin() * amount).sin(), (self.target[3].asin() * amount).sin())
@@ -1550,7 +1569,7 @@ impl Home {
                     self.returning_tilts.retain(|r| r.tile != self.focus && r.tile != from);
                     self.departing_tilts.retain(|p| p.tile != from && p.tile != self.focus && p.active(now));
                     self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.starting_at(prior));
-                    if let Some(pulse) = DirectionalTilt::new(from, DirectionalTilt::opposite(key), now) {
+                    if let Some(pulse) = DirectionalTilt::leaving(from, key, now) {
                         self.departing_tilts.push(pulse.starting_at(departing));
                     }
                 } else if !self.directional_tilt.as_ref().is_some_and(|p| p.tile == self.focus && p.edge_key == Some(key)) {
@@ -3886,15 +3905,18 @@ mod tests {
             assert_eq!(home.react(key), None);
             assert_eq!(home.focus, to);
             home.directional_tile_feedback(Some(from), key, KeySource::Dpad, 100);
-            for (elapsed, degrees) in [(KEY_TILT_ATTACK_MS, 10.0),
-                                       (KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS, 3.0)] {
-                let old = home.tile_tilt_uniform(from, 100 + elapsed).unwrap()[axis].asin().to_degrees();
-                let new = home.tile_tilt_uniform(to, 100 + elapsed).unwrap()[axis].asin().to_degrees();
-                assert!((old + new).abs() < 0.001);
-                assert!((new.abs() - degrees).abs() < 0.001);
-            }
-            assert!(home.tile_tilt_uniform(from, 500).is_none());
-            assert!(home.tile_tilt_uniform(to, 500).is_none());
+            let angle = |at, elapsed| home.tile_tilt_uniform(at, 100 + elapsed).unwrap()[axis].asin().to_degrees();
+            let old = angle(from, KEY_TILT_ATTACK_MS);
+            let new = angle(to, KEY_TILT_ATTACK_MS);
+            assert!((old + new).abs() < 0.001);
+            assert!((new.abs() - 10.0).abs() < 0.001);
+            assert!((angle(to, KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS) + 0.30 * new).abs() < 0.001);
+            assert!((angle(from, KEY_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS) + 0.30 * old).abs() < 0.001);
+            let new_done = 100 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + KEY_TILT_SETTLE_MS;
+            let old_done = 100 + KEY_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS + DEPARTING_TILT_SETTLE_MS;
+            assert!(home.tile_tilt_uniform(to, new_done).is_none());
+            assert!(home.tile_tilt_uniform(from, new_done).is_some());
+            assert!(home.tile_tilt_uniform(from, old_done).is_none());
         }
     }
 
