@@ -2000,7 +2000,7 @@ impl Home {
     }
 
     pub(crate) fn pointer_left(&mut self, d: &Draw, now: u32) -> bool {
-        let changed = self.focus_at_pointer(None);
+        let changed = self.tile_hover != TileHover::Navigation && self.focus_at_pointer(None);
         if changed {
             self.animate_focus(d, now);
         }
@@ -2173,7 +2173,9 @@ impl Home {
         self.tile_hover = match target {
             Some(region) if Self::app_pointer_index(region).is_some() => TileHover::OverTile,
             Some(_) => TileHover::Navigation,
-            None if self.tile_hover == TileHover::OverTile && self.resting_zone() && self.focused_tile() => TileHover::OutsideTile,
+            // A real pointer sample outside a tile takes over from D-pad
+            // focus too, including the first sample after a Home/Dock return.
+            None if self.resting_zone() && self.focused_tile() => TileHover::OutsideTile,
             None => self.tile_hover,
         };
         if target.is_some() {
@@ -3924,6 +3926,20 @@ mod tests {
         assert!((dock_gap(&home, 300) - closed_gap).abs() < 0.001);
         assert_eq!(home.row_offset(1, 300), home.row_offset(2, 300));
         assert_eq!(home.row_offset(1, 300), home.row_target());
+    }
+
+    #[test]
+    fn first_pointer_move_into_empty_space_releases_resumed_navigation_focus() {
+        for (dock, at) in [(false, 0), (false, 6), (true, 0)] {
+            let mut home = hover_home(dock, at);
+            assert_eq!(home.tile_hover, TileHover::Navigation);
+            assert!(home.focus_at_pointer(None));
+            assert!(!home.shows_tile_focus());
+            assert_eq!(home.focus, at);
+            assert!(!home.focus_at_pointer(None));
+            assert!(home.resume_tile_navigation(&Key::Ok));
+            assert!(home.shows_tile_focus());
+        }
     }
 
     #[test]

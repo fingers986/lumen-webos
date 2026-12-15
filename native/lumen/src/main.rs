@@ -266,6 +266,7 @@ pub struct App {
     held_since: Option<RemoteHold>,
     hold_context: Option<(bool, String)>,
     pointer_press: Option<PointerPress>,
+    pointer_entry_pending: bool,
     home_order_preview: Option<HomeOrderPreview>,
     touched_at: u32,
     home_idle_since: Option<u32>,
@@ -1571,9 +1572,38 @@ impl App {
         self.redraw = true;
     }
 
+    fn sample_pointer_entry(&mut self, now: u32) {
+        if !std::mem::take(&mut self.pointer_entry_pending) || self.hidden
+            || self.screen.is_some() || self.guide.is_some() || self.lab.is_some()
+            || self.saver.is_some() || self.saver_at.is_some()
+            || unsafe { SDL_GetMouseFocus() } != self.window
+        {
+            return;
+        }
+        // SDL has announced a pointer on this window; use its current position
+        // against the fresh painted hit regions, not the previous app's focus.
+        let (mut x, mut y) = (0, 0);
+        unsafe { SDL_GetMouseState(&mut x, &mut y); }
+        let (x, y) = self.pointer_coords(x, y);
+        if let Some(panel) = self.panel.as_mut() {
+            if !panel.closing() && panel.opened(now) <= 0.05 {
+                self.pointer_entry_pending = true;
+                return;
+            }
+            self.redraw |= panel.point(x, y, now);
+        } else if self.side.is_none() || self.side == Some(side_apps::Side::Dock) {
+            self.redraw |= self.home.point(&self.draw, x, y, now);
+        }
+    }
+
     fn window_event(&mut self, event: u8) {
         match event {
+            SDL_WINDOWEVENT_ENTER => {
+                self.pointer_entry_pending = true;
+                self.redraw = true;
+            },
             SDL_WINDOWEVENT_LEAVE => {
+                self.pointer_entry_pending = false;
                 self.pointer_press = None;
                 if !self.hidden && self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
                     && self.saver.is_none() && self.lab.is_none() && (self.side.is_none() || self.side == Some(side_apps::Side::Dock))
@@ -1582,12 +1612,16 @@ impl App {
                 } else {
                     self.redraw |= self.home.clear_pointer_tilt();
                 }
+                if let Some(panel) = self.panel.as_mut() {
+                    self.redraw |= panel.pointer_left(ticks());
+                }
                 if let Some(saver) = self.saver.as_mut() {
                     self.redraw |= saver.pointer_leave();
                 }
             },
             SDL_WINDOWEVENT_FOCUS_LOST if self.alone => note!("focus lost: the screensaver stays until a key"),
             SDL_WINDOWEVENT_FOCUS_LOST => {
+                self.pointer_entry_pending = false;
                 self.pointer_press = None;
                 self.held_since = None;
                 self.hold_context = None;
@@ -2082,6 +2116,7 @@ fn run() -> i32 {
         held_since: None,
         hold_context: None,
         pointer_press: None,
+        pointer_entry_pending: false,
         home_order_preview: None,
         touched_at: 0,
         home_idle_since: None,
@@ -2140,6 +2175,7 @@ fn run() -> i32 {
                 }
                 SDL_WINDOWEVENT => app.window_event(unsafe { e.window.event }),
                 SDL_KEYDOWN => {
+                    app.pointer_entry_pending = false;
                     let (sym, scancode, repeat) = unsafe { (e.key.keysym.sym, e.key.keysym.scancode, e.key.repeat != 0) };
                     match key_of(sym, scancode) {
                         Some(Key::Ok | Key::Back | Key::Digit(_)) if repeat => {}
@@ -2241,6 +2277,7 @@ fn run() -> i32 {
 
         let draw_from = unsafe { SDL_GetPerformanceCounter() };
         app.draw_frame(now);
+        app.sample_pointer_entry(now);
         if app.draw.look.finish != 0.0 || app.lab.is_some() {
             unsafe { glFinish() }
         }

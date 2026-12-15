@@ -126,6 +126,7 @@ pub const SDLK_9: i32 = 57;
 pub const SDLK_KP_0: i32 = 0x4000_0062;
 pub const SDLK_KP_1: i32 = 0x4000_0059;
 pub const SDL_USEREVENT: u32 = 0x8000;
+pub const SDL_WINDOWEVENT_ENTER: u8 = 10;
 pub const SDL_WINDOWEVENT_LEAVE: u8 = 11;
 pub const SDL_WINDOWEVENT_FOCUS_GAINED: u8 = 12;
 pub const SDL_WINDOWEVENT_FOCUS_LOST: u8 = 13;
@@ -289,6 +290,8 @@ extern "C" {
     pub fn SDL_GetBasePath() -> *mut c_char;
     pub fn SDL_GetCurrentDisplayMode(display: c_int, mode: *mut SDL_DisplayMode) -> c_int;
     pub fn SDL_GetError() -> *const c_char;
+    pub fn SDL_GetMouseFocus() -> *mut SDL_Window;
+    pub fn SDL_GetMouseState(x: *mut c_int, y: *mut c_int) -> u32;
     pub fn SDL_GetPerformanceCounter() -> u64;
     pub fn SDL_GetPerformanceFrequency() -> u64;
     pub fn SDL_GetTicks() -> u32;

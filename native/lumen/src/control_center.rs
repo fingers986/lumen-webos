@@ -432,6 +432,8 @@ pub struct ControlCenter {
     focus_caption: CaptionFade,
     quick_backdrop: Option<QuickBackdrop>,
     pointer_hits: crate::pointer::Hits<PointerTarget>,
+    pointer_outside: bool,
+    pointer_seen: bool,
     pointer_bounds: crate::pointer::Bounds,
     sound_mode_check_at: Option<u32>,
     controls_generation: Option<u64>,
@@ -517,6 +519,8 @@ impl ControlCenter {
             focus_caption: CaptionFade::new(),
             quick_backdrop: None,
             pointer_hits: crate::pointer::Hits::new(),
+            pointer_outside: false,
+            pointer_seen: false,
             pointer_bounds: crate::pointer::Bounds::default(),
             sound_mode_check_at: None,
             controls_generation: None,
@@ -658,31 +662,49 @@ impl ControlCenter {
             return false;
         }
         let before = self.focused_bead();
-        match self.pointer_hit(x, y) {
-            Some(PointerTarget::Cell(row, col)) if self.menu.is_none() => {
+        let was_outside = self.pointer_outside;
+        self.pointer_seen = true;
+        let Some(target) = self.pointer_hit(x, y) else { return self.pointer_outside(now) };
+        self.pointer_outside = false;
+        match target {
+            PointerTarget::Cell(row, col) => {
                 if self.row != row || cell_at(self.grid, row, self.x).1 != col {
                     self.go_to(row, col);
                 }
             }
-            Some(PointerTarget::Menu(index)) => {
+            PointerTarget::Menu(index) => {
                 if let Some(menu) = self.menu.as_mut().filter(|m| m.ends_at.is_none()) {
                     menu.index = index;
                 }
             }
-            Some(PointerTarget::Input(index)) => {
+            PointerTarget::Input(index) => {
                 if self.input_index != index {
                     self.input_index = index;
                     self.bottom_down = None;
                 }
             }
-            _ => return false,
         }
-        let changed = self.focused_bead() != before;
-        if changed {
+        let moved = self.focused_bead() != before;
+        if moved {
             self.picture_request = None;
+        }
+        if moved || was_outside {
             self.lift_focused(before, now);
         }
-        changed
+        moved || was_outside
+    }
+
+    pub(crate) fn pointer_left(&mut self, now: u32) -> bool {
+        self.pointer_seen && self.pointer_outside(now)
+    }
+
+    fn pointer_outside(&mut self, now: u32) -> bool {
+        if self.closing || self.pointer_outside {
+            return false;
+        }
+        self.pointer_outside = true;
+        self.lift_focused(self.focused_bead(), now);
+        true
     }
 
     pub fn key(&mut self, d: &Draw, key: Key, now: u32) -> Outcome {
@@ -699,6 +721,11 @@ impl ControlCenter {
         }
         self.settle(now);
         let before = self.focused_bead();
+        self.pointer_seen = false;
+        if std::mem::take(&mut self.pointer_outside) && key == Key::Ok {
+            self.lift_focused(before, now);
+            return Outcome::Stay;
+        }
         let outcome = match self.kind {
             Kind::Controls => self.controls_key(key, now, &tvcontrols::values()),
             Kind::Inputs(_) => self.inputs_key(key, now),
@@ -720,8 +747,9 @@ impl ControlCenter {
         let after = self.focused_bead();
         let count = self.inputs.lock().ok().and_then(|l| l.as_ref().map(Vec::len)).unwrap_or(0);
         if self.input_beads.len() != count {
-            self.input_beads = (0..count).map(|i| Bead::still(if i == self.input_index { 1.0 } else { 0.0 })).collect();
+            self.input_beads = (0..count).map(|i| Bead::still(if !self.pointer_outside && i == self.input_index { 1.0 } else { 0.0 })).collect();
         }
+        let visible = !self.pointer_outside;
         let beads: &mut Vec<Bead> = match after.0 {
             2 => &mut self.input_beads,
             1 => match self.menu.as_mut() {
@@ -731,7 +759,7 @@ impl ControlCenter {
             _ => &mut self.beads,
         };
         for (i, bead) in beads.iter_mut().enumerate() {
-            let want = if i == after.1 { 1.0 } else { 0.0 };
+            let want = if visible && i == after.1 { 1.0 } else { 0.0 };
             if bead.lift.target() != want {
                 bead.lift.to(want, if want > 0.0 { lift_ms } else { lift_ms * 0.7 }, if want > 0.0 { bounce } else { 0.0 }, now);
             }
@@ -742,6 +770,9 @@ impl ControlCenter {
     fn settle(&mut self, now: u32) {
         if self.menu.as_ref().and_then(|m| m.ends_at).is_some_and(|end| (now.wrapping_sub(end) as i32) >= 0) {
             self.menu = None;
+            if self.pointer_outside {
+                self.lift_focused(self.focused_bead(), now);
+            }
         }
     }
 
@@ -788,7 +819,7 @@ impl ControlCenter {
         if self.move_off_disabled(values) {
             let at = self.focused_bead().1;
             for (i, bead) in self.beads.iter_mut().enumerate() {
-                bead.lift.set(if i == at { 1.0 } else { 0.0 });
+                bead.lift.set(if !self.pointer_outside && i == at { 1.0 } else { 0.0 });
             }
         }
     }
@@ -1315,7 +1346,7 @@ impl ControlCenter {
     }
 
     fn caption(&self, values: &Controls) -> Option<Caption> {
-        if self.menu.is_some() {
+        if self.menu.is_some() || self.pointer_outside {
             return None;
         }
         let cell = cell_at(self.grid, self.row, self.x).0;
@@ -1500,7 +1531,7 @@ impl ControlCenter {
         }
         let step = OPT_H + OPT_GAP;
         for (i, input) in shown.iter().enumerate() {
-            let bead = self.input_beads.get(i).copied().unwrap_or(Bead::still(if i == self.input_index { 1.0 } else { 0.0 }));
+            let bead = self.input_beads.get(i).copied().unwrap_or(Bead::still(if !self.pointer_outside && i == self.input_index { 1.0 } else { 0.0 }));
             let f = bead.lift.at(now);
             let p = bead.press.at(now);
             let (rx, ry, rk) = self.row_place(i, left, top, INPUTS_W, step, now);
@@ -1845,14 +1876,20 @@ mod tests {
     }
 
     #[test]
-    fn pointer_focus_uses_the_painted_cell_and_ignores_empty_space() {
-        let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &Look::defaults());
-        panel.pointer_hits.add(PointerTarget::Cell(1, 2), [10.0, 10.0, 20.0, 20.0], None);
-        assert!(panel.point(20.0, 20.0, 100));
-        assert_eq!((panel.row, panel.x), (1, 2));
-        assert!(panel.pointer_hit(20.0, 80.0).is_none());
-        assert!(!panel.point(20.0, 80.0, 101));
-        assert_eq!((panel.row, panel.x), (1, 2));
+    fn pointer_releases_control_lift_in_empty_space_but_keeps_the_dpad_cell() {
+        for grid in [GRID, QUICK_GRID] {
+            let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &Look::defaults());
+            panel.grid = grid;
+            panel.pointer_hits.add(PointerTarget::Cell(0, 2), [10.0, 10.0, 20.0, 20.0], None);
+            assert!(panel.point(20.0, 80.0, 100));
+            assert!(panel.beads.iter().all(|b| b.lift.target() == 0.0));
+            assert!(!panel.point(20.0, 80.0, 101));
+            assert!(panel.point(20.0, 20.0, 110));
+            assert!(panel.point(20.0, 80.0, 120));
+            assert_eq!((panel.row, panel.x), (0, 2));
+            assert_eq!(panel.react(Key::Ok, 130), Outcome::Stay);
+            assert_eq!(panel.beads[panel.focused_bead().1].lift.target(), 1.0);
+        }
     }
 
     #[test]
