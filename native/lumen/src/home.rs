@@ -343,6 +343,7 @@ enum TileHover {
 const KEY_TILT_ATTACK_MS: u32 = 85;
 const KEY_TILT_REBOUND_MS: u32 = 125;
 const KEY_TILT_SETTLE_MS: u32 = 100;
+const DEPARTING_TILT_ATTACK_MS: u32 = 115;
 const DEPARTING_TILT_REBOUND_MS: u32 = 170;
 const DEPARTING_TILT_SETTLE_MS: u32 = 135;
 const KEY_TILT_REBOUND: f32 = 0.30;
@@ -412,11 +413,11 @@ impl DirectionalTilt {
         Some(pulse)
     }
 
-    fn return_times(&self) -> (u32, u32) {
+    fn phase_times(&self) -> (u32, u32, u32) {
         if self.departing {
-            (DEPARTING_TILT_REBOUND_MS, DEPARTING_TILT_SETTLE_MS)
+            (DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS, DEPARTING_TILT_SETTLE_MS)
         } else {
-            (KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS)
+            (KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS)
         }
     }
 
@@ -446,8 +447,8 @@ impl DirectionalTilt {
     }
 
     fn active(&self, now: u32) -> bool {
-        let (rebound_ms, settle_ms) = self.return_times();
-        self.edge_key.is_some() || now.wrapping_sub(self.started) < KEY_TILT_ATTACK_MS + rebound_ms + settle_ms
+        let (attack_ms, rebound_ms, settle_ms) = self.phase_times();
+        self.edge_key.is_some() || now.wrapping_sub(self.started) < attack_ms + rebound_ms + settle_ms
     }
 
     fn animating(&self, now: u32) -> bool {
@@ -464,16 +465,16 @@ impl DirectionalTilt {
             let p = (at as f32 / length as f32).clamp(0.0, 1.0);
             p * p * (3.0 - 2.0 * p)
         };
-        if self.edge_key.is_some() || t <= KEY_TILT_ATTACK_MS {
-            let n = ease(t, KEY_TILT_ATTACK_MS);
+        let (attack_ms, rebound_ms, settle_ms) = self.phase_times();
+        if self.edge_key.is_some() || t <= attack_ms {
+            let n = ease(t, attack_ms);
             let angle = |from: f32, goal: f32| (from.asin() * (1.0 - n) + goal.asin() * n).sin();
             return tilt_from_sines(angle(self.from[0], self.target[2]), angle(self.from[1], self.target[3]));
         }
-        let (rebound_ms, settle_ms) = self.return_times();
-        let amount = if t <= KEY_TILT_ATTACK_MS + rebound_ms {
-            1.0 - (1.0 + KEY_TILT_REBOUND) * ease(t - KEY_TILT_ATTACK_MS, rebound_ms)
+        let amount = if t <= attack_ms + rebound_ms {
+            1.0 - (1.0 + KEY_TILT_REBOUND) * ease(t - attack_ms, rebound_ms)
         } else {
-            -KEY_TILT_REBOUND * (1.0 - ease(t - KEY_TILT_ATTACK_MS - rebound_ms, settle_ms))
+            -KEY_TILT_REBOUND * (1.0 - ease(t - attack_ms - rebound_ms, settle_ms))
         };
         // Scale the angle, not its sine, so the rebound is exactly 30%.
         tilt_from_sines((self.target[2].asin() * amount).sin(), (self.target[3].asin() * amount).sin())
@@ -3906,14 +3907,16 @@ mod tests {
             assert_eq!(home.focus, to);
             home.directional_tile_feedback(Some(from), key, KeySource::Dpad, 100);
             let angle = |at, elapsed| home.tile_tilt_uniform(at, 100 + elapsed).unwrap()[axis].asin().to_degrees();
-            let old = angle(from, KEY_TILT_ATTACK_MS);
+            let old = angle(from, DEPARTING_TILT_ATTACK_MS);
+            let old_early = angle(from, KEY_TILT_ATTACK_MS);
+            assert!(old_early * old > 0.0 && old_early.abs() < old.abs());
             let new = angle(to, KEY_TILT_ATTACK_MS);
             assert!((old + new).abs() < 0.001);
             assert!((new.abs() - 10.0).abs() < 0.001);
             assert!((angle(to, KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS) + 0.30 * new).abs() < 0.001);
-            assert!((angle(from, KEY_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS) + 0.30 * old).abs() < 0.001);
+            assert!((angle(from, DEPARTING_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS) + 0.30 * old).abs() < 0.001);
             let new_done = 100 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + KEY_TILT_SETTLE_MS;
-            let old_done = 100 + KEY_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS + DEPARTING_TILT_SETTLE_MS;
+            let old_done = 100 + DEPARTING_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS + DEPARTING_TILT_SETTLE_MS;
             assert!(home.tile_tilt_uniform(to, new_done).is_none());
             assert!(home.tile_tilt_uniform(from, new_done).is_some());
             assert!(home.tile_tilt_uniform(from, old_done).is_none());
