@@ -310,10 +310,13 @@ void main() {
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
   if (u_reflect > 0.0) {
-    // Geometry still tilts, but idle and remote focus see the same fixed,
-    // straight-on light. Only cursor focus blends into the tilted lighting.
+    // Use the reference hover pose only in the light's coordinate frame.
+    // Keep the real geometry above independent. The fitted pitch/yaw are
+    // about -7.93 / +2.70 degrees, making the upper-left rim face the light.
     float follow = clamp(u_pointer_light, 0.0, 1.0);
-    float sin_x = u_tilt.z * follow, sin_y = u_tilt.w * follow;
+    vec2 reference_light_sines = vec2(-0.137925, 0.047030);
+    vec2 light_sines = mix(reference_light_sines, u_tilt.zw, follow);
+    float sin_x = light_sines.x, sin_y = light_sines.y;
     float cos_x = sqrt(max(0.0, 1.0 - sin_x * sin_x));
     float cos_y = sqrt(max(0.0, 1.0 - sin_y * sin_y));
     vec2 plane = vec2(cs * p.x - sn * p.y, sn * p.x + cs * p.y);
@@ -326,13 +329,7 @@ void main() {
     // footprint with a broad and a narrow specular lobe in view space, not
     // by translating a disk painted onto the tile. There is no hard cutoff.
     vec3 eye = normalize(vec3(0.0, 0.0, 900.0) - surface);
-    // A tilted mirror and a tilted incoming ray move the same specular
-    // lobe. For the fixed state, keep the lighting plane straight and tip
-    // the source toward 9–12 o'clock instead. Let that lobe spill past the
-    // tile naturally; don't mask or crop the face.
-    vec3 tilted_lamp = normalize(vec3(-0.287, -0.287, 1.0));
-    vec3 lamp = normalize(mix(tilted_lamp, vec3(0.0, 0.0, 1.0), follow));
-    vec3 halfway_light = normalize(eye + lamp);
+    vec3 halfway_light = normalize(eye + vec3(0.0, 0.0, 1.0));
     float alignment = max(0.0, dot(normal, halfway_light));
     float spread = pow(alignment, 24.0);
     float core = pow(alignment, 112.0);
@@ -340,21 +337,12 @@ void main() {
     float strength = mix(0.05, 0.11, clamp(u_focus, 0.0, 1.0));
     // Shrink the original focused specular footprint to about 50% of its original area.
     // Raise the lobe powers by 1/0.50; keep the same peak and the rim's original spread.
-    float focus_lobe = mix(2.0, mix(1.0, 2.0, clamp(u_focus, 0.0, 1.0)), follow);
-    // The fixed angled beam clips its peak outside the face. Restore some
-    // on-tile contrast without changing the shape of its falloff.
-    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe))
-                     * mix(1.50, 1.0, follow);
-    vec2 geometric_near = vec2(basis_x.z, basis_y.z);
-    geometric_near = vec2(cs * geometric_near.x + sn * geometric_near.y,
-                         -sn * geometric_near.x + cs * geometric_near.y);
-    // The rim sees the incoming direction of the fixed lamp, even though
-    // the tile itself stays flat. Cursor focus still follows the real tilt.
-    vec2 fixed_rim = 0.40 * tilted_lamp.xy;
-    fixed_rim = vec2(cs * fixed_rim.x + sn * fixed_rim.y, -sn * fixed_rim.x + cs * fixed_rim.y);
-    vec2 near = geometric_near + fixed_rim * (1.0 - follow);
+    float focus_lobe = mix(1.0, 2.0, clamp(u_focus, 0.0, 1.0));
+    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe));
+    vec2 near = vec2(basis_x.z, basis_y.z);
+    near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
     float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
-    float geometric_inclination = min(1.0, length(geometric_near) / 0.17364818);
+    float geometric_inclination = min(1.0, follow * length(u_tilt.zw) / 0.17364818);
     // The pigment colors both the face and the bevel. A small neutral
     // floor appears with tilt only while idle. Focus uses neutral light,
     // transitioning along with the existing focus animation.
