@@ -265,6 +265,15 @@ uniform vec4 u_tilt;
 uniform float u_reflect;
 // Add the coat light without washing the underlying art in white, and
 // keep the result premultiplied for tiles with translucent backgrounds.
+float tile_bayer2(vec2 cell) {
+  return 2.0 * mod(cell.x + cell.y, 2.0) + cell.y;
+}
+float tile_reflection_dither() {
+  // Screen-space 4x4 Bayer, centered on zero. No frame or cursor input.
+  vec2 cell = mod(floor(gl_FragCoord.xy), 4.0);
+  float rank = 4.0 * tile_bayer2(mod(cell, 2.0)) + tile_bayer2(floor(cell * 0.5));
+  return ((rank + 0.5) / 16.0 - 0.5) * (2.0 / 255.0);
+}
 vec4 tile_coat_light(vec4 base, vec3 tint, float amount) {
   vec3 added = clamp(tint * amount, 0.0, 1.0);
   float opacity = max(added.r, max(added.g, added.b));
@@ -334,7 +343,11 @@ void main() {
     vec3 dye = clamp(1.35 * u_bg.rgb, 0.0, 1.0);
     vec3 idle_tint = mix(dye, vec3(1.0), 0.18 * inclination);
     vec3 tint = mix(idle_tint, vec3(1.0), clamp(u_focus, 0.0, 1.0));
-    face = tile_coat_light(face, tint, reflection);
+    // Vary only the last quantization step of the focused face sheen.
+    // Leave the base tile, artwork, and its separate rim pass untouched.
+    float dither_weight = smoothstep(0.0, 0.15, u_focus) * smoothstep(0.0, 0.004, reflection);
+    float smooth_reflection = max(0.0, reflection + tile_reflection_dither() * dither_weight);
+    face = tile_coat_light(face, tint, smooth_reflection);
     vec2 direction = near / max(0.00001, length(near));
     vec2 uv = p / hs;
     // The two quiet horizontal reflections fade at their ends only when
