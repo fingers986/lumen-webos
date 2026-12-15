@@ -400,6 +400,22 @@ fn pointer_approach_pose(x: f32, y: f32, [l, t, w, h]: [f32; 4], radius: f32) ->
         .map(|pose| (distance, pose))
 }
 
+// Short rounded ends preserve a smooth reversal without the long,
+// almost stationary tail of smoothstep when the outgoing pulse is slowed.
+fn directional_tilt_ease(p: f32, departing: bool) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    if !departing { return p * p * (3.0 - 2.0 * p); }
+    let ramp = 0.10;
+    let span = 1.0 - ramp;
+    if p < ramp {
+        p * p / (2.0 * ramp * span)
+    } else if p > span {
+        1.0 - (1.0 - p).powi(2) / (2.0 * ramp * span)
+    } else {
+        (p - 0.5 * ramp) / span
+    }
+}
+
 struct DirectionalTilt {
     tile: usize,
     target: [f32; 4],
@@ -476,10 +492,7 @@ impl DirectionalTilt {
 
     fn at(&self, now: u32) -> Option<[f32; 4]> {
         let t = now.wrapping_sub(self.started);
-        let ease = |at: u32, length: u32| {
-            let p = (at as f32 / length as f32).clamp(0.0, 1.0);
-            p * p * (3.0 - 2.0 * p)
-        };
+        let ease = |at: u32, length: u32| directional_tilt_ease(at as f32 / length as f32, self.departing);
         let (attack_ms, rebound_ms, settle_ms) = self.phase_times();
         if self.edge_key.is_some() || t <= attack_ms {
             let n = ease(t, attack_ms);
@@ -3903,6 +3916,19 @@ mod tests {
         home.update_pointer_tilt(Some(0), Some((0, expected)), 1);
         let entered = home.tile_tilt_uniform(0, 1).unwrap();
         assert!((entered[3] - near[3]).abs() < 0.001);
+    }
+
+    #[test]
+    fn outgoing_dpad_motion_leaves_each_reversal_more_promptly() {
+        assert_eq!(directional_tilt_ease(0.0, true), 0.0);
+        assert_eq!(directional_tilt_ease(1.0, true), 1.0);
+        assert!(directional_tilt_ease(0.05, true) > directional_tilt_ease(0.05, false));
+        assert!(directional_tilt_ease(0.95, true) < directional_tilt_ease(0.95, false));
+        assert!((directional_tilt_ease(0.5, true) - 0.5).abs() < 1e-6);
+        for i in 0..100 {
+            assert!(directional_tilt_ease(i as f32 / 100.0, true)
+                < directional_tilt_ease((i + 1) as f32 / 100.0, true));
+        }
     }
 
     #[test]
