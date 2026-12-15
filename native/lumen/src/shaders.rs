@@ -42,6 +42,7 @@ uniform vec4 u_uvx;
 uniform float u_mul;
 uniform float u_print;
 uniform float u_keep_alpha;
+uniform float u_layer_opacity;
 vec3 print_look(vec3 c, float coverage) {
   float t = length((v_px - vec2(460.8, 64.8)) / vec2(1632.0, 1026.0));
   vec4 light = t < 0.38 ? mix(vec4(vec3(1.0, 0.957, 0.871) * 0.07, 0.07), vec4(0.0), t / 0.38) : vec4(0.0, 0.0, 0.0, 0.36 * min((t - 0.38) / 0.62, 1.0));
@@ -57,7 +58,7 @@ void main() {
   if (u_print > 0.5) {
     c = print_look(c, coverage);
   }
-  gl_FragColor = vec4(c * u_mul, coverage);
+  gl_FragColor = vec4(c * u_mul, coverage) * u_layer_opacity;
 }
 "#;
 

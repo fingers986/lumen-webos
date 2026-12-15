@@ -395,6 +395,7 @@ impl App {
     }
 
     fn show_wallpaper(&mut self) {
+        self.home.ambient_print = self.settings.print_look;
         if self.settings.wallpaper_type == "plain" {
             self.home.night = self.is_night();
             self.home.print = false;

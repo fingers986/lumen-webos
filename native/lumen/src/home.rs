@@ -55,7 +55,6 @@ const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_BAR: [f32; 3] = [12.0, 22.0, 0.38];
 const SHADOW_GRID: [f32; 3] = [26.0, 40.0, 0.46];
 const VEIL_TINT: f32 = 0.26;
-const IDLE_WALLPAPER_DIM: f32 = 0.20;
 const WALLPAPER_FADE_MS: f32 = 450.0;
 const TILE_WITHOUT_COLOUR: [f32; 3] = [0.16, 0.17, 0.22];
 const FOLDER_COLOUR: [f32; 3] = [0.231, 0.259, 0.337];
@@ -663,6 +662,7 @@ pub struct Home {
     wallpaper_fade: Anim,
     pub night: bool,
     pub print: bool,
+    pub ambient_print: bool,
     glass: Tex,
     veil: Tex,
     blurs_made_with: [i32; 5],
@@ -944,6 +944,7 @@ impl Home {
             wallpaper_fade: Anim::still(1.0),
             night: false,
             print: false,
+            ambient_print: false,
             glass: Tex::default(),
             veil: Tex::default(),
             blurs_made_with: [0; 5],
@@ -3069,10 +3070,33 @@ impl Home {
     }
 
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
+        let idle = self.idle_wallpaper.at(now);
+        // Photo wallpapers already carry Print Look; only the new status
+        // layer needs grading. Plain Home deliberately has no Print Look:
+        // grade that complete scene only while entering or showing idle.
+        let print_whole = idle > 0.0 && self.ambient_print && !self.print;
+        if print_whole && self.idle_print_status.tex == 0 {
+            self.idle_print_status = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
+        }
+        let print_whole = print_whole && self.idle_print_status.tex != 0;
+        if print_whole {
+            d.gfx.screen_is(Some(self.idle_print_status));
+        }
+        self.draw_home_scene(d, now);
+        if print_whole {
+            d.gfx.screen_is(None);
+            unsafe { glDisable(GL_BLEND); }
+            d.copy_whole(self.idle_print_status, 1.0, 1.0, 0.0, 0.0);
+            d.blend_over(GL_ZERO, GL_ONE);
+            d.print_ambient_layer(self.idle_print_status, idle);
+        }
+    }
+
+    fn draw_home_scene(&mut self, d: &mut Draw, now: u32) {
         self.pointer_areas.clear();
         d.pictures.next_frame();
         let idle = self.idle_wallpaper.at(now);
-        if idle <= 0.0 || !self.print {
+        if idle <= 0.0 || !self.ambient_print {
             d.gfx.free(&mut self.idle_print_status);
         }
         let veiled = self.home_veil_at(now);
@@ -3130,10 +3154,6 @@ impl Home {
         unsafe {
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-        }
-        if idle > 0.0 {
-            // Dim the composed wallpaper only, before painting the dock or status.
-            d.fill(0.0, 0.0, DESIGN_W, DESIGN_H, 0.0, [0.0, 0.0, 0.0, idle * IDLE_WALLPAPER_DIM]);
         }
         if idle >= 1.0 {
             self.draw_status(d, home_alpha, clock_alpha, asleep, idle);

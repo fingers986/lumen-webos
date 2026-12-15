@@ -540,18 +540,23 @@ impl Draw {
     }
 
     pub fn copy_printed(&self, from: Tex, (scale_x, scale_y, offset_x, offset_y): (f32, f32, f32, f32), mul: f32, print: bool) {
-        self.copy_layer(from, (scale_x, scale_y, offset_x, offset_y), mul, print, false);
+        self.copy_layer(from, (scale_x, scale_y, offset_x, offset_y), mul, print, false, 1.0);
     }
 
     pub(crate) fn print_saver_layer(&self, from: Tex) {
-        self.copy_layer(from, (1.0, 1.0, 0.0, 0.0), 1.0, true, true);
+        self.print_ambient_layer(from, 1.0);
     }
 
-    fn copy_layer(&self, from: Tex, (scale_x, scale_y, offset_x, offset_y): (f32, f32, f32, f32), mul: f32, print: bool, keep_alpha: bool) {
+    pub(crate) fn print_ambient_layer(&self, from: Tex, alpha: f32) {
+        self.copy_layer(from, (1.0, 1.0, 0.0, 0.0), 1.0, true, true, alpha);
+    }
+
+    fn copy_layer(&self, from: Tex, (scale_x, scale_y, offset_x, offset_y): (f32, f32, f32, f32), mul: f32, print: bool, keep_alpha: bool, opacity: f32) {
         self.p.copy.bind(0, c"u_tex", from.tex);
         self.p.copy.set1(c"u_mul", mul);
         self.p.copy.set1(c"u_print", if print { 1.0 } else { 0.0 });
         self.p.copy.set1(c"u_keep_alpha", if keep_alpha { 1.0 } else { 0.0 });
+        self.p.copy.set1(c"u_layer_opacity", opacity.clamp(0.0, 1.0));
         self.p.copy.set4(c"u_uvx", scale_x, scale_y, offset_x, offset_y);
         self.gfx.quad(&self.p.copy, 0.0, 0.0, DESIGN_W, DESIGN_H);
     }
