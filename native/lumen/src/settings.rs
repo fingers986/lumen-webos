@@ -31,6 +31,7 @@ pub struct Settings {
     pub wallpaper_dim: String,
     pub live_tv_row: bool,
     pub live_channels: Option<Vec<String>>,
+    pub saver_enabled: bool,
     pub saver_immich: bool,
     pub saver_sources: String,
     pub saver_seconds: u32,
@@ -92,6 +93,7 @@ impl Settings {
             wallpaper_dim: "off".into(),
             live_tv_row: true,
             live_channels: None,
+            saver_enabled: false,
             saver_immich: false,
             saver_sources: "immich:recent".into(),
             saver_seconds: 30,
@@ -158,6 +160,7 @@ impl Settings {
             },
             live_tv_row: saved["liveTvRow"].as_bool() != Some(false),
             live_channels: strings(&saved["liveChannels"]),
+            saver_enabled: saved["ambientOn"].as_bool() == Some(true),
             saver_immich: match saved["saverShow"].as_str() {
                 Some("immich") => true,
                 Some("wallpaper") => false,

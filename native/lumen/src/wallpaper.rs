@@ -87,6 +87,19 @@ pub fn plain(w: i32, h: i32) -> Vec<u8> {
     rgba
 }
 
+pub(crate) fn home_light(night: bool) -> f32 {
+    if night { 0.55 } else { 1.0 }
+}
+
+pub(crate) fn home_crop(w: i32, h: i32) -> (f32, f32, f32, f32) {
+    let shape = (w as f32 / h as f32) / (crate::gfx::DESIGN_W / crate::gfx::DESIGN_H);
+    if shape > 1.0 {
+        (1.0 / shape, 1.0, (1.0 - 1.0 / shape) / 2.0, 0.0)
+    } else {
+        (1.0, shape, 0.0, (1.0 - shape) / 2.0)
+    }
+}
+
 pub const SETTLE_ON_HOME_MS: u64 = 10_000;
 
 #[derive(Default)]

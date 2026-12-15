@@ -120,6 +120,8 @@ impl PhotoPointer {
 pub struct Saver {
     pub id: u64,
     setup: Setup,
+    print_layer: Tex,
+    home_wallpaper: bool,
     deliver: Deliver,
     photo_ms: u32,
     opened_at: u32,
@@ -209,6 +211,8 @@ impl Saver {
         Saver {
             id: OPENED.fetch_add(1, Ordering::Relaxed) + 1,
             setup,
+            print_layer: Tex::default(),
+            home_wallpaper: false,
             deliver,
             photo_ms,
             opened_at: now,
@@ -243,6 +247,35 @@ impl Saver {
         self.ask_at = None;
         let (id, deliver) = (self.id, self.deliver.clone());
         fetch(&self.setup, w, h, move |frame| deliver(id, frame));
+    }
+
+    pub(crate) fn follow_home_wallpaper(&mut self) {
+        self.home_wallpaper = true;
+        self.ask_at = None;
+    }
+
+    pub(crate) fn uses_home_wallpaper(&self) -> bool {
+        self.home_wallpaper
+    }
+
+    pub(crate) fn set_home_wallpaper(&mut self, d: &mut Draw, picture: &Decoded, night: bool, now: u32) {
+        if !self.home_wallpaper || self.leaving_at.is_some() {
+            return;
+        }
+        let mut raw = d.gfx.upload_rgba(&picture.rgba, picture.w, picture.h);
+        let frame = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
+        d.gfx.stretched_over(&frame);
+        unsafe { glDisable(GL_BLEND); }
+        d.copy_dimmed(raw, crate::wallpaper::home_crop(raw.w, raw.h), crate::wallpaper::home_light(night));
+        d.gfx.free(&mut raw);
+        d.gfx.into_screen();
+        d.gfx.free(&mut self.previous);
+        self.previous = std::mem::replace(&mut self.shown, frame);
+        self.stepped_from = (self.previous.tex != 0).then_some((self.previous, self.shown_since, now, self.fade_ms(CROSSFADE_MS)));
+        self.shown_since = now;
+        if self.shown_at.is_none() {
+            self.show(now);
+        }
     }
 
     pub fn arrived(&mut self, d: &mut Draw, frame: Option<Decoded>, now: u32) {
@@ -292,8 +325,11 @@ impl Saver {
         if !self.gone_back() && self.incoming.tex != 0 && now >= self.swap_at + crossfade {
             self.take_incoming(d, now);
         }
-        if self.stepped_from.is_some_and(|(_, _, at, ms)| now >= at + ms) {
+        if self.stepped_from.is_some_and(|(_, _, at, ms)| now.wrapping_sub(at) >= ms) {
             self.stepped_from = None;
+            if self.home_wallpaper {
+                d.gfx.free(&mut self.previous);
+            }
         }
         if self.leaving_at.is_none() && !self.asking && self.incoming.tex == 0 && self.ask_at.is_some_and(|at| now >= at) {
             self.ask(DESIGN_W as i32, DESIGN_H as i32);
@@ -348,7 +384,7 @@ impl Saver {
     }
 
     fn zooms(&self) -> bool {
-        !self.setup.reduce_motion && self.shown.tex != 0
+        !self.home_wallpaper && !self.setup.reduce_motion && self.shown.tex != 0
     }
 
     pub fn redraw_due(&mut self, now: u32) -> bool {
@@ -364,7 +400,7 @@ impl Saver {
     }
 
     fn arrow_available(&self, key: Key, now: u32) -> bool {
-        if self.shown.tex == 0 || self.leaving_at.is_some() {
+        if self.home_wallpaper || self.shown.tex == 0 || self.leaving_at.is_some() {
             return false;
         }
         match key {
@@ -408,12 +444,13 @@ impl Saver {
     }
 
     fn zoomed(&self, picture: Tex, since: u32, now: u32, alpha: f32, d: &Draw) {
-        let grown = if self.setup.reduce_motion { 0.0 } else { zoom_after(now.saturating_sub(since)) };
+        let grown = if self.home_wallpaper || self.setup.reduce_motion { 0.0 } else { zoom_after(now.saturating_sub(since)) };
         let (w, h) = (DESIGN_W * (1.0 + grown), DESIGN_H * (1.0 + grown));
         d.picture(picture, (DESIGN_W - w) / 2.0, (DESIGN_H - h) / 2.0, w, h, alpha);
     }
 
     pub fn let_go(&mut self, d: &mut Draw) {
+        d.gfx.free(&mut self.print_layer);
         d.gfx.free(&mut self.shown);
         d.gfx.free(&mut self.incoming);
         d.gfx.free(&mut self.previous);
@@ -423,6 +460,7 @@ impl Saver {
     }
 
     pub fn key(&mut self, d: &mut Draw, key: Key, now: u32) -> Outcome {
+        if self.home_wallpaper { return self.close_on_key(now); }
         if self.shown.tex != 0 && self.leaving_at.is_none() {
             match key {
                 Key::Left => self.step_back(d, now),
@@ -474,7 +512,39 @@ impl Saver {
         serde_json::json!({"screen": "saver", "focused": [], "alone": self.setup.alone, "showing": self.shown_at.is_some(), "leaving": self.leaving_at.is_some(), "next_in_ms": self.swap_at.saturating_sub(now), "photos_held": [self.shown.tex != 0, self.incoming.tex != 0], "gone_back": self.gone_back(), "can_go_back": self.previous.tex != 0})
     }
 
-    pub fn draw(&mut self, d: &mut Draw, now: u32, over_home: bool) {
+    pub fn draw(&mut self, d: &mut Draw, now: u32, over_home: bool, print_look: bool) {
+        if !print_look {
+            d.gfx.free(&mut self.print_layer);
+            return self.draw_scene(d, now, over_home);
+        }
+        if self.print_layer.tex == 0 {
+            self.print_layer = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
+        }
+        if self.print_layer.tex == 0 {
+            return self.draw_scene(d, now, over_home);
+        }
+        // Grade the composed saver (including text), not the Home beneath it.
+        d.gfx.screen_is(Some(self.print_layer));
+        if over_home {
+            unsafe {
+                glClearColor(0.0, 0.0, 0.0, 0.0);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+        }
+        self.draw_scene(d, now, over_home);
+        d.gfx.screen_is(None);
+        unsafe {
+            if !over_home {
+                glClearColor(0.0, 0.0, 0.0, 0.0);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+            glEnable(GL_BLEND);
+            glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        }
+        d.print_saver_layer(self.print_layer);
+    }
+
+    fn draw_scene(&mut self, d: &mut Draw, now: u32, over_home: bool) {
         d.pictures.next_frame();
         d.gfx.into_screen();
         unsafe {
@@ -755,6 +825,18 @@ mod tests {
         saver.shown.tex = 1;
         saver.shown_at = Some(0);
         saver
+    }
+
+    #[test]
+    fn home_idle_does_not_fetch_or_offer_slideshow_navigation() {
+        let mut saver = saver_with_photo();
+        saver.ask_at = Some(0);
+        saver.previous.tex = 2;
+        saver.follow_home_wallpaper();
+        assert!(saver.uses_home_wallpaper());
+        assert_eq!(saver.ask_at, None);
+        assert!(!saver.zooms());
+        assert!(!saver.arrow_available(Key::Left, 1));
     }
 
     #[test]

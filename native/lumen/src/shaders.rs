@@ -41,16 +41,23 @@ pub const COPY_FRAGMENT: &str = r#"uniform sampler2D u_tex;
 uniform vec4 u_uvx;
 uniform float u_mul;
 uniform float u_print;
+uniform float u_keep_alpha;
+vec3 print_look(vec3 c, float coverage) {
+  float t = length((v_px - vec2(460.8, 64.8)) / vec2(1632.0, 1026.0));
+  vec4 light = t < 0.38 ? mix(vec4(vec3(1.0, 0.957, 0.871) * 0.07, 0.07), vec4(0.0), t / 0.38) : vec4(0.0, 0.0, 0.0, 0.36 * min((t - 0.38) / 0.62, 1.0));
+  c = light.rgb * coverage + c * (1.0 - light.a);
+  c = mix(c, vec3(0.925, 0.894, 0.831) * coverage, 0.09);
+  c *= 0.86;
+  return c;
+}
 void main() {
-  vec3 c = texture2D(u_tex, v_uv * u_uvx.xy + u_uvx.zw).rgb;
+  vec4 rgba = texture2D(u_tex, v_uv * u_uvx.xy + u_uvx.zw);
+  float coverage = mix(1.0, rgba.a, u_keep_alpha);
+  vec3 c = rgba.rgb;
   if (u_print > 0.5) {
-    float t = length((v_px - vec2(460.8, 64.8)) / vec2(1632.0, 1026.0));
-    vec4 light = t < 0.38 ? mix(vec4(vec3(1.0, 0.957, 0.871) * 0.07, 0.07), vec4(0.0), t / 0.38) : vec4(0.0, 0.0, 0.0, 0.36 * min((t - 0.38) / 0.62, 1.0));
-    c = light.rgb + c * (1.0 - light.a);
-    c = mix(c, vec3(0.925, 0.894, 0.831), 0.09);
-    c *= 0.86;
+    c = print_look(c, coverage);
   }
-  gl_FragColor = vec4(c * u_mul, 1.0);
+  gl_FragColor = vec4(c * u_mul, coverage);
 }
 "#;
 
