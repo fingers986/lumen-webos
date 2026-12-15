@@ -256,6 +256,14 @@ uniform float u_wide;
 uniform float u_turn;
 uniform vec4 u_tilt;
 uniform float u_reflect;
+// Add the coat light without washing the underlying art in white, and
+// keep the result premultiplied for tiles with translucent backgrounds.
+vec4 tile_coat_light(vec4 base, vec3 tint, float amount) {
+  vec3 added = clamp(tint * amount, 0.0, 1.0);
+  float opacity = max(added.r, max(added.g, added.b));
+  return vec4(base.rgb + (1.0 - base.rgb) * added,
+              base.a + (1.0 - base.a) * opacity);
+}
 void main() {
   vec2 hs = u_box.zw * 0.5;
   vec2 p = v_px - (u_box.xy + hs);
@@ -307,11 +315,14 @@ void main() {
     // The same fixed source still lights glass that is not focused.
     float strength = mix(0.05, 0.11, clamp(u_focus, 0.0, 1.0));
     float reflection = strength * (0.68 * spread + 0.32 * core);
-    face = mix(face, vec4(1.0), reflection);
-
     vec2 near = vec2(basis_x.z, basis_y.z);
     near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
     float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
+    // The pigment colors both the face and the bevel. A small neutral
+    // floor appears with tilt only, so a black tile has no white rim at rest.
+    vec3 dye = clamp(1.35 * u_bg.rgb, 0.0, 1.0);
+    vec3 tint = mix(dye, vec3(1.0), 0.18 * inclination);
+    face = tile_coat_light(face, tint, reflection);
     vec2 direction = near / max(0.00001, length(near));
     vec2 uv = p / hs;
     // The two quiet horizontal reflections fade at their ends only when
@@ -325,7 +336,7 @@ void main() {
     rim_light *= 0.77 + 0.23 * spread;
     float recess = 0.14 * inclination * pow(max(-facing, 0.0), 1.35);
     face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), edge * recess);
-    face = mix(face, vec4(1.0), edge * mix(at_rest, 0.75 * rim_light, inclination));
+    face = tile_coat_light(face, tint, edge * mix(at_rest, 0.75 * rim_light, inclination));
   } else {
     float g = dot(p, vec2(0.342, 0.940)) / (u_box.z * 0.342 + u_box.w * 0.940) + 0.5;
     float light = g < 0.3 ? mix(0.20, 0.06, g / 0.3) : mix(0.06, 0.0, clamp((g - 0.3) / 0.25, 0.0, 1.0));
