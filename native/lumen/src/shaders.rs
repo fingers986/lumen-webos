@@ -304,7 +304,9 @@ void main() {
     float alignment = max(0.0, dot(normal, halfway_light));
     float spread = pow(alignment, 24.0);
     float core = pow(alignment, 112.0);
-    float reflection = 0.16 * u_focus * (0.68 * spread + 0.32 * core);
+    // The same fixed source still lights glass that is not focused.
+    float strength = mix(0.05, 0.11, clamp(u_focus, 0.0, 1.0));
+    float reflection = strength * (0.68 * spread + 0.32 * core);
     face = mix(face, vec4(1.0), reflection);
 
     vec2 near = vec2(basis_x.z, basis_y.z);
@@ -323,7 +325,7 @@ void main() {
     rim_light *= 0.77 + 0.23 * spread;
     float recess = 0.14 * inclination * pow(max(-facing, 0.0), 1.35);
     face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), edge * recess);
-    face = mix(face, vec4(1.0), edge * mix(at_rest, rim_light, inclination));
+    face = mix(face, vec4(1.0), edge * mix(at_rest, 0.75 * rim_light, inclination));
   } else {
     float g = dot(p, vec2(0.342, 0.940)) / (u_box.z * 0.342 + u_box.w * 0.940) + 0.5;
     float light = g < 0.3 ? mix(0.20, 0.06, g / 0.3) : mix(0.06, 0.0, clamp((g - 0.3) / 0.25, 0.0, 1.0));
