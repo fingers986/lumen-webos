@@ -300,7 +300,9 @@ void main() {
     near = clamp(vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y)
                  / 0.17364818, -1.0, 1.0); // sin(10 degrees)
     vec2 uv = p / hs;
-    vec2 lobe = (uv - near * vec2(0.48, 0.38)) * vec2(0.78, 1.17);
+    // Work in tile pixels so a wide tile does not stretch the highlight.
+    float radius = 0.92 * min(hs.x, hs.y);
+    vec2 lobe = (p - near * hs * vec2(0.48, 0.38)) / radius;
     float sheen = 1.0 - smoothstep(0.0, 1.0, dot(lobe, lobe));
     face = mix(face, vec4(1.0), sheen * u_focus * (0.16 + 0.07 * min(1.0, length(near))));
     float horizontal = abs(n.y) * (0.32 + 0.19 * n.y * near.y)
