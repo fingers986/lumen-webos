@@ -332,9 +332,9 @@ void main() {
     float core = pow(alignment, 112.0);
     // The same fixed source still lights glass that is not focused.
     float strength = mix(0.05, 0.11, clamp(u_focus, 0.0, 1.0));
-    // Shrink the original focused specular footprint to about 55% of its original area.
-    // Raise the lobe powers by 1/0.55; keep the same peak and the rim's original spread.
-    float focus_lobe = mix(1.0, 1.81818182, clamp(u_focus, 0.0, 1.0));
+    // Shrink the original focused specular footprint to about 50% of its original area.
+    // Raise the lobe powers by 1/0.50; keep the same peak and the rim's original spread.
+    float focus_lobe = mix(1.0, 2.0, clamp(u_focus, 0.0, 1.0));
     float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe));
     vec2 near = vec2(basis_x.z, basis_y.z);
     near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
