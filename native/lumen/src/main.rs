@@ -1453,9 +1453,8 @@ impl App {
     }
 
     fn idle_wait_ms(&mut self) -> Option<u32> {
-        // This is the standalone slideshow timer. Home's After idle retains
-        // its own wallpaper and has priority while the shortcut is enabled.
-        if self.settings.home_dock_after_idle || !self.settings.saver_enabled {
+        // This timer is separate from the Home-only After idle wallpaper.
+        if !self.settings.saver_enabled {
             return None;
         }
         let idle_ms = self.settings.idle_seconds * 1000;
