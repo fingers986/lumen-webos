@@ -49,7 +49,7 @@ const REORDER_OUT_MS: u32 = 170;
 const WOBBLE_PERIOD_MS: u32 = 520;
 const WOBBLE_RAMP_MS: u32 = 100;
 const FREE_TILT_RETURN_MS: f32 = 160.0;
-const POINTER_RETURN_SHRINK_LEFT: f32 = 0.20;
+const POINTER_RETURN_SHRINK_LEFT: f32 = 0.40;
 const TILT_ENTER_MS: f32 = 100.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_BAR: [f32; 3] = [12.0, 22.0, 0.38];
@@ -557,7 +557,7 @@ impl TiltReturn {
     }
 
     fn from_pointer(tile: usize, tilt: [f32; 4], lift: Option<Spring>, now: u32) -> Self {
-        // Start returning once 80% of the shrink has elapsed in size.
+        // Start returning once 60% of the shrink has elapsed in size.
         // Keep the same scale spring and the same return duration.
         let wait = lift.filter(|s| s.target() == 0.0).map_or(0, |s| {
             let threshold = s.at(now).max(0.0) * POINTER_RETURN_SHRINK_LEFT;
