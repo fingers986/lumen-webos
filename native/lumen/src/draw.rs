@@ -7,7 +7,7 @@ use crate::text::{inked, Fonts, Line, Shadow};
 use std::collections::HashMap;
 use std::ffi::CString;
 
-pub(crate) const HOME_DARK_GLASS_TINT: f32 = 0.32;
+pub(crate) const HOME_DARK_GLASS_TINT: f32 = 0.0;
 
 const GLASS_SHADOW_SIDE: f32 = 19.0;
 const GLASS_SHADOW_ABOVE: f32 = 11.0;
