@@ -256,11 +256,6 @@ uniform float u_wide;
 uniform float u_turn;
 uniform vec4 u_tilt;
 uniform float u_reflect;
-// A peak that slides along the rim and still tapers to zero at both ends.
-float rim_peak(float at, float peak) {
-  float reach = at < peak ? 1.0 + peak : 1.0 - peak;
-  return 1.0 - smoothstep(0.0, 1.0, abs(at - peak) / reach);
-}
 void main() {
   vec2 hs = u_box.zw * 0.5;
   vec2 p = v_px - (u_box.xy + hs);
@@ -294,25 +289,45 @@ void main() {
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
   if (u_reflect > 0.0) {
-    // Positive depth is the edge brought toward the viewer by the same
-    // perspective transform that draws the tile. Fall back to zero at rest.
-    vec2 near = vec2(-u_tilt.x * u_tilt.w, u_tilt.z);
-    near = clamp(vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y)
-                 / 0.17364818, -1.0, 1.0); // sin(10 degrees)
+    // Recover the flat plane's basis from the same rotation that projects
+    // the tile. Undo the optional in-plane turn when locating this surface point.
+    float cos_x = u_tilt.x > 0.0 ? u_tilt.x : 1.0;
+    float cos_y = u_tilt.x > 0.0 ? u_tilt.y : 1.0;
+    float sin_x = u_tilt.z, sin_y = u_tilt.w;
+    vec2 plane = vec2(cs * p.x - sn * p.y, sn * p.x + cs * p.y);
+    vec3 basis_x = vec3(cos_y, sin_x * sin_y, -cos_x * sin_y);
+    vec3 basis_y = vec3(0.0, cos_x, sin_x);
+    vec3 surface = basis_x * plane.x + basis_y * plane.y;
+    vec3 normal = normalize(cross(basis_x, basis_y));
+
+    // A fixed, round area light faces the tile. Integrate its soft angular
+    // footprint with a broad and a narrow specular lobe in view space, not
+    // by translating a disk painted onto the tile. There is no hard cutoff.
+    vec3 eye = normalize(vec3(0.0, 0.0, 900.0) - surface);
+    vec3 halfway_light = normalize(eye + vec3(0.0, 0.0, 1.0));
+    float alignment = max(0.0, dot(normal, halfway_light));
+    float spread = pow(alignment, 24.0);
+    float core = pow(alignment, 112.0);
+    float reflection = 0.16 * u_focus * (0.68 * spread + 0.32 * core);
+    face = mix(face, vec4(1.0), reflection);
+
+    vec2 near = vec2(basis_x.z, basis_y.z);
+    near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
+    float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
+    vec2 direction = near / max(0.00001, length(near));
     vec2 uv = p / hs;
-    // Work in tile pixels so a wide tile does not stretch the highlight.
-    float radius = 0.92 * min(hs.x, hs.y);
-    vec2 lobe = (p - near * hs * vec2(0.48, 0.38)) / radius;
-    float sheen = 1.0 - smoothstep(0.0, 1.0, dot(lobe, lobe));
-    face = mix(face, vec4(1.0), sheen * u_focus * (0.16 + 0.07 * min(1.0, length(near))));
-    float horizontal = abs(n.y) * (0.32 + 0.19 * n.y * near.y)
-                     * rim_peak(uv.x, 0.50 * near.x);
-    float vertical = abs(n.x) * 0.45 * max(0.0, n.x * near.x)
-                   * rim_peak(uv.y, 0.45 * near.y);
-    float away = abs(n.x) * max(0.0, -n.x * near.x)
-               + abs(n.y) * max(0.0, -n.y * near.y);
-    face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.14 * edge * away);
-    face = mix(face, vec4(1.0), edge * (horizontal + vertical));
+    // The two quiet horizontal reflections fade at their ends only when
+    // flat. Tilt replaces them with one continuous response around the rim
+    // using the curved rim normal, so a facing corner cannot go dark just
+    // because it happens to be the end of both straight edges.
+    float at_rest = 0.32 * abs(n.y) * (1.0 - smoothstep(0.0, 1.0, abs(uv.x)));
+    float facing = dot(n, direction);
+    float forward = clamp(dot(uv, direction), 0.0, 1.0);
+    float rim_light = min(0.70, 0.36 * pow(max(facing, 0.0), 1.6) + 0.45 * forward * forward);
+    rim_light *= 0.77 + 0.23 * spread;
+    float recess = 0.14 * inclination * pow(max(-facing, 0.0), 1.35);
+    face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), edge * recess);
+    face = mix(face, vec4(1.0), edge * mix(at_rest, rim_light, inclination));
   } else {
     float f = dot(p, vec2(0.906, 0.423)) / (u_box.z * 0.906 + u_box.w * 0.423) + 0.5;
     float lift = f < 0.28 ? mix(0.36, 0.10, f / 0.28) : mix(0.10, 0.0, clamp((f - 0.28) / 0.18, 0.0, 1.0));
