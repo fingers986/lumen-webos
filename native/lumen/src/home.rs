@@ -689,7 +689,6 @@ pub struct Home {
     wallpaper_fade: Anim,
     pub night: bool,
     pub print: bool,
-    pub ambient_print: bool,
     glass: Tex,
     veil: Tex,
     blurs_made_with: [i32; 5],
@@ -698,7 +697,7 @@ pub struct Home {
     shift: Anim,
     sleep: Anim,
     idle_wallpaper: Anim,
-    idle_print_status: Tex,
+    idle_print_scene: Tex,
     sleep_clock: (f32, f32),
     veil_fade: Anim,
     drop: Anim,
@@ -971,7 +970,6 @@ impl Home {
             wallpaper_fade: Anim::still(1.0),
             night: false,
             print: false,
-            ambient_print: false,
             glass: Tex::default(),
             veil: Tex::default(),
             blurs_made_with: [0; 5],
@@ -980,7 +978,7 @@ impl Home {
             shift: Anim::still(0.0),
             sleep: Anim::still(0.0),
             idle_wallpaper: Anim::still(0.0),
-            idle_print_status: Tex::default(),
+            idle_print_scene: Tex::default(),
             sleep_clock: (0.0, 0.0),
             veil_fade: Anim::still(0.0),
             drop: Anim::still(0.0),
@@ -2386,7 +2384,7 @@ impl Home {
     pub fn hidden(&mut self, d: &mut Draw) {
         self.tile_hover = TileHover::Navigation;
         self.idle_wallpaper.set(0.0);
-        d.gfx.free(&mut self.idle_print_status);
+        d.gfx.free(&mut self.idle_print_scene);
         d.gfx.free(&mut self.menu_backdrop);
         self.release_panel_grid_scene(d);
         d.let_go(|key| !key.starts_with("icon:"));
@@ -2732,30 +2730,10 @@ impl Home {
     }
 
     fn draw_idle_status(&mut self, d: &mut Draw, clock_alpha: f32, idle: f32) {
-        let print = self.print;
-        if print && self.idle_print_status.tex == 0 {
-            self.idle_print_status = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
-        }
-        let filtered = print && self.idle_print_status.tex != 0;
-        if filtered {
-            // The wallpaper already has Print Look, so grade only the status
-            // layer. Applying it to the whole framebuffer would darken twice.
-            d.gfx.screen_is(Some(self.idle_print_status));
-            unsafe {
-                glClearColor(0.0, 0.0, 0.0, 0.0);
-                glClear(GL_COLOR_BUFFER_BIT);
-            }
-            d.blend_over(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        }
         let target = crate::saver::clock_spot(d, None, Forecast::Off, self.unix_now, self.twenty_four_hour);
         self.draw_travelling_clock(d, clock_alpha + (1.0 - clock_alpha) * idle, idle, target);
         let weather = self.weather.as_ref().filter(|_| self.weather_line);
         crate::saver::draw_idle_right(d, &self.clock.2, weather, idle);
-        if filtered {
-            d.gfx.screen_is(None);
-            d.blend_over(GL_ZERO, GL_ONE);
-            d.print_ambient_layer(self.idle_print_status, 1.0);
-        }
     }
 
     fn draw_status(&mut self, d: &mut Draw, alpha: f32, clock_alpha: f32, asleep: f32, idle: f32) {
@@ -3101,35 +3079,33 @@ impl Home {
     }
 
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
-        let idle = self.idle_wallpaper.at(now);
-        // Photo wallpapers already carry Print Look; only the new status
-        // layer needs grading. Plain Home deliberately has no Print Look:
-        // grade that complete scene only while entering or showing idle.
-        let print_whole = idle > 0.0 && self.ambient_print && !self.print;
-        if print_whole && self.idle_print_status.tex == 0 {
-            self.idle_print_status = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
+        let idle = self.idle_wallpaper.at(now).clamp(0.0, 1.0);
+        if idle == 0.0 {
+            d.gfx.free(&mut self.idle_print_scene);
+            return self.draw_home_scene(d, now);
         }
-        let print_whole = print_whole && self.idle_print_status.tex != 0;
-        if print_whole {
-            d.gfx.screen_is(Some(self.idle_print_status));
+        if self.idle_print_scene.tex == 0 {
+            self.idle_print_scene = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
         }
+        if self.idle_print_scene.tex == 0 {
+            return self.draw_home_scene(d, now);
+        }
+
+        // Idle is a treatment of the entire current frame. The separate
+        // Wallpaper Print Look setting still only controls the normal Home.
+        d.gfx.screen_is(Some(self.idle_print_scene));
         self.draw_home_scene(d, now);
-        if print_whole {
-            d.gfx.screen_is(None);
-            unsafe { glDisable(GL_BLEND); }
-            d.copy_whole(self.idle_print_status, 1.0, 1.0, 0.0, 0.0);
-            d.blend_over(GL_ZERO, GL_ONE);
-            d.print_ambient_layer(self.idle_print_status, idle);
-        }
+        d.gfx.screen_is(None);
+        unsafe { glDisable(GL_BLEND); }
+        d.copy_whole(self.idle_print_scene, 1.0, 1.0, 0.0, 0.0);
+        d.blend_over(GL_ZERO, GL_ONE);
+        d.print_ambient_layer(self.idle_print_scene, idle);
     }
 
     fn draw_home_scene(&mut self, d: &mut Draw, now: u32) {
         self.pointer_areas.clear();
         d.pictures.next_frame();
         let idle = self.idle_wallpaper.at(now);
-        if idle <= 0.0 || !self.ambient_print {
-            d.gfx.free(&mut self.idle_print_status);
-        }
         let veiled = self.home_veil_at(now);
         let asleep = self.sleep.at(now);
         let clock_alpha = self.status_alpha.at(now);
