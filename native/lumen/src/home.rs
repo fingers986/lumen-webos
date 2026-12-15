@@ -49,7 +49,7 @@ const REORDER_OUT_MS: u32 = 170;
 const WOBBLE_PERIOD_MS: u32 = 520;
 const WOBBLE_RAMP_MS: u32 = 100;
 const FREE_TILT_RETURN_MS: f32 = 160.0;
-const POINTER_RETURN_SHRINK_LEFT: f32 = 0.03;
+const POINTER_RETURN_SHRINK_LEFT: f32 = 0.20;
 const TILT_ENTER_MS: f32 = 100.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_BAR: [f32; 3] = [12.0, 22.0, 0.38];
@@ -540,6 +540,7 @@ impl HoverTilt {
 struct TiltReturn {
     tile: usize,
     tilt: [f32; 4],
+    pointer: bool,
     shrink: Option<(Spring, f32)>,
     fallback: Anim,
 }
@@ -552,19 +553,19 @@ impl TiltReturn {
         });
         let mut fallback = Anim::still(1.0);
         fallback.go(0.0, FREE_TILT_RETURN_MS, &EASE_VEIL, now);
-        Self { tile, tilt, shrink, fallback }
+        Self { tile, tilt, pointer: false, shrink, fallback }
     }
 
     fn from_pointer(tile: usize, tilt: [f32; 4], lift: Option<Spring>, now: u32) -> Self {
-        // Blend into the visually finished tail of the shrink, not the
-        // spring's invisible settling tail. The scale spring is unchanged.
+        // Start returning once 80% of the shrink has elapsed in size.
+        // Keep the same scale spring and the same return duration.
         let wait = lift.filter(|s| s.target() == 0.0).map_or(0, |s| {
             let threshold = s.at(now).max(0.0) * POINTER_RETURN_SHRINK_LEFT;
             (0..=2_000).find(|dt| s.at(now.wrapping_add(*dt)) <= threshold || !s.busy(now.wrapping_add(*dt))).unwrap_or(2_000)
         });
         let mut fallback = Anim::still(1.0);
         fallback.go_after(wait as f32, 0.0, DEPARTING_TILT_SETTLE_MS as f32, &EASE_VEIL, now);
-        Self { tile, tilt, shrink: None, fallback }
+        Self { tile, tilt, pointer: true, shrink: None, fallback }
     }
 
     fn amount(&self, now: u32) -> f32 {
@@ -2413,6 +2414,7 @@ impl Home {
         p.set1(c"u_wide", if tile.app.inside.is_some() || tile.app.id.starts_with(CHANNEL_PREFIX) { 1.0 } else { 0.0 });
         p.set4(c"u_tilt", 0.0, 0.0, 0.0, 0.0);
         p.set1(c"u_reflect", 0.0);
+        p.set1(c"u_pointer_light", 0.0);
     }
 
     fn resting_tile(d: &mut Draw, tile: &mut Tile, icon: Tex, shade: f32, app_reflection: bool) -> Tex {
@@ -2571,6 +2573,9 @@ impl Home {
         let margin = shadow[0] + shadow[1] + 4.0;
         Self::tile_uniforms(d, tile, icon, (x, y, w, h), TILE_RADIUS * w / TILE_W, shadow, f);
         d.p.tile.set1(c"u_reflect", 1.0);
+        let hover_light = self.pointer_tilt.as_ref().is_some_and(|p| p.tile == at)
+            || self.returning_tilts.iter().any(|p| p.tile == at && p.pointer && p.at(now).is_some());
+        d.p.tile.set1(c"u_pointer_light", if hover_light { f.clamp(0.0, 1.0) } else { 0.0 });
         if let Some([cx, cy, sx, sy]) = tilt {
             d.p.tile.set4(c"u_tilt", cx, cy, sx, sy);
         }

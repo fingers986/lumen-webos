@@ -263,6 +263,7 @@ uniform float u_wide;
 uniform float u_turn;
 uniform vec4 u_tilt;
 uniform float u_reflect;
+uniform float u_pointer_light;
 // Add the coat light without washing the underlying art in white, and
 // keep the result premultiplied for tiles with translucent backgrounds.
 float tile_bayer2(vec2 cell) {
@@ -309,11 +310,12 @@ void main() {
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
   if (u_reflect > 0.0) {
-    // Recover the flat plane's basis from the same rotation that projects
-    // the tile. Undo the optional in-plane turn when locating this surface point.
-    float cos_x = u_tilt.x > 0.0 ? u_tilt.x : 1.0;
-    float cos_y = u_tilt.x > 0.0 ? u_tilt.y : 1.0;
-    float sin_x = u_tilt.z, sin_y = u_tilt.w;
+    // Geometry still tilts, but idle and remote focus see the same fixed,
+    // straight-on light. Only cursor focus blends into the tilted lighting.
+    float follow = clamp(u_pointer_light, 0.0, 1.0);
+    float sin_x = u_tilt.z * follow, sin_y = u_tilt.w * follow;
+    float cos_x = sqrt(max(0.0, 1.0 - sin_x * sin_x));
+    float cos_y = sqrt(max(0.0, 1.0 - sin_y * sin_y));
     vec2 plane = vec2(cs * p.x - sn * p.y, sn * p.x + cs * p.y);
     vec3 basis_x = vec3(cos_y, sin_x * sin_y, -cos_x * sin_y);
     vec3 basis_y = vec3(0.0, cos_x, sin_x);
@@ -330,9 +332,9 @@ void main() {
     float core = pow(alignment, 112.0);
     // The same fixed source still lights glass that is not focused.
     float strength = mix(0.05, 0.11, clamp(u_focus, 0.0, 1.0));
-    // Shrink the original focused specular footprint by about 30% in area.
-    // Raise the lobe powers by 1/0.7; keep the same peak and the rim's original spread.
-    float focus_lobe = mix(1.0, 1.42857143, clamp(u_focus, 0.0, 1.0));
+    // Shrink the original focused specular footprint to about 55% of its original area.
+    // Raise the lobe powers by 1/0.55; keep the same peak and the rim's original spread.
+    float focus_lobe = mix(1.0, 1.81818182, clamp(u_focus, 0.0, 1.0));
     float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe));
     vec2 near = vec2(basis_x.z, basis_y.z);
     near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
