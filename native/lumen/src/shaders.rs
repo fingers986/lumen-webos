@@ -339,7 +339,12 @@ void main() {
     // Shrink the original focused specular footprint to about 50% of its original area.
     // Raise the lobe powers by 1/0.50; keep the same peak and the rim's original spread.
     float focus_lobe = mix(1.0, 2.0, clamp(u_focus, 0.0, 1.0));
-    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe));
+    // For the fixed light, feather the lobe out within the 9–12 o'clock
+    // side of the face. Its nonzero footprint covers less than 40% of the tile.
+    // Blend out the aperture in cursor focus; the bevel has its own light.
+    float toward_lamp = dot(p / max(hs, vec2(1.0)), normalize(vec2(-0.56, -0.52)));
+    float aperture = mix(smoothstep(0.26, 0.76, toward_lamp), 1.0, follow);
+    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe)) * aperture;
     vec2 near = vec2(basis_x.z, basis_y.z);
     near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
     float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
