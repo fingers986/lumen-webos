@@ -310,12 +310,13 @@ void main() {
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
   if (u_reflect > 0.0) {
-    // Use the reference hover pose only in the light's coordinate frame.
-    // Keep the real geometry above independent. The fitted pitch/yaw are
-    // about -7.93 / +2.70 degrees, making the upper-left rim face the light.
+    // Only remote focus uses the photographed lighting pose. Unfocused
+    // tiles keep the original straight-on source, including the quiet rim.
+    // Cursor lighting still follows the actual tilt, not the fixed pose.
     float follow = clamp(u_pointer_light, 0.0, 1.0);
     vec2 reference_light_sines = vec2(-0.137925, 0.047030);
-    vec2 light_sines = mix(reference_light_sines, u_tilt.zw, follow);
+    vec2 light_sines = follow > 0.0 ? u_tilt.zw * follow
+                                  : reference_light_sines * clamp(u_focus, 0.0, 1.0);
     float sin_x = light_sines.x, sin_y = light_sines.y;
     float cos_x = sqrt(max(0.0, 1.0 - sin_x * sin_x));
     float cos_y = sqrt(max(0.0, 1.0 - sin_y * sin_y));
