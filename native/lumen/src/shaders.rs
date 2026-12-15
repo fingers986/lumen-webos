@@ -255,6 +255,12 @@ uniform float u_focus;
 uniform float u_wide;
 uniform float u_turn;
 uniform vec4 u_tilt;
+uniform float u_reflect;
+// A peak that slides along the rim and still tapers to zero at both ends.
+float rim_peak(float at, float peak) {
+  float reach = at < peak ? 1.0 + peak : 1.0 - peak;
+  return 1.0 - smoothstep(0.0, 1.0, abs(at - peak) / reach);
+}
 void main() {
   vec2 hs = u_box.zw * 0.5;
   vec2 p = v_px - (u_box.xy + hs);
@@ -285,13 +291,33 @@ void main() {
   float light = g < 0.3 ? mix(0.20, 0.06, g / 0.3) : mix(0.06, 0.0, clamp((g - 0.3) / 0.25, 0.0, 1.0));
   face = mix(face, vec4(1.0), light);
   face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.08 * clamp((g - 0.55) / 0.45, 0.0, 1.0));
-  float f = dot(p, vec2(0.906, 0.423)) / (u_box.z * 0.906 + u_box.w * 0.423) + 0.5;
-  float lift = f < 0.28 ? mix(0.36, 0.10, f / 0.28) : mix(0.10, 0.0, clamp((f - 0.28) / 0.18, 0.0, 1.0));
-  face = mix(face, vec4(1.0), lift * u_focus);
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
-  face = mix(face, vec4(1.0), edge * (0.55 * max(-n.y, 0.0) + 0.28 * max(-n.x, 0.0)));
-  face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.18 * edge * max(n.y, 0.0));
+  if (u_reflect > 0.0) {
+    // Positive depth is the edge brought toward the viewer by the same
+    // perspective transform that draws the tile. Fall back to zero at rest.
+    vec2 near = vec2(-u_tilt.x * u_tilt.w, u_tilt.z);
+    near = clamp(vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y)
+                 / 0.17364818, -1.0, 1.0); // sin(10 degrees)
+    vec2 uv = p / hs;
+    vec2 lobe = (uv - near * vec2(0.48, 0.38)) * vec2(0.78, 1.17);
+    float sheen = 1.0 - smoothstep(0.0, 1.0, dot(lobe, lobe));
+    face = mix(face, vec4(1.0), sheen * u_focus * (0.16 + 0.07 * min(1.0, length(near))));
+    float horizontal = abs(n.y) * (0.32 + 0.19 * n.y * near.y)
+                     * rim_peak(uv.x, 0.50 * near.x);
+    float vertical = abs(n.x) * 0.45 * max(0.0, n.x * near.x)
+                   * rim_peak(uv.y, 0.45 * near.y);
+    float away = abs(n.x) * max(0.0, -n.x * near.x)
+               + abs(n.y) * max(0.0, -n.y * near.y);
+    face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.14 * edge * away);
+    face = mix(face, vec4(1.0), edge * (horizontal + vertical));
+  } else {
+    float f = dot(p, vec2(0.906, 0.423)) / (u_box.z * 0.906 + u_box.w * 0.423) + 0.5;
+    float lift = f < 0.28 ? mix(0.36, 0.10, f / 0.28) : mix(0.10, 0.0, clamp((f - 0.28) / 0.18, 0.0, 1.0));
+    face = mix(face, vec4(1.0), lift * u_focus);
+    face = mix(face, vec4(1.0), edge * (0.55 * max(-n.y, 0.0) + 0.28 * max(-n.x, 0.0)));
+    face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.18 * edge * max(n.y, 0.0));
+  }
   // Keep the outer shadow outside the face, even when the face is translucent.
   gl_FragColor = face * a + vec4(0.0, 0.0, 0.0, (1.0 - a) * shadow);
 }
