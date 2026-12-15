@@ -527,6 +527,16 @@ impl TiltReturn {
         Self { tile, tilt, shrink, fallback }
     }
 
+    fn from_pointer(tile: usize, tilt: [f32; 4], lift: Option<Spring>, now: u32) -> Self {
+        // Use the existing scale spring's settling point; do not retime scale.
+        let wait = lift.filter(|s| s.target() == 0.0).map_or(0, |s| {
+            (0..=2_000).find(|dt| !s.busy(now.wrapping_add(*dt))).unwrap_or(2_000)
+        });
+        let mut fallback = Anim::still(1.0);
+        fallback.go_after(wait as f32, 0.0, DEPARTING_TILT_SETTLE_MS as f32, &EASE_VEIL, now);
+        Self { tile, tilt, shrink: None, fallback }
+    }
+
     fn amount(&self, now: u32) -> f32 {
         if let Some((spring, initial)) = self.shrink {
             // Remain tilted until half the extra size is gone. Use the exact
@@ -1952,7 +1962,7 @@ impl Home {
             let lift = self.tiles.get(old.tile).map(|tile| tile.motion.lift);
             if let Some(tilt) = old.at(lift.map_or(0.0, |s| s.at(now)), now) {
                 self.returning_tilts.retain(|r| r.tile != old.tile);
-                self.returning_tilts.push(TiltReturn::new(old.tile, tilt, lift, now));
+                self.returning_tilts.push(TiltReturn::from_pointer(old.tile, tilt, lift, now));
             }
         }
         self.pointer_tilt = next.map(|(tile, target)| HoverTilt::new(tile, target, resumed, now));
@@ -3809,7 +3819,7 @@ mod tests {
     }
 
     #[test]
-    fn returning_tilt_holds_until_half_the_shrink_then_eases_without_overshoot() {
+    fn pointer_exit_holds_until_shrink_settles_then_returns_without_overshoot() {
         let look = crate::look::Look::defaults();
         let angle = crate::pointer::tile_tilt(220.0, 15.0, [0.0, 0.0, TILE_W, TILE_H]);
         let mut home = hover_home(false, 0);
@@ -3818,26 +3828,21 @@ mod tests {
         home.focus_at_pointer(None);
         home.update_tile_focus(&look, 100);
         home.update_pointer_tilt(None, None, 100);
+        let lift = home.tiles[0].motion.lift;
+        let settled = (101..2_100).find(|&now| !lift.busy(now)).unwrap();
+        for now in 100..=settled {
+            assert_eq!(home.tile_tilt_uniform(0, now), Some(angle));
+        }
         let mut last = angle[3];
-        let mut saw_hold = false;
-        let mut saw_release = false;
-        for now in 101..450 {
-            let size = home.tiles[0].motion.lift.at(now);
+        for now in settled + 1..settled + DEPARTING_TILT_SETTLE_MS {
             let y = home.tile_tilt_uniform(0, now).map_or(0.0, |t| t[3]);
-            if size > 0.5 && size < 0.9 {
-                saw_hold = true;
-                assert_eq!(y, angle[3]);
-            }
-            if size < 0.5 && y > 0.0 {
-                saw_release = true;
-                assert!(y < angle[3]);
-            }
             assert!(y >= 0.0 && y <= last + 1e-6);
+            if now == settled + DEPARTING_TILT_SETTLE_MS / 2 {
+                assert!(y > 0.0 && y < angle[3]);
+            }
             last = y;
         }
-        assert!(saw_hold && saw_release);
-        assert!(home.tile_tilt_uniform(0, 450).is_none());
-        assert!(!home.moving(1000));
+        assert!(home.tile_tilt_uniform(0, settled + DEPARTING_TILT_SETTLE_MS).is_none());
     }
 
     #[test]
