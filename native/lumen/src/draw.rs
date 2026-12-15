@@ -543,10 +543,6 @@ impl Draw {
         self.copy_layer(from, (scale_x, scale_y, offset_x, offset_y), mul, print, false, 1.0);
     }
 
-    pub(crate) fn print_saver_layer(&self, from: Tex) {
-        self.print_ambient_layer(from, 1.0);
-    }
-
     pub(crate) fn print_ambient_layer(&self, from: Tex, alpha: f32) {
         self.copy_layer(from, (1.0, 1.0, 0.0, 0.0), 1.0, true, true, alpha);
     }

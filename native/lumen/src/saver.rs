@@ -120,7 +120,6 @@ impl PhotoPointer {
 pub struct Saver {
     pub id: u64,
     setup: Setup,
-    print_layer: Tex,
     deliver: Deliver,
     photo_ms: u32,
     opened_at: u32,
@@ -239,7 +238,6 @@ impl Saver {
         Saver {
             id: OPENED.fetch_add(1, Ordering::Relaxed) + 1,
             setup,
-            print_layer: Tex::default(),
             deliver,
             photo_ms,
             opened_at: now,
@@ -445,7 +443,6 @@ impl Saver {
     }
 
     pub fn let_go(&mut self, d: &mut Draw) {
-        d.gfx.free(&mut self.print_layer);
         d.gfx.free(&mut self.shown);
         d.gfx.free(&mut self.incoming);
         d.gfx.free(&mut self.previous);
@@ -506,39 +503,7 @@ impl Saver {
         serde_json::json!({"screen": "saver", "focused": [], "alone": self.setup.alone, "showing": self.shown_at.is_some(), "leaving": self.leaving_at.is_some(), "next_in_ms": self.swap_at.saturating_sub(now), "photos_held": [self.shown.tex != 0, self.incoming.tex != 0], "gone_back": self.gone_back(), "can_go_back": self.previous.tex != 0})
     }
 
-    pub fn draw(&mut self, d: &mut Draw, now: u32, over_home: bool, print_look: bool) {
-        if !print_look {
-            d.gfx.free(&mut self.print_layer);
-            return self.draw_scene(d, now, over_home);
-        }
-        if self.print_layer.tex == 0 {
-            self.print_layer = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
-        }
-        if self.print_layer.tex == 0 {
-            return self.draw_scene(d, now, over_home);
-        }
-        // Grade the composed saver (including text), not the Home beneath it.
-        d.gfx.screen_is(Some(self.print_layer));
-        if over_home {
-            unsafe {
-                glClearColor(0.0, 0.0, 0.0, 0.0);
-                glClear(GL_COLOR_BUFFER_BIT);
-            }
-        }
-        self.draw_scene(d, now, over_home);
-        d.gfx.screen_is(None);
-        unsafe {
-            if !over_home {
-                glClearColor(0.0, 0.0, 0.0, 0.0);
-                glClear(GL_COLOR_BUFFER_BIT);
-            }
-            glEnable(GL_BLEND);
-            glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        }
-        d.print_saver_layer(self.print_layer);
-    }
-
-    fn draw_scene(&mut self, d: &mut Draw, now: u32, over_home: bool) {
+    pub fn draw(&mut self, d: &mut Draw, now: u32, over_home: bool) {
         d.pictures.next_frame();
         d.gfx.into_screen();
         unsafe {

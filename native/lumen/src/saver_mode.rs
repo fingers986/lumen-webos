@@ -148,7 +148,7 @@ impl App {
         if over_home {
             self.home.draw(&mut self.draw, now);
         }
-        s.draw(&mut self.draw, now, over_home, self.settings.print_look);
+        s.draw(&mut self.draw, now, over_home);
     }
 
     pub(crate) fn saver_moving(&self, now: u32) -> Option<bool> {

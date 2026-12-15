@@ -271,11 +271,38 @@ struct PointerArea {
     region: PointerRegion,
     rect: [f32; 4],
     radius: f32,
+    tilt: Option<[f32; 4]>,
+    turn: f32,
 }
 
+type PaintedHit = (HomePointerTarget, [f32; 4], [f32; 2]);
+
 impl PointerArea {
-    fn contains(&self, x: f32, y: f32) -> bool {
-        crate::pointer::within_rounded(x, y, self.rect, self.radius)
+    fn unproject(&self, x: f32, y: f32) -> Option<[f32; 2]> {
+        if self.tilt.is_none() && self.turn == 0.0 {
+            return Some([x, y]);
+        }
+        let [l, t, w, h] = self.rect;
+        let (mx, my) = (l + w * 0.5, t + h * 0.5);
+        let (mut x, mut y) = (x - mx, y - my);
+        if let Some([cx, cy, sx, sy]) = self.tilt {
+            // Invert the same perspective transform as TILE_FRAGMENT.
+            let (zx, zy) = (-cx * sy / 900.0, sx / 900.0);
+            let (a, b) = (cy + x * zx, x * zy);
+            let (c, d) = (sx * sy + y * zx, cx + y * zy);
+            let det = a * d - b * c;
+            if det.abs() < 1e-6 {
+                return None;
+            }
+            (x, y) = ((d * x - b * y) / det, (a * y - c * x) / det);
+        }
+        let (sn, cs) = self.turn.sin_cos();
+        Some([mx + cs * x + sn * y, my - sn * x + cs * y])
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<[f32; 2]> {
+        let [x, y] = self.unproject(x, y)?;
+        crate::pointer::within_rounded(x, y, self.rect, self.radius).then_some([x, y])
     }
 }
 
@@ -1902,29 +1929,31 @@ impl Home {
         Some(HomePointerTarget { region, item: hasher.finish() })
     }
 
-    fn painted_hit(&self, x: f32, y: f32) -> Option<(HomePointerTarget, [f32; 4])> {
+    fn painted_hit(&self, x: f32, y: f32) -> Option<PaintedHit> {
         if !(0.0..DESIGN_W).contains(&x) || !(0.0..DESIGN_H).contains(&y) {
             return None;
         }
-        self.pointer_areas.iter().rev().filter(|area| area.contains(x, y))
-            .find_map(|area| self.pointer_region(area.region).map(|target| (target, area.rect)))
+        self.pointer_areas.iter().rev().find_map(|area| {
+            let local = area.hit(x, y)?;
+            self.pointer_region(area.region).map(|target| (target, area.rect, local))
+        })
     }
 
     pub(crate) fn pointer_hit(&self, x: f32, y: f32, _now: u32) -> Option<HomePointerTarget> {
-        self.painted_hit(x, y).map(|(target, _)| target)
+        self.painted_hit(x, y).map(|(target, _, _)| target)
     }
 
     pub(crate) fn shortcut_at(&self, x: f32, y: f32) -> Option<&'static str> {
-        let (target, _) = self.painted_hit(x, y)?;
+        let (target, _, _) = self.painted_hit(x, y)?;
         let PointerRegion::Top(index) = target.region else { return None };
         TOP_ITEMS.get(index).map(|item| item.0)
     }
 
-    fn tilt_at_hit(&self, x: f32, y: f32, hit: Option<(HomePointerTarget, [f32; 4])>) -> Option<(usize, [f32; 4])> {
+    fn tilt_at_hit(&self, hit: Option<PaintedHit>) -> Option<(usize, [f32; 4])> {
         if self.reduce_motion || self.lab.is_some() {
             return None;
         }
-        let (target, rect) = hit?;
+        let (target, rect, [x, y]) = hit?;
         let (PointerRegion::Tile(at) | PointerRegion::Dock(at)) = target.region else { return None };
         // Use the same painted bounds that took focus, including the lift.
         // Normalizing against the smaller resting tile cancels tilt at its old edge.
@@ -1949,6 +1978,7 @@ impl Home {
                 || self.directional_tilt.iter().chain(self.departing_tilts.iter()).any(|p| p.tile == at && p.active(now)) {
                 return None;
             }
+            let [x, y] = area.unproject(x, y)?;
             let (distance, pose) = pointer_approach_pose(x, y, area.rect, area.radius)?;
             Some((distance, at, pose))
         }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at, pose)| (at, pose))
@@ -1956,13 +1986,13 @@ impl Home {
 
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
         let hit = self.painted_hit(x, y);
-        let focus_changed = self.focus_at_pointer(hit.map(|(target, _)| target.region));
+        let focus_changed = self.focus_at_pointer(hit.map(|(target, _, _)| target.region));
         if focus_changed {
             // Focus alone must not move either the Home or the Live TV viewport.
             self.animate_focus(d, now);
         }
-        let tilt = self.tilt_at_hit(x, y, hit);
-        let hovered = hit.and_then(|(target, _)| Self::app_pointer_index(target.region));
+        let tilt = self.tilt_at_hit(hit);
+        let hovered = hit.and_then(|(target, _, _)| Self::app_pointer_index(target.region));
         let previous_approach = self.pointer_approach;
         let tilted = self.update_pointer_tilt(hovered, tilt, now);
         self.pointer_approach = if hit.is_none() { self.approach_at(x, y, now) } else { None };
@@ -2528,7 +2558,7 @@ impl Home {
         (x, y, w, h, f.clamp(0.0, 1.0))
     }
 
-    fn record_tile_pointer(&mut self, at: usize, row: usize, rect: [f32; 4]) {
+    fn record_tile_pointer(&mut self, at: usize, row: usize, rect: [f32; 4], tilt: Option<[f32; 4]>, turn: f32) {
         if row > 0 && !self.viewport_lower() {
             return;
         }
@@ -2539,15 +2569,13 @@ impl Home {
         } else {
             return;
         };
-        self.pointer_areas.push(PointerArea { region, rect, radius: TILE_RADIUS * rect[2] / TILE_W });
+        self.pointer_areas.push(PointerArea { region, rect, radius: TILE_RADIUS * rect[2] / TILE_W, tilt, turn });
     }
 
     fn draw_tile(&mut self, d: &Draw, at: usize, resting: Tex, icon: Tex, now: u32) {
         let (row, col) = self.place_of(at);
         let (x, y, w, h, f) = self.tile_box(at, now);
-        self.record_tile_pointer(at, row, [x, y, w, h]);
-        let tile = &self.tiles[at];
-        let (carry, angle) = self.reorder_pose(&tile.app.id, now);
+        let (carry, angle) = self.reorder_pose(&self.tiles[at].app.id, now);
         let tilt = if carry < 1.0 && matches!(self.zone, Zone::Rows | Zone::Top) {
             self.tile_tilt_uniform(at, now).map(|tilt| {
                 if carry == 0.0 { return tilt; }
@@ -2556,13 +2584,6 @@ impl Home {
                 [(1.0 - sx * sx).sqrt(), (1.0 - sy * sy).sqrt(), sx, sy]
             })
         } else { None };
-        if f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
-            let top = row_top(row) + self.row_offset(row, now);
-            let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
-            return d.picture(resting, tile_left(col) + self.pull_x(row, now) - TILE_MARGIN, top - TILE_MARGIN, rw, rh, 1.0);
-        }
-        // The moving centre is a rendering offset only. The stable pointer
-        // target prevents oscillating hover enter/leave when tilting at an edge.
         let in_flight = !self.pointer_tilt.as_ref().is_some_and(|p| p.tile == at)
             && self.directional_tilt.iter().chain(self.departing_tilts.iter())
                 .any(|p| p.tile == at && p.edge_key.is_none() && p.active(now));
@@ -2570,6 +2591,14 @@ impl Home {
             if in_flight { tile_travel_arc(pose) } else { tile_hover_orbit(pose, w, h) }
         });
         let (x, y) = (x + dx, y + dy);
+        // Store the pose actually painted, not one recomputed from the next event.
+        self.record_tile_pointer(at, row, [x, y, w, h], tilt, angle);
+        let tile = &self.tiles[at];
+        if f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
+            let top = row_top(row) + self.row_offset(row, now);
+            let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
+            return d.picture(resting, tile_left(col) + self.pull_x(row, now) - TILE_MARGIN, top - TILE_MARGIN, rw, rh, 1.0);
+        }
         let lifted = if row > 0 { SHADOW_GRID } else { SHADOW_BAR };
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(carry)), if row > 0 { d.look.grid_shadow } else { 1.0 });
         let margin = shadow[0] + shadow[1] + 4.0;
@@ -2723,7 +2752,7 @@ impl Home {
         if filtered {
             d.gfx.screen_is(None);
             d.blend_over(GL_ZERO, GL_ONE);
-            d.print_saver_layer(self.idle_print_status);
+            d.print_ambient_layer(self.idle_print_status, 1.0);
         }
     }
 
@@ -2874,7 +2903,7 @@ impl Home {
             let (hw, hh) = (shapes[at].hw, shapes[at].hh);
             if alpha > 0.5 && self.resting_zone() {
                 self.pointer_areas.push(PointerArea { region: PointerRegion::Top(at),
-                    rect: [cx - hw, cy - hh, 2.0 * hw, 2.0 * hh], radius: hw });
+                    rect: [cx - hw, cy - hh, 2.0 * hw, 2.0 * hh], radius: hw, tilt: None, turn: 0.0 });
             }
             let icon = d.glyph(glyph, 28, 1.8);
             let g = 28.0 * scale;
@@ -2913,7 +2942,7 @@ impl Home {
             let f = if focused { 1.0 } else { 0.0 };
             let glass = Glass { x: cx - w / 2.0, y: cy - h / 2.0, w, h, radius: h / 2.0, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha };
             self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
-                rect: [glass.x, glass.y, glass.w, glass.h], radius: glass.radius });
+                rect: [glass.x, glass.y, glass.w, glass.h], radius: glass.radius, tilt: None, turn: 0.0 });
             if let Some(uv) = uv {
                 d.glass_over(&glass, self.menu_backdrop, uv);
             } else {
@@ -3013,7 +3042,7 @@ impl Home {
                 let (top, bottom) = if clipped { (by.max(clip_top), (by + h).min(clip_bottom)) } else { (by, by + h) };
                 if top < bottom {
                     self.pointer_areas.push(PointerArea { region: PointerRegion::Folder(i),
-                        rect: [bx, top, w, bottom - top], radius: 24.0 * scale * ink_scale });
+                        rect: [bx, top, w, bottom - top], radius: 24.0 * scale * ink_scale, tilt: None, turn: 0.0 });
                 }
             }
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
@@ -3310,7 +3339,7 @@ impl Home {
             let scale = w / TILE_W;
             if self.resting_zone() && self.viewport_lower() {
                 self.pointer_areas.push(PointerArea { region: PointerRegion::Live(at),
-                    rect: [x, y, w, h], radius: TILE_RADIUS * scale });
+                    rect: [x, y, w, h], radius: TILE_RADIUS * scale, tilt: None, turn: 0.0 });
             }
             if self.live[at].shown.id == GUIDE_TILE {
                 d.glass(&Glass { x, y, w, h, radius: TILE_RADIUS * scale, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha: 1.0 });
@@ -3689,7 +3718,7 @@ mod tests {
 
     fn paint_pointer_tile(home: &mut Home, at: usize, now: u32) {
         let (x, y, w, h, _) = home.tile_box(at, now);
-        home.record_tile_pointer(at, home.place_of(at).0, [x, y, w, h]);
+        home.record_tile_pointer(at, home.place_of(at).0, [x, y, w, h], None, 0.0);
     }
 
     fn pointing_at(home: &Home, x: f32, y: f32, now: u32) -> Option<PointerRegion> {
@@ -3929,11 +3958,39 @@ mod tests {
     }
 
     #[test]
+    fn cursor_uses_the_painted_edges_and_rounded_corners_on_dock_and_grid() {
+        for (dock, at) in [(false, 0), (false, 6), (true, 0)] {
+            let mut home = hover_home(dock, at);
+            let (cx, cy, w, h) = (350.0, 180.0, 240.0, 144.0);
+            let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
+            let [cos_x, cos_y, sin_x, sin_y] = tilt_from_sines(0.12, -0.17).unwrap();
+            let project = |x: f32, y: f32| {
+                let perspective = 1.0 - (-cos_x * sin_y * x + sin_x * y) / 900.0;
+                (cx + cos_y * x / perspective, cy + (sin_x * sin_y * x + cos_x * y) / perspective)
+            };
+            home.record_tile_pointer(at, home.place_of(at).0, rect,
+                Some([cos_x, cos_y, sin_x, sin_y]), 0.0);
+            for (x, y, expected) in [
+                (-119.75, 0.0, true), (-120.25, 0.0, false),
+                (119.75, 0.0, true), (120.25, 0.0, false),
+                (0.0, -71.75, true), (0.0, -72.25, false),
+                (0.0, 71.75, true), (0.0, 72.25, false),
+                (-119.0, -71.0, false), (-110.0, -62.0, true),
+            ] {
+                let (px, py) = project(x, y);
+                assert_eq!(home.painted_hit(px, py).is_some(), expected, "{x}, {y}");
+            }
+            let (px, py) = project(-120.25, 0.0);
+            assert!(home.approach_at(px, py, 0).is_some());
+        }
+    }
+
+    #[test]
     fn pretilt_reaches_the_hover_pose_without_expanding_the_hit_area() {
         let mut home = hover_home(false, 0);
-        let area = PointerArea { region: PointerRegion::Tile(0), rect: [100.0, 100.0, 240.0, 144.0], radius: 16.0 };
+        let area = PointerArea { region: PointerRegion::Tile(0), rect: [100.0, 100.0, 240.0, 144.0], radius: 16.0, tilt: None, turn: 0.0 };
         home.pointer_areas = vec![area];
-        let expected = home.tilt_at_hit(100.0, 172.0, home.painted_hit(100.0, 172.0)).unwrap().1;
+        let expected = home.tilt_at_hit(home.painted_hit(100.0, 172.0)).unwrap().1;
         assert!(home.painted_hit(99.9, 172.0).is_none());
         let near = home.approach_at(99.9, 172.0, 0).unwrap().1;
         let mid = home.approach_at(91.0, 172.0, 0).unwrap().1;
@@ -4145,7 +4202,7 @@ mod tests {
             (Key::Up, (120.0, 0.01), false, 1.0),
             (Key::Down, (120.0, 143.99), false, -1.0),
         ] {
-            let cursor = home.tilt_at_hit(x, y, Some((target, rect))).unwrap().1;
+            let cursor = home.tilt_at_hit(Some((target, rect, [x, y]))).unwrap().1;
             let held = DirectionalTilt::at_edge(0, key, 0).unwrap().at(KEY_TILT_ATTACK_MS).unwrap();
             let (axis, cross) = if horizontal { (3, 2) } else { (2, 3) };
             assert_eq!(cursor[axis].signum(), sign);
@@ -4209,7 +4266,7 @@ mod tests {
             assert!(painted_edge > old_edge + 1.0);
             let cy = y + h / 2.0;
             paint_pointer_tile(&mut home, at, 0);
-            let tilt = |x| home.tilt_at_hit(x, cy, home.painted_hit(x, cy));
+            let tilt = |x| home.tilt_at_hit(home.painted_hit(x, cy));
             let before = tilt(old_edge - 0.5).unwrap();
             let after = tilt(old_edge + 0.5).unwrap();
             assert_eq!((before.0, after.0), (at, at));
@@ -4253,7 +4310,7 @@ mod tests {
         paint_pointer_tile(&mut home, 0, 0);
         home.folder = Some(("Media".into(), vec![make_tile("a"), make_tile("b")]));
         home.zone = Zone::Folder;
-        home.pointer_areas.push(PointerArea { region: PointerRegion::Folder(1), rect: [400.0, 400.0, 200.0, 100.0], radius: 20.0 });
+        home.pointer_areas.push(PointerArea { region: PointerRegion::Folder(1), rect: [400.0, 400.0, 200.0, 100.0], radius: 20.0, tilt: None, turn: 0.0 });
         assert_eq!(pointing_at(&home, tile_centre(0), BAR_TILES_TOP + 70.0, 0), None);
         assert_eq!(pointing_at(&home, 401.0, 401.0, 0), None);
         let target = pointing_at(&home, 450.0, 450.0, 0);
@@ -4261,7 +4318,7 @@ mod tests {
         home.focus_at_pointer(target);
         home.open_menu(true);
         assert_eq!(pointing_at(&home, 450.0, 450.0, 0), None);
-        home.pointer_areas.push(PointerArea { region: PointerRegion::Menu(0, MenuItem::TakeOut), rect: [400.0, 520.0, 200.0, 70.0], radius: 35.0 });
+        home.pointer_areas.push(PointerArea { region: PointerRegion::Menu(0, MenuItem::TakeOut), rect: [400.0, 520.0, 200.0, 70.0], radius: 35.0, tilt: None, turn: 0.0 });
         assert_eq!(pointing_at(&home, 450.0, 550.0, 0), Some(PointerRegion::Menu(0, MenuItem::TakeOut)));
         assert_eq!(home.react(Key::Ok), Some(Action::FolderOut("b".into())));
         assert_eq!(pointing_at(&home, 450.0, 550.0, 0), None);
@@ -4278,7 +4335,7 @@ mod tests {
         assert_eq!(pointing_at(&home, tile_centre(0), BAR_TILES_TOP + 70.0, 0), None);
         home.open_menu(false);
         let index = home.current_menu().iter().position(|item| *item == MenuItem::AddToFolder).unwrap();
-        home.pointer_areas.push(PointerArea { region: PointerRegion::Menu(index, MenuItem::AddToFolder), rect: [400.0, 520.0, 200.0, 70.0], radius: 35.0 });
+        home.pointer_areas.push(PointerArea { region: PointerRegion::Menu(index, MenuItem::AddToFolder), rect: [400.0, 520.0, 200.0, 70.0], radius: 35.0, tilt: None, turn: 0.0 });
         let target = pointing_at(&home, 450.0, 550.0, 0);
         home.focus_at_pointer(target);
         assert_eq!(home.react(Key::Ok), None);
@@ -4453,7 +4510,7 @@ mod tests {
         home.react(Key::Up);
         assert_eq!(home.react(Key::Ok), Some(Action::Open("a".into())));
         home.drop.set(1.0);
-        home.pointer_areas.push(PointerArea { region: PointerRegion::Live(1), rect: [400.0, 520.0, 200.0, 140.0], radius: 34.0 });
+        home.pointer_areas.push(PointerArea { region: PointerRegion::Live(1), rect: [400.0, 520.0, 200.0, 140.0], radius: 34.0, tilt: None, turn: 0.0 });
         let target = pointing_at(&home, 450.0, 550.0, 0);
         assert_eq!(target, Some(PointerRegion::Live(1)));
         assert!(home.focus_at_pointer(target));
