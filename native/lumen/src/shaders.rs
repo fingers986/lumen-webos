@@ -341,15 +341,25 @@ void main() {
     // Shrink the original focused specular footprint to about 50% of its original area.
     // Raise the lobe powers by 1/0.50; keep the same peak and the rim's original spread.
     float focus_lobe = mix(2.0, mix(1.0, 2.0, clamp(u_focus, 0.0, 1.0)), follow);
-    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe));
-    vec2 near = vec2(basis_x.z, basis_y.z);
-    near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
+    // The fixed angled beam clips its peak outside the face. Restore some
+    // on-tile contrast without changing the shape of its falloff.
+    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe))
+                     * mix(1.50, 1.0, follow);
+    vec2 geometric_near = vec2(basis_x.z, basis_y.z);
+    geometric_near = vec2(cs * geometric_near.x + sn * geometric_near.y,
+                         -sn * geometric_near.x + cs * geometric_near.y);
+    // The rim sees the incoming direction of the fixed lamp, even though
+    // the tile itself stays flat. Cursor focus still follows the real tilt.
+    vec2 fixed_rim = 0.40 * tilted_lamp.xy;
+    fixed_rim = vec2(cs * fixed_rim.x + sn * fixed_rim.y, -sn * fixed_rim.x + cs * fixed_rim.y);
+    vec2 near = geometric_near + fixed_rim * (1.0 - follow);
     float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
+    float geometric_inclination = min(1.0, length(geometric_near) / 0.17364818);
     // The pigment colors both the face and the bevel. A small neutral
     // floor appears with tilt only while idle. Focus uses neutral light,
     // transitioning along with the existing focus animation.
     vec3 dye = clamp(1.35 * u_bg.rgb, 0.0, 1.0);
-    vec3 idle_tint = mix(dye, vec3(1.0), 0.18 * inclination);
+    vec3 idle_tint = mix(dye, vec3(1.0), 0.18 * geometric_inclination);
     vec3 tint = mix(idle_tint, vec3(1.0), clamp(u_focus, 0.0, 1.0));
     // Vary only the last quantization step of the focused face sheen.
     // Leave the base tile, artwork, and its separate rim pass untouched.
