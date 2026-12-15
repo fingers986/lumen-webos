@@ -1,0 +1,21 @@
+name: Lumen idle checks
+on:
+  push:
+    branches: ['test/lumen-idle-d705cea']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 'd705cea5c4216e5abcd9fb5699dc457019dcea12'
+          persist-credentials: false
+      - name: Install native host libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libsdl2-dev libsdl2-image-dev libgles-dev libharfbuzz-dev libfreetype-dev libcurl4-openssl-dev
+      - name: Run Lumen Rust tests
+        run: cargo test --locked --manifest-path native/lumen/Cargo.toml
