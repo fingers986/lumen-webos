@@ -49,6 +49,7 @@ const REORDER_OUT_MS: u32 = 170;
 const WOBBLE_PERIOD_MS: u32 = 520;
 const WOBBLE_RAMP_MS: u32 = 100;
 const FREE_TILT_RETURN_MS: f32 = 160.0;
+const POINTER_RETURN_SHRINK_LEFT: f32 = 0.03;
 const TILT_ENTER_MS: f32 = 100.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_BAR: [f32; 3] = [12.0, 22.0, 0.38];
@@ -542,9 +543,11 @@ impl TiltReturn {
     }
 
     fn from_pointer(tile: usize, tilt: [f32; 4], lift: Option<Spring>, now: u32) -> Self {
-        // Use the existing scale spring's settling point; do not retime scale.
+        // Blend into the visually finished tail of the shrink, not the
+        // spring's invisible settling tail. The scale spring is unchanged.
         let wait = lift.filter(|s| s.target() == 0.0).map_or(0, |s| {
-            (0..=2_000).find(|dt| !s.busy(now.wrapping_add(*dt))).unwrap_or(2_000)
+            let threshold = s.at(now).max(0.0) * POINTER_RETURN_SHRINK_LEFT;
+            (0..=2_000).find(|dt| s.at(now.wrapping_add(*dt)) <= threshold || !s.busy(now.wrapping_add(*dt))).unwrap_or(2_000)
         });
         let mut fallback = Anim::still(1.0);
         fallback.go_after(wait as f32, 0.0, DEPARTING_TILT_SETTLE_MS as f32, &EASE_VEIL, now);
@@ -3903,7 +3906,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_exit_holds_until_shrink_settles_then_returns_without_overshoot() {
+    fn pointer_exit_returns_during_the_final_shrink_tail_without_overshoot() {
         let look = crate::look::Look::defaults();
         let angle = crate::pointer::tile_tilt(220.0, 15.0, [0.0, 0.0, TILE_W, TILE_H]);
         let mut home = hover_home(false, 0);
@@ -3914,19 +3917,21 @@ mod tests {
         home.update_pointer_tilt(None, None, 100);
         let lift = home.tiles[0].motion.lift;
         let settled = (101..2_100).find(|&now| !lift.busy(now)).unwrap();
-        for now in 100..=settled {
+        let threshold = lift.at(100) * POINTER_RETURN_SHRINK_LEFT;
+        let handoff = (101..settled).find(|&now| lift.at(now) <= threshold).unwrap();
+        for now in 100..=handoff {
             assert_eq!(home.tile_tilt_uniform(0, now), Some(angle));
         }
         let mut last = angle[3];
-        for now in settled + 1..settled + DEPARTING_TILT_SETTLE_MS {
+        for now in handoff + 1..handoff + DEPARTING_TILT_SETTLE_MS {
             let y = home.tile_tilt_uniform(0, now).map_or(0.0, |t| t[3]);
             assert!(y >= 0.0 && y <= last + 1e-6);
-            if now == settled + DEPARTING_TILT_SETTLE_MS / 2 {
+            if now == handoff + DEPARTING_TILT_SETTLE_MS / 2 {
                 assert!(y > 0.0 && y < angle[3]);
             }
             last = y;
         }
-        assert!(home.tile_tilt_uniform(0, settled + DEPARTING_TILT_SETTLE_MS).is_none());
+        assert!(home.tile_tilt_uniform(0, handoff + DEPARTING_TILT_SETTLE_MS).is_none());
     }
 
     #[test]
