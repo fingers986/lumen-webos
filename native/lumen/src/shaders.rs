@@ -321,13 +321,10 @@ void main() {
     float core = pow(alignment, 112.0);
     // The same fixed source still lights glass that is not focused.
     float strength = mix(0.05, 0.11, clamp(u_focus, 0.0, 1.0));
-    // Limit the focused face sheen to the round light footprint. Keep the
-    // independently lit bevel and corners clear, and leave the idle sheen alone.
-    float face_radius = length(surface.xy) / max(1.0, hs.y);
-    float face_window = (1.0 - smoothstep(0.18, 1.06, face_radius))
-                      * smoothstep(1.5, 14.0, -d);
-    float reflection = strength * (0.68 * spread + 0.32 * core)
-                     * mix(1.0, face_window, clamp(u_focus, 0.0, 1.0));
+    // Shrink the original focused specular footprint by about 20% in area.
+    // Raise the lobe powers by 1/0.8; keep the same peak and the rim's original spread.
+    float focus_lobe = mix(1.0, 1.25, clamp(u_focus, 0.0, 1.0));
+    float reflection = strength * (0.68 * pow(spread, focus_lobe) + 0.32 * pow(core, focus_lobe));
     vec2 near = vec2(basis_x.z, basis_y.z);
     near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
     float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
