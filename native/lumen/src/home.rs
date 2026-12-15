@@ -40,8 +40,8 @@ const BAR_RADIUS: f32 = 74.0;
 const BAR_EDGE_BEND_WIDTH: f32 = 9.0;
 const BAR_EDGE_BEND_GAIN: f32 = 0.35;
 const GRID_DROP: f32 = 40.0;
-const LIFT_BAR: f32 = 1.12;
-const LIFT_GRID: f32 = 1.14;
+const LIFT_APP: f32 = 1.20;
+const LIFT_SECONDARY: f32 = 1.14;
 const LIFT_MOVING: f32 = 1.06;
 const MOVING_RISE: f32 = 10.0;
 const REORDER_IN_MS: u32 = 150;
@@ -2412,7 +2412,7 @@ impl Home {
     }
 
     fn live_tile_box(left: f32, top: f32, lift: f32) -> (f32, f32, f32, f32) {
-        let scale = 1.0 + (LIFT_GRID - 1.0) * lift;
+        let scale = 1.0 + (LIFT_SECONDARY - 1.0) * lift;
         centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0), (TILE_W * scale, TILE_H * scale))
     }
 
@@ -2427,7 +2427,7 @@ impl Home {
         let left = tile_left(col) + self.pull_x(row, now);
         let top = row_top(row) + self.row_offset(row, now);
         let (carry, _) = self.reorder_pose(&self.tiles[at].app.id, now);
-        let normal_scale = 1.0 + ((if row > 0 { LIFT_GRID } else { LIFT_BAR }) - 1.0) * f;
+        let normal_scale = 1.0 + (LIFT_APP - 1.0) * f;
         let scale = normal_scale + (LIFT_MOVING - normal_scale) * carry;
         let rise = MOVING_RISE * carry;
         let frame = centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0 - rise), (TILE_W * scale, TILE_H * scale));
@@ -2887,7 +2887,7 @@ impl Home {
                 continue;
             }
             let y = grid_top + (row as f32 - scroll) * FOLDER_ROW_STEP + (1.0 - v) * 40.0;
-            let scale = (1.0 + (LIFT_GRID - 1.0) * f) * arrive;
+            let scale = (1.0 + (LIFT_SECONDARY - 1.0) * f) * arrive;
             let (bx, by, w, h) = Self::folder_tile_box((x, y), (sx, sy), scale, map);
             if self.zone == Zone::Folder {
                 let (top, bottom) = if clipped { (by.max(clip_top), (by + h).min(clip_bottom)) } else { (by, by + h) };
@@ -3649,6 +3649,8 @@ mod tests {
                 assert!((x + w / 2.0 - anchor).abs() < 0.001);
                 assert!(((y - top) - (top + BAR_H - (y + h))).abs() < 0.001);
                 assert!(y >= top && y + h <= top + BAR_H);
+                assert!((w - TILE_W * (1.0 + 0.20 * scale)).abs() < 0.001);
+                assert!((h - TILE_H * (1.0 + 0.20 * scale)).abs() < 0.001);
             }
         }
     }
@@ -3663,12 +3665,13 @@ mod tests {
             let (x, y, w, h, _) = grid.tile_box(6, 0);
             assert!((x + w / 2.0 - tile_centre(col)).abs() < 0.001);
             assert!((y + h / 2.0 - base_y).abs() < 0.001);
-            assert!((h - TILE_H * (1.0 + (LIFT_GRID - 1.0) * focus)).abs() < 0.001);
+            assert!((w - TILE_W * (1.0 + 0.20 * focus)).abs() < 0.001);
+            assert!((h - TILE_H * (1.0 + 0.20 * focus)).abs() < 0.001);
         }
         grid.moving = Some(grid.tiles[6].app.id.clone());
         grid.update_reorder_visual(20);
         let start = grid.tile_box(6, 20);
-        assert!((start.3 - TILE_H * LIFT_GRID).abs() < 0.001);
+        assert!((start.3 - TILE_H * LIFT_APP).abs() < 0.001);
         let halfway = grid.tile_box(6, 20 + REORDER_IN_MS / 2);
         assert!(halfway.3 < start.3 && halfway.3 > TILE_H * LIFT_MOVING);
         let dropped_at = 20 + REORDER_IN_MS + 110;
@@ -3708,7 +3711,7 @@ mod tests {
             let (x, y, w, h) = Home::live_tile_box(left, top, focus);
             assert!((x + w / 2.0 - (left + TILE_W / 2.0)).abs() < 0.001);
             assert!((y + h / 2.0 - (top + TILE_H / 2.0)).abs() < 0.001);
-            assert!((h - TILE_H * (1.0 + (LIFT_GRID - 1.0) * focus)).abs() < 0.001);
+            assert!((h - TILE_H * (1.0 + (LIFT_SECONDARY - 1.0) * focus)).abs() < 0.001);
         }
     }
 
@@ -3720,7 +3723,7 @@ mod tests {
             let origin = (580.0, FOLDER_PANEL_TOP + FOLDER_HEADER_H + (row - scroll) * FOLDER_ROW_STEP + (1.0 - arrival) * 40.0);
             let centre = map(origin.0 + FOLDER_TILE_W / 2.0, origin.1 + FOLDER_TILE_H / 2.0);
             for focus in [0.0, 0.5, 1.0] {
-                let scale = arrival * (1.0 + (LIFT_GRID - 1.0) * focus);
+                let scale = arrival * (1.0 + (LIFT_SECONDARY - 1.0) * focus);
                 let (x, y, w, h) = Home::folder_tile_box(origin, (sx, sy), scale, map);
                 assert!((x + w / 2.0 - centre.0).abs() < 0.001);
                 assert!((y + h / 2.0 - centre.1).abs() < 0.001);
