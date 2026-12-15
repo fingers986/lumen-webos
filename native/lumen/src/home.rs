@@ -348,6 +348,7 @@ const DEPARTING_TILT_REBOUND_MS: u32 = 270;
 const DEPARTING_TILT_SETTLE_MS: u32 = 180;
 const KEY_TILT_REBOUND: f32 = 0.30;
 const HOME_TILT_DEGREES: f32 = 10.0;
+const TILE_APPROACH_PX: f32 = 18.0;
 const HOME_TILT_ORBIT_RADIUS: f32 = 3.0;
 const HOME_TILT_ORBIT_SWEEP: f32 = 1.22; // radians from centre to either end of the arc
 
@@ -383,6 +384,20 @@ fn tile_hover_orbit([_, _, sx, sy]: [f32; 4], w: f32, h: f32) -> (f32, f32) {
     }
     let distance = HOME_TILT_ORBIT_RADIUS * x.hypot(y).min(1.0);
     (dx * distance / direction_length, dy * distance / direction_length)
+}
+
+fn pointer_approach_pose(x: f32, y: f32, [l, t, w, h]: [f32; 4], radius: f32) -> Option<(f32, [f32; 4])> {
+    if w <= 0.0 || h <= 0.0 { return None; }
+    // Distance to the rounded hit area, including its curved corners.
+    let qx = (x - (l + w * 0.5)).abs() - (w * 0.5 - radius);
+    let qy = (y - (t + h * 0.5)).abs() - (h * 0.5 - radius);
+    let distance = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius).max(0.0);
+    let p = (1.0 - distance / TILE_APPROACH_PX).clamp(0.0, 1.0);
+    let strength = p * p * (3.0 - 2.0 * p);
+    let pitch = (1.0 - 2.0 * ((y - t) / h).clamp(0.0, 1.0)) * HOME_TILT_DEGREES;
+    let yaw = (2.0 * ((x - l) / w).clamp(0.0, 1.0) - 1.0) * HOME_TILT_DEGREES;
+    tilt_from_sines((pitch * strength).to_radians().sin(), (yaw * strength).to_radians().sin())
+        .map(|pose| (distance, pose))
 }
 
 struct DirectionalTilt {
@@ -603,6 +618,7 @@ pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
     pointer_tilt: Option<HoverTilt>,
+    pointer_approach: Option<(usize, [f32; 4])>,
     directional_tilt: Option<DirectionalTilt>,
     departing_tilts: Vec<DirectionalTilt>,
     returning_tilts: Vec<TiltReturn>,
@@ -882,6 +898,7 @@ impl Home {
             tiles: Vec::new(),
             icon_backgrounds: HashMap::new(),
             pointer_tilt: None,
+            pointer_approach: None,
             directional_tilt: None,
             departing_tilts: Vec::new(),
             returning_tilts: Vec::new(),
@@ -1906,6 +1923,23 @@ impl Home {
         tilt_from_sines(pitch.sin(), yaw.sin()).map(|rot| (at, rot))
     }
 
+    fn approach_at(&self, x: f32, y: f32, now: u32) -> Option<(usize, [f32; 4])> {
+        if self.reduce_motion || self.lab.is_some() || !self.resting_zone()
+            || !(0.0..DESIGN_W).contains(&x) || !(0.0..DESIGN_H).contains(&y) {
+            return None;
+        }
+        self.pointer_areas.iter().rev().filter_map(|area| {
+            let at = Self::app_pointer_index(area.region)?;
+            self.pointer_region(area.region)?;
+            if self.returning_tilts.iter().any(|r| r.tile == at && r.at(now).is_some())
+                || self.directional_tilt.iter().chain(self.departing_tilts.iter()).any(|p| p.tile == at && p.active(now)) {
+                return None;
+            }
+            let (distance, pose) = pointer_approach_pose(x, y, area.rect, area.radius)?;
+            Some((distance, at, pose))
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at, pose)| (at, pose))
+    }
+
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
         let hit = self.painted_hit(x, y);
         let focus_changed = self.focus_at_pointer(hit.map(|(target, _)| target.region));
@@ -1915,8 +1949,10 @@ impl Home {
         }
         let tilt = self.tilt_at_hit(x, y, hit);
         let hovered = hit.and_then(|(target, _)| Self::app_pointer_index(target.region));
+        let previous_approach = self.pointer_approach;
         let tilted = self.update_pointer_tilt(hovered, tilt, now);
-        focus_changed || tilted
+        self.pointer_approach = if hit.is_none() { self.approach_at(x, y, now) } else { None };
+        focus_changed || tilted || previous_approach != self.pointer_approach
     }
 
     pub(crate) fn pointer_left(&mut self, d: &Draw, now: u32) -> bool {
@@ -1924,8 +1960,9 @@ impl Home {
         if changed {
             self.animate_focus(d, now);
         }
+        let approach = self.pointer_approach.take().is_some();
         let release = self.update_pointer_tilt(None, None, now);
-        changed || release
+        changed || release || approach
     }
 
     fn app_pointer_index(region: PointerRegion) -> Option<usize> {
@@ -1939,6 +1976,7 @@ impl Home {
         if self.reduce_motion || self.lab.is_some() {
             return self.clear_pointer_tilt();
         }
+        let approach = self.pointer_approach.take();
         // A cursor takeover should start at the last rendered directional angle.
         if let Some(at) = hovered {
             self.release_directional_tilt(now);
@@ -1954,10 +1992,13 @@ impl Home {
                 return changed; // motion within the tile must not restart the entrance
             }
         }
-        let resumed = next.and_then(|(at, _)| self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now)));
+        let resumed = next.and_then(|(at, _)| {
+            self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now))
+                .or_else(|| approach.filter(|(tile, _)| *tile == at).map(|(_, pose)| pose))
+        });
         self.returning_tilts.retain(|r| Some(r.tile) != hovered && r.at(now).is_some());
         let previous = self.pointer_tilt.take();
-        let changed = previous.is_some() || next.is_some();
+        let changed = previous.is_some() || next.is_some() || approach.is_some() && hovered.is_some();
         if let Some(old) = previous.filter(|old| Some(old.tile) != hovered) {
             let lift = self.tiles.get(old.tile).map(|tile| tile.motion.lift);
             if let Some(tilt) = old.at(lift.map_or(0.0, |s| s.at(now)), now) {
@@ -1993,6 +2034,7 @@ impl Home {
         self.directional_tilt.iter().chain(self.departing_tilts.iter())
             .find(|tilt| tilt.tile == at && tilt.active(now)).and_then(|tilt| tilt.at(now))
             .or_else(|| self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now)))
+            .or_else(|| self.pointer_approach.filter(|(tile, _)| *tile == at).map(|(_, pose)| pose))
     }
 
     pub(crate) fn pointer_ok(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> Option<Action> {
@@ -2074,7 +2116,8 @@ impl Home {
 
     pub fn clear_pointer_tilt(&mut self) -> bool {
         let pulse = self.directional_tilt.take().is_some();
-        let changed = self.pointer_tilt.take().is_some() || !self.returning_tilts.is_empty() || !self.departing_tilts.is_empty() || pulse;
+        let approach = self.pointer_approach.take().is_some();
+        let changed = self.pointer_tilt.take().is_some() || approach || !self.returning_tilts.is_empty() || !self.departing_tilts.is_empty() || pulse;
         self.returning_tilts.clear();
         self.departing_tilts.clear();
         changed
@@ -3816,6 +3859,26 @@ mod tests {
             assert!(home.shows_tile_focus());
             assert_eq!(home.shift.target(), shift);
         }
+    }
+
+    #[test]
+    fn pretilt_reaches_the_hover_pose_without_expanding_the_hit_area() {
+        let mut home = hover_home(false, 0);
+        let area = PointerArea { region: PointerRegion::Tile(0), rect: [100.0, 100.0, 240.0, 144.0], radius: 16.0 };
+        home.pointer_areas = vec![area];
+        let expected = home.tilt_at_hit(100.0, 172.0, home.painted_hit(100.0, 172.0)).unwrap().1;
+        assert!(home.painted_hit(99.9, 172.0).is_none());
+        let near = home.approach_at(99.9, 172.0, 0).unwrap().1;
+        let mid = home.approach_at(91.0, 172.0, 0).unwrap().1;
+        assert!((near[3] - expected[3]).abs() < 0.001);
+        assert!(mid[3].abs() < near[3].abs());
+        assert!(home.approach_at(81.0, 172.0, 0).is_none());
+        let corner = home.approach_at(98.0, 98.0, 0).unwrap().1;
+        assert!(corner[2] > 0.0 && corner[3] < 0.0);
+        home.pointer_approach = Some((0, near));
+        home.update_pointer_tilt(Some(0), Some((0, expected)), 1);
+        let entered = home.tile_tilt_uniform(0, 1).unwrap();
+        assert!((entered[3] - near[3]).abs() < 0.001);
     }
 
     #[test]
