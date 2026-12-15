@@ -282,10 +282,6 @@ void main() {
     vec4 icon = texture2D(u_icon, p / u_box.w + 0.5);
     face = vec4(icon.rgb * icon.a, icon.a) + face * (1.0 - icon.a);
   }
-  float g = dot(p, vec2(0.342, 0.940)) / (u_box.z * 0.342 + u_box.w * 0.940) + 0.5;
-  float light = g < 0.3 ? mix(0.20, 0.06, g / 0.3) : mix(0.06, 0.0, clamp((g - 0.3) / 0.25, 0.0, 1.0));
-  face = mix(face, vec4(1.0), light);
-  face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.08 * clamp((g - 0.55) / 0.45, 0.0, 1.0));
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
   if (u_reflect > 0.0) {
@@ -329,6 +325,10 @@ void main() {
     face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), edge * recess);
     face = mix(face, vec4(1.0), edge * mix(at_rest, rim_light, inclination));
   } else {
+    float g = dot(p, vec2(0.342, 0.940)) / (u_box.z * 0.342 + u_box.w * 0.940) + 0.5;
+    float light = g < 0.3 ? mix(0.20, 0.06, g / 0.3) : mix(0.06, 0.0, clamp((g - 0.3) / 0.25, 0.0, 1.0));
+    face = mix(face, vec4(1.0), light);
+    face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.08 * clamp((g - 0.55) / 0.45, 0.0, 1.0));
     float f = dot(p, vec2(0.906, 0.423)) / (u_box.z * 0.906 + u_box.w * 0.423) + 0.5;
     float lift = f < 0.28 ? mix(0.36, 0.10, f / 0.28) : mix(0.10, 0.0, clamp((f - 0.28) / 0.18, 0.0, 1.0));
     face = mix(face, vec4(1.0), lift * u_focus);
