@@ -55,6 +55,7 @@ const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_BAR: [f32; 3] = [12.0, 22.0, 0.38];
 const SHADOW_GRID: [f32; 3] = [26.0, 40.0, 0.46];
 const VEIL_TINT: f32 = 0.26;
+const IDLE_WALLPAPER_DIM: f32 = 0.20;
 const WALLPAPER_FADE_MS: f32 = 450.0;
 const TILE_WITHOUT_COLOUR: [f32; 3] = [0.16, 0.17, 0.22];
 const FOLDER_COLOUR: [f32; 3] = [0.231, 0.259, 0.337];
@@ -3129,6 +3130,10 @@ impl Home {
         unsafe {
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        }
+        if idle > 0.0 {
+            // Dim the composed wallpaper only, before painting the dock or status.
+            d.fill(0.0, 0.0, DESIGN_W, DESIGN_H, 0.0, [0.0, 0.0, 0.0, idle * IDLE_WALLPAPER_DIM]);
         }
         if idle >= 1.0 {
             self.draw_status(d, home_alpha, clock_alpha, asleep, idle);
