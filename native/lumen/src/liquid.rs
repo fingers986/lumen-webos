@@ -5,6 +5,77 @@ use std::f32::consts::FRAC_PI_2;
 pub const DOWN: f32 = FRAC_PI_2;
 pub const UP: f32 = -FRAC_PI_2;
 
+pub(crate) const OPTION_LIFT: f32 = 1.03;
+
+/// Keep press geometry independent of focus, layout, and the pointer hit box.
+#[derive(Clone, Copy)]
+pub(crate) enum PressShape {
+    Bar,
+    Circle,
+}
+
+impl PressShape {
+    pub(crate) fn for_button(w: f32, h: f32) -> Self {
+        if w >= 1.4 * h { Self::Bar } else { Self::Circle }
+    }
+
+    pub(crate) fn option_scale(lift: f32) -> f32 {
+        1.0 + (OPTION_LIFT - 1.0) * lift
+    }
+
+    pub(crate) fn text_scale(sx: f32, sy: f32) -> f32 {
+        (sx * sy).sqrt()
+    }
+
+    pub(crate) fn axes(self, depth: f32) -> (f32, f32) {
+        let p = depth.clamp(-0.015, 0.065);
+        match self {
+            Self::Bar => (1.0 + p * 0.25, 1.0 - p),
+            Self::Circle => (1.0 - p, 1.0 - p),
+        }
+    }
+}
+
+/// Paint-only focus state for a moving group of buttons. Navigation and hit
+/// rectangles remain owned by the screen, and old springs die off naturally.
+pub(crate) struct FocusSet<T>(Vec<(T, Spring)>);
+
+impl<T> Default for FocusSet<T> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+
+impl<T: Copy + PartialEq> FocusSet<T> {
+    pub(crate) fn select(&mut self, selected: Option<T>, look: &Look, reduced: bool, now: u32) {
+        if reduced {
+            self.0.clear();
+            self.0.extend(selected.map(|key| (key, Spring::still(1.0))));
+            return;
+        }
+        let timing = (look.row_lift_ms, look.row_lift_bounce);
+        if let Some(key) = selected.filter(|&key| !self.0.iter().any(|(k, _)| *k == key)) {
+            self.0.push((key, Spring::still(0.0)));
+        }
+        for (key, lift) in &mut self.0 {
+            focus_row(lift, f32::from(Some(*key) == selected), timing, now);
+        }
+        self.0.retain(|(_, lift)| lift.target() > 0.0 || lift.busy(now));
+    }
+
+    pub(crate) fn at(&self, key: T, now: u32) -> f32 {
+        self.0.iter().find(|(k, _)| *k == key).map_or(0.0, |(_, lift)| lift.at(now))
+    }
+
+    pub(crate) fn busy(&self, now: u32) -> bool {
+        self.0.iter().any(|(_, lift)| lift.busy(now))
+    }
+}
+
+pub(crate) fn focus_row(lift: &mut Spring, wanted: f32, (ms, bounce): (f32, f32), now: u32) {
+    if lift.target() != wanted {
+        lift.to(wanted, if wanted > 0.0 { ms } else { ms * 0.7 }, if wanted > 0.0 { bounce } else { 0.0 }, now);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Bead {
     pub lift: Spring,
@@ -28,6 +99,37 @@ impl Bead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bars_compress_gently_while_circles_stay_round() {
+        let depth = Look::defaults().row_press_depth;
+        let (x, y) = PressShape::Bar.axes(depth);
+        assert!((x - 1.0125).abs() < 0.0001);
+        assert!((y - 0.95).abs() < 0.0001);
+        assert_eq!(PressShape::Circle.axes(depth), (y, y));
+        assert_eq!(PressShape::Circle.axes(0.0), (1.0, 1.0));
+        assert_eq!(PressShape::Bar.axes(1.0), PressShape::Bar.axes(0.065));
+    }
+
+    #[test]
+    fn focus_moves_to_the_new_button_and_leaves_the_other_geometry_alone() {
+        let look = Look::defaults();
+        let mut group = FocusSet::default();
+        group.select(Some(1), &look, true, 0);
+        group.select(Some(2), &look, false, 100);
+        assert_eq!(group.at(1, 100), 1.0);
+        assert_eq!(group.at(2, 100), 0.0);
+        assert!(group.at(1, 200) < 1.0 && group.at(2, 200) > 0.0);
+        assert_eq!(group.at(3, 200), 0.0);
+        group.select(Some(3), &look, true, 201);
+        assert_eq!(group.at(3, 201), 1.0);
+        assert_eq!(group.at(1, 201), 0.0);
+        assert!(!group.busy(201));
+        let (wide, short) = PressShape::for_button(200.0, 60.0).axes(look.row_press_depth);
+        assert!(wide > 1.0 && short < 1.0);
+        let (x, y) = PressShape::for_button(60.0, 60.0).axes(look.row_press_depth);
+        assert_eq!(x, y);
+    }
 
     #[test]
     fn the_press_effect_is_still_available_for_controls_inside_the_panel() {

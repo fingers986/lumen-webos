@@ -1,4 +1,5 @@
-use crate::anim::{Anim, ButtonPress, EASE_OUT, EASE_SCROLL};
+use crate::liquid::{focus_row, FocusSet, PressShape};
+use crate::anim::{Anim, ButtonPress, Spring, EASE_OUT, EASE_SCROLL};
 use crate::card::{Card, GRID_CARD, GUIDE_CARD};
 use crate::clock::clock_text;
 use crate::draw::{clipped_row_fades, Draw, Plate, Style};
@@ -39,7 +40,6 @@ const RAIL_W: f32 = 340.0;
 const RAIL_ITEM: f32 = 64.0;
 const RAIL_STEP: f32 = 76.0;
 const SLIDE_MS: f32 = 320.0;
-const LIFT_PRESS: f32 = 1.03;
 const OVER_ROWS_VIEW: (f32, f32, f32, f32) = (96.0, 136.0, 784.0, 930.0);
 const OVER_PANEL_W: f32 = 700.0;
 const OVER_FADE_W: f32 = 700.0;
@@ -131,9 +131,9 @@ pub struct Guide {
     typed: String,
     typed_until: u32,
     scroll: Anim,
-    lift: Anim,
+    lift: Spring,
     lifted: usize,
-    dropping: Anim,
+    dropping: Spring,
     dropped: usize,
     win: u64,
     anchor: u64,
@@ -142,6 +142,8 @@ pub struct Guide {
     pointer_channels: HashMap<usize, String>,
     pending_watch: Option<Arc<()>>,
     button_press: ButtonPress<PressTarget>,
+    programme_lift: FocusSet<PressTarget>,
+    rail_lift: FocusSet<View>,
     press_tune: Option<(String, u32)>,
     reduce_motion: bool,
     pub preview: Option<bool>,
@@ -217,9 +219,9 @@ impl Guide {
             typed: String::new(),
             typed_until: 0,
             scroll: Anim::still(0.0),
-            lift: Anim::still(1.0),
+            lift: Spring::still(1.0),
             lifted: 0,
-            dropping: Anim::still(0.0),
+            dropping: Spring::still(0.0),
             dropped: 0,
             win: half_hour(t),
             anchor: t,
@@ -228,6 +230,8 @@ impl Guide {
             pointer_channels: HashMap::new(),
             pending_watch: None,
             button_press: ButtonPress::default(),
+            programme_lift: FocusSet::default(),
+            rail_lift: FocusSet::default(),
             press_tune: None,
             reduce_motion: false,
             preview: None,
@@ -437,11 +441,18 @@ impl Guide {
     fn focus_at(&mut self, at: usize, look: &Look, now: u32) -> bool {
         self.moved = true;
         if at != self.at {
-            self.dropping = Anim::still(self.lift.at(now));
-            self.dropping.go(0.0, look.focus_ms, &EASE_OUT, now);
+            let returning = if at == self.dropped { self.dropping.at(now) } else { 0.0 };
+            self.dropping = self.lift;
             self.dropped = self.lifted;
-            self.lift = Anim::still(0.0);
-            self.lift.go(1.0, look.focus_ms, &EASE_OUT, now);
+            self.lift = Spring::still(returning);
+            if self.reduce_motion {
+                self.dropping.set(0.0);
+                self.lift.set(1.0);
+            } else {
+                let timing = (look.row_lift_ms, look.row_lift_bounce);
+                focus_row(&mut self.dropping, 0.0, timing, now);
+                focus_row(&mut self.lift, 1.0, timing, now);
+            }
             self.lifted = at;
             self.at = at;
             return true;
@@ -701,7 +712,7 @@ impl Guide {
     }
 
     pub fn moving(&self, now: u32) -> bool {
-        self.scroll.busy(now) || self.lift.busy(now) || self.dropping.busy(now) || self.rail.busy(now) || self.rail_exit.busy(now) || self.button_press.active(now) || self.preview_loading
+        self.scroll.busy(now) || self.lift.busy(now) || self.dropping.busy(now) || self.rail.busy(now) || self.rail_exit.busy(now) || self.button_press.active(now) || self.programme_lift.busy(now) || self.rail_lift.busy(now) || self.preview_loading
     }
 
     #[cfg(feature = "dev")]
@@ -850,18 +861,20 @@ impl Guide {
         let c = &live.channels[i];
         let focused = i == self.at && !self.on_rail;
         let lift = if focused { self.lift_of(i, now) } else if i == self.dropped { self.dropping.at(now) } else { 0.0 };
-        let press = self.button_press.scale_for(PressTarget::Channel(channel_key(&c.id)), now);
-        let focus_scale = 1.0 + (LIFT_PRESS - 1.0) * lift;
-        let s = focus_scale * press;
+        let p = self.button_press.sample_for(PressTarget::Channel(channel_key(&c.id)), now) * d.look.row_press_depth;
+        let focus_scale = PressShape::option_scale(lift);
+        let (px, py) = PressShape::Bar.axes(p);
+        let (sx, sy) = (focus_scale * px, focus_scale * py);
+        let s = PressShape::text_scale(sx, sy);
         let (ox, oy) = (if over { x } else { x + w / 2.0 }, y + ROW_H / 2.0);
         let at_x = |px: f32| ox + (px - ox) * s;
         let at_y = |py: f32| oy + (py - oy) * s;
         let plate = if over && i == self.at && self.on_rail { ROW_ON } else { ROW };
-        let bounds = [at_x(x), at_y(y), w * s, ROW_H * s];
+        let bounds = [ox + (x - ox) * sx, oy + (y - oy) * sy, w * sx, ROW_H * sy];
         let hit = [ox + (x - ox) * focus_scale, oy + (y - oy) * focus_scale, w * focus_scale, ROW_H * focus_scale];
         d.plate(&plate, bounds[0], bounds[1], bounds[2], bounds[3], 1.0);
         if focused {
-            d.plate(&ROW_FOCUS, at_x(x), at_y(y), w * s, ROW_H * s, 1.0);
+            d.plate(&ROW_FOCUS, bounds[0], bounds[1], bounds[2], bounds[3], 1.0);
         }
         let ink = if focused { FOCUS_INK } else { WHITE };
         let pad = if over { 16.0 } else { 36.0 };
@@ -954,6 +967,10 @@ impl Guide {
         let list_of = |c: &Channel| live.listings.get(&c.signal).map_or(&[][..], Vec::as_slice);
         let channel = live.channels.get(self.at);
         let focused = channel.and_then(|c| pick(list_of(c), anchor, win_end).map(|i| &list_of(c)[i]));
+        let focus_target = if self.on_rail { None } else {
+            channel.zip(focused).map(|(c, p)| PressTarget::Programme(channel_key(&c.id), p.start, p.end))
+        };
+        self.programme_lift.select(focus_target, &d.look, self.reduce_motion, now);
         let white = |px, weight| style(px, weight, 0.0, WHITE);
         if let Some(c) = channel {
             if let Some(text) = d.text(&format!("{} · {}", c.number, c.name), &white(26, "500")) {
@@ -1037,10 +1054,12 @@ impl Guide {
             let c = &live.channels[i];
             let y = FG_TOP + 10.0 + (i as f32 - top) * FG_STEP;
             let is_at = i == self.at;
-            let s = self.button_press.scale_for(PressTarget::Channel(channel_key(&c.id)), now);
-            let x = centered_press(EDGE, 360.0, s);
-            let channel_y = centered_press(y, FG_ROW_H, s);
-            d.plate(if is_at { &CELL_ON } else { &CELL }, x, channel_y, 360.0 * s, FG_ROW_H * s, 1.0);
+            let p = self.button_press.sample_for(PressTarget::Channel(channel_key(&c.id)), now) * d.look.row_press_depth;
+            let (sx, sy) = PressShape::Bar.axes(p);
+            let s = PressShape::text_scale(sx, sy);
+            let x = centered_press(EDGE, 360.0, sx);
+            let channel_y = centered_press(y, FG_ROW_H, sy);
+            d.plate(if is_at { &CELL_ON } else { &CELL }, x, channel_y, 360.0 * sx, FG_ROW_H * sy, 1.0);
             self.pointer_channels.insert(i, c.id.clone());
             self.pointer_hits.add(PointerTarget::Channel(i), [EDGE, y, 360.0, FG_ROW_H], clip_y);
             if let Some(num) = d.text(&c.number, &white(26, "600")) {
@@ -1080,10 +1099,15 @@ impl Guide {
                 }
                 let lit = row_focus && focused.is_some_and(|f| std::ptr::eq(f, p));
                 let alpha = if lit { 1.0 } else if p.end <= t { 0.55 } else { 1.0 };
-                let press = self.button_press.scale_for(PressTarget::Programme(channel_key(&c.id), p.start, p.end), now);
-                let dx = FG_LINE + centered_press(left, width, press);
-                let dy = centered_press(y, FG_ROW_H, press);
-                d.plate(if lit { &CELL_FOCUS } else { &CELL }, dx, dy, width * press, FG_ROW_H * press, alpha);
+                let target = PressTarget::Programme(channel_key(&c.id), p.start, p.end);
+                let depth = self.button_press.sample_for(target, now) * d.look.row_press_depth;
+                let (px, py) = PressShape::for_button(width, FG_ROW_H).axes(depth);
+                let lift = PressShape::option_scale(self.programme_lift.at(target, now));
+                let (sx, sy) = (lift * px, lift * py);
+                let press = PressShape::text_scale(sx, sy);
+                let dx = FG_LINE + centered_press(left, width, sx);
+                let dy = centered_press(y, FG_ROW_H, sy);
+                d.plate(if lit { &CELL_FOCUS } else { &CELL }, dx, dy, width * sx, FG_ROW_H * sy, alpha);
                 let target = if p.end <= t { PointerTarget::Block } else { PointerTarget::Programme { row: i, start: p.start, end: p.end } };
                 self.pointer_hits.add(target, [FG_LINE + left, y, width, FG_ROW_H], clip_y);
                 if width > 60.0 {
@@ -1147,6 +1171,8 @@ impl Guide {
             d.gfx.quad(&d.p.fill, x, 0.0, RAIL_W, DESIGN_H);
             self.pointer_hits.add(PointerTarget::Block, [0.0, 0.0, x + RAIL_W, DESIGN_H], None);
         }
+        let target = if interactive && self.on_rail { self.rail_items().get(self.rail_at).map(|i| i.0) } else { None };
+        self.rail_lift.select(target, &d.look, self.reduce_motion, now);
         let rail_top = if self.over_live_tv { 150.0 } else { 200.0 };
         for (k, (view, label, glyph)) in self.rail_items().iter().enumerate() {
             let y = rail_top + k as f32 * RAIL_STEP;
@@ -1162,19 +1188,23 @@ impl Guide {
             let open_w = label_text.map_or(252.0, |t| (72.0 + t.advance + 28.0).max(252.0));
             let w = if self.on_rail { open_w } else if interactive { RAIL_ITEM } else { RAIL_ITEM + (open_w - RAIL_ITEM) * open };
             let hit_w = if self.on_rail || open > 0.0 { open_w } else { RAIL_ITEM };
-            let s = self.button_press.scale_for(target, now);
-            let l = centered_press(16.0, w, s);
-            let top = centered_press(y, RAIL_ITEM, s);
+            let depth = self.button_press.sample_for(target, now) * d.look.row_press_depth;
+            let (px, py) = PressShape::for_button(w, RAIL_ITEM).axes(depth);
+            let lift = PressShape::option_scale(self.rail_lift.at(*view, now));
+            let (sx, sy) = (lift * px, lift * py);
+            let s = PressShape::text_scale(sx, sy);
+            let l = centered_press(16.0, w, sx);
+            let top = centered_press(y, RAIL_ITEM, sy);
             if interactive {
                 self.pointer_hits.add(PointerTarget::Rail(k), [16.0, y, hit_w, RAIL_ITEM], None);
             }
             let opacity = if interactive { 1.0 } else { self.rail_exit.at(now) };
             let alpha = if focused || (on && !self.on_rail) { 1.0 } else if self.on_rail { 0.85 } else { 0.6 };
             if on {
-                d.plate(&RAIL_ON, l, top, w * s, RAIL_ITEM * s, opacity);
+                d.plate(&RAIL_ON, l, top, w * sx, RAIL_ITEM * sy, opacity);
             }
             if focused {
-                d.plate(&RAIL_FOCUS, l, top, w * s, RAIL_ITEM * s, opacity);
+                d.plate(&RAIL_FOCUS, l, top, w * sx, RAIL_ITEM * sy, opacity);
             }
             let icon = d.glyph(glyph, 32, 1.8);
             let ink = if focused { FOCUS_INK } else { WHITE };

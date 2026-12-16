@@ -1,3 +1,4 @@
+use crate::liquid::{focus_row, FocusSet, PressShape};
 use crate::anim::{tile_release_scale, tile_reorder_angle, Anim, ButtonPress, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL, TILE_DIP, TILE_RELEASE_MS};
 use crate::tile_motion::{Axis, TileMotion};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
@@ -383,6 +384,7 @@ struct Menu {
     first: usize,
     opened_at: Option<u32>,
     slide: Option<MenuPageMotion>,
+    lift: FocusSet<usize>,
 }
 
 // A tap never starts the return spring; only a confirmed menu hold does.
@@ -1232,7 +1234,7 @@ impl Home {
             moving: None,
             reorder_visual: None,
             order_slides: HashMap::new(),
-            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, first: 0, opened_at: None, slide: None },
+            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, first: 0, opened_at: None, slide: None, lift: FocusSet::default() },
             folder_targets: Vec::new(),
             tile_press: None,
             menu_backdrop: BackdropCapture::default(),
@@ -1796,9 +1798,8 @@ impl Home {
             let want = if self.engaged && self.zone == Zone::Top && at == self.top_index { 1.0 } else { 0.0 };
             if self.reduce_motion {
                 pill.set(want);
-            } else if pill.target() != want {
-                let ms = if want > 0.0 { look.row_lift_ms } else { look.row_lift_ms * 0.7 };
-                pill.to(want, ms, if want > 0.0 { look.row_lift_bounce } else { 0.0 }, now);
+            } else {
+                focus_row(pill, want, (look.row_lift_ms, look.row_lift_bounce), now);
             }
         }
     }
@@ -1999,7 +2000,7 @@ impl Home {
             Some([x, y, w, h])
         };
         let pointer_app = (!from_folder).then(|| self.tiles.get(self.focus).map(|tile| tile.app.id.clone())).flatten();
-        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, first: 0, opened_at: Some(now), slide: None };
+        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, first: 0, opened_at: Some(now), slide: None, lift: FocusSet::default() };
         self.zone = Zone::Menu;
     }
 
@@ -2312,6 +2313,7 @@ impl Home {
             live.dx = if to_sub { MENU_PAGE_X } else { -MENU_PAGE_X };
         }
         self.menu.folders = to_sub;
+        self.menu.lift = FocusSet::default();
         self.menu.first = 0;
         self.menu.index = if to_sub { 0 } else { 1 };
         self.menu.confirm = false;
@@ -2838,7 +2840,7 @@ impl Home {
             || self.top.iter().any(|b| b.busy(now))
             || (!self.reduce_motion && self.button_press.active(now))
             || self.tile_press.as_ref().is_some_and(|press| press.active(now))
-            || (self.zone == Zone::Menu && (self.menu.slide.as_ref().is_some_and(|m| m.active(now))
+            || (self.zone == Zone::Menu && (self.menu.lift.busy(now) || self.menu.slide.as_ref().is_some_and(|m| m.active(now))
                 || (!self.reduce_motion && self.menu.opened_at.is_some_and(|at| now.wrapping_sub(at) < 180))))
             || self.folder_motion.busy(now)
             || self.order_motion(now)
@@ -3473,7 +3475,7 @@ impl Home {
         let shapes: Vec<_> = (0..TOP_ITEMS.len()).map(|at| {
             let mut shape = self.top_shape(at, focus[at], alpha);
             if let Some(target) = self.pointer_region(PointerRegion::Top(at)).filter(|_| !self.reduce_motion) {
-                let scale = self.button_press.scale_for(target, now);
+                let (scale, _) = PressShape::Circle.axes(self.button_press.sample_for(target, now) * d.look.row_press_depth);
                 shape.hw *= scale;
                 shape.hh *= scale;
             }
@@ -3484,7 +3486,7 @@ impl Home {
             let f = focus[at];
             let scale = shapes[at].hw / (PILL / 2.0);
             let (cx, cy) = (shapes[at].cx, shapes[at].cy);
-            let (hw, hh) = (shapes[at].hw, shapes[at].hh);
+            let Shape { hw, hh, .. } = self.top_shape(at, f, alpha);
             if alpha > 0.5 && self.resting_zone() {
                 self.pointer_areas.push(PointerArea { region: PointerRegion::Top(at),
                     rect: [cx - hw, cy - hh, 2.0 * hw, 2.0 * hh], radius: hw, tilt: None, turn: 0.0 });
@@ -3511,6 +3513,7 @@ impl Home {
             self.menu_backdrop.clear(d);
             return;
         }
+        self.menu.lift.select(Some(self.menu.index), &d.look, self.reduce_motion, now);
         let motion = self.menu.slide.as_ref().filter(|m| m.active(now));
         let height = motion.map_or_else(|| menu_height(items.len()), |m| m.height(now));
         let elapsed = self.menu.opened_at.map_or(200, |at| now.wrapping_sub(at));
@@ -3555,32 +3558,39 @@ impl Home {
     fn draw_menu_rows(&mut self, d: &mut Draw, items: &[MenuItem], first: usize, left: f32, top: f32, panel_scale: f32,
         alpha: f32, selected: Option<usize>, interactive: bool, now: u32)
     {
-        for (row, item) in items.iter().skip(first).take(MENU_VISIBLE_ROWS).enumerate() {
-            let i = first + row;
-            let focused = Some(i) == selected;
-            let press = if interactive {
+        let visible = first..items.len().min(first + MENU_VISIBLE_ROWS);
+        let order = visible.clone().filter(|i| Some(*i) != selected).chain(visible.filter(|i| Some(*i) == selected));
+        for i in order {
+            let row = i - first;
+            let item = &items[i];
+            let f = selected.map_or(0.0, |_| self.menu.lift.at(i, now));
+            let focus = f.clamp(0.0, 1.0);
+            let focus_scale = PressShape::option_scale(f);
+            let (px, py) = if interactive {
                 self.pointer_region(PointerRegion::Menu(i, *item)).filter(|_| !self.reduce_motion)
-                    .map_or(1.0, |target| self.button_press.scale_for(target, now))
-            } else { 1.0 };
-            let scale = panel_scale * press;
-            let (w, h) = ((MENU_W - 2.0 * MENU_PAD) * scale, MENU_ITEM_H * scale);
+                    .map_or((1.0, 1.0), |target| PressShape::Bar.axes(self.button_press.sample_for(target, now) * d.look.row_press_depth))
+            } else { (1.0, 1.0) };
+            let text_scale = panel_scale * focus_scale * PressShape::text_scale(px, py);
+            let (hit_w, hit_h) = ((MENU_W - 2.0 * MENU_PAD) * panel_scale, MENU_ITEM_H * panel_scale);
+            let (w, h) = (hit_w * focus_scale * px, hit_h * focus_scale * py);
             let (cx, cy) = (left + MENU_W / 2.0 * panel_scale,
                 top + (MENU_PAD + row as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0) * panel_scale);
             let (x, y) = (cx - w / 2.0, cy - h / 2.0);
             if interactive && alpha > 0.05 {
                 self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
-                    rect: [x, y, w, h], radius: h / 2.0, tilt: None, turn: 0.0 });
+                    rect: [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], radius: hit_h / 2.0, tilt: None, turn: 0.0 });
             }
-            if focused {
-                d.fill(x, y, w, h, h / 2.0, [0.98, 0.98, 0.99, alpha]);
+            if focus > 0.0 {
+                d.fill(x, y, w, h, h / 2.0, [0.98, 0.98, 0.99, alpha * focus]);
             }
             let destructive = *item == MenuItem::Uninstall;
-            let style = match (focused, destructive) {
+            let style = match (focus >= 0.5, destructive) {
                 (true, true) => &MENU_WARN_FOCUSED,
                 (true, false) => &MENU_FOCUSED,
                 (false, true) => &MENU_WARN,
                 (false, false) => &MENU_NAME,
             };
+            let scale = text_scale;
             let glyph = match item {
                 MenuItem::Edit => Some(EDIT_HOME),
                 MenuItem::Uninstall | MenuItem::Remove => Some(MINUS),

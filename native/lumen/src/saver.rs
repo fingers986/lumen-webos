@@ -1,3 +1,4 @@
+use crate::liquid::{FocusSet, PressShape};
 use crate::anim::ButtonPress;
 use crate::compose::{self, Placed};
 use crate::draw::{Decoded, Draw, Style};
@@ -134,6 +135,7 @@ pub struct Saver {
     stepped_from: Option<(Tex, u32, u32, u32)>,
     pointer: Option<PhotoPointer>,
     arrow_press: ButtonPress<Key>,
+    arrow_lift: FocusSet<Key>,
     swap_at: u32,
     leaving_at: Option<u32>,
     ask_at: Option<u32>,
@@ -253,6 +255,7 @@ impl Saver {
             stepped_from: None,
             pointer: None,
             arrow_press: ButtonPress::default(),
+            arrow_lift: FocusSet::default(),
             swap_at: 0,
             leaving_at: None,
             ask_at: fetching.then_some(now),
@@ -515,7 +518,7 @@ impl Saver {
     pub fn moving(&self, now: u32) -> bool {
         let fading_in = self.shown_at.is_some_and(|at| now.wrapping_sub(at) < self.fade_ms(FADE_IN_MS) + 50);
         let crossfading = !self.gone_back() && self.incoming.tex != 0 && now >= self.swap_at;
-        fading_in || crossfading || self.stepped_from.is_some() || self.leaving_at.is_some() || self.arrow_press.active(now)
+        fading_in || crossfading || self.stepped_from.is_some() || self.leaving_at.is_some() || self.arrow_press.active(now) || self.arrow_lift.busy(now)
     }
 
     #[cfg(feature = "dev")]
@@ -560,12 +563,13 @@ impl Saver {
         self.draw_photo_arrows(d, now, scene);
     }
 
-    fn draw_photo_arrows(&self, d: &mut Draw, now: u32, alpha: f32) {
+    fn draw_photo_arrows(&mut self, d: &mut Draw, now: u32, alpha: f32) {
         if self.leaving_at.is_some() {
             return;
         }
         let pointer = self.active_pointer(now);
         let hovered = pointer.and_then(|p| self.arrow_at(p.x, p.y, now));
+        self.arrow_lift.select(hovered, &d.look, self.setup.reduce_motion, now);
         for (key, cx, path) in PHOTO_ARROWS {
             let press = self.arrow_press.sample_for(key, now);
             let normally_visible = pointer.is_some() && self.arrow_available(key, now);
@@ -575,8 +579,9 @@ impl Saver {
             // Keep the pressed arrow for this pulse even when stepping the
             // photo swapped the available direction. Hit regions are unchanged.
             let alpha = alpha * if normally_visible { 1.0 } else { press };
-            let strength = if hovered == Some(key) { 0.65 } else { 0.42 };
-            let scale = self.arrow_press.scale_for(key, now);
+            let focus = self.arrow_lift.at(key, now);
+            let strength = 0.42 + 0.23 * focus.clamp(0.0, 1.0);
+            let scale = PressShape::option_scale(focus) * PressShape::Circle.axes(press * d.look.row_press_depth).0;
             let radius = ARROW_RADIUS * scale;
             let glyph_size = 30.0 * scale;
             Self::rect(d, (cx - radius, ARROW_Y - radius, radius * 2.0, radius * 2.0), radius, [0.0; 3], alpha * strength);

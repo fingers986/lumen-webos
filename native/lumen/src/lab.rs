@@ -1,3 +1,4 @@
+use crate::liquid::{FocusSet, PressShape};
 use crate::anim::ButtonPress;
 use crate::draw::{Draw, Style};
 use crate::home::Key;
@@ -104,6 +105,7 @@ pub struct Lab {
     last_key: (Option<Key>, u32, u32),
     pointer: Option<(f32, f32)>,
     feedback: ButtonPress<PointerTarget>,
+    lift: FocusSet<PointerTarget>,
     finish_press: Option<FinishPress>,
     reduce_motion: bool,
     auto_at: u32,
@@ -131,7 +133,7 @@ impl Lab {
     pub fn new(now: u32) -> Lab {
         Lab {
             at: 1, button: 0, hidden: false, show_focus: false, auto_move: false,
-            last_key: (None, 0, 0), pointer: None, feedback: ButtonPress::default(),
+            last_key: (None, 0, 0), pointer: None, feedback: ButtonPress::default(), lift: FocusSet::default(),
             finish_press: None, reduce_motion: false, auto_at: now, auto_right: true, frames: Vec::new(),
         }
     }
@@ -357,7 +359,7 @@ impl Lab {
     }
 
     pub fn moving(&self, now: u32) -> bool {
-        self.auto_move || self.finish_press.is_some() || self.feedback.active(now)
+        self.auto_move || self.finish_press.is_some() || self.feedback.active(now) || self.lift.busy(now)
     }
 
     pub fn frame_shown(&mut self, now: u32, draw_ms: f64) {
@@ -393,12 +395,18 @@ impl Lab {
         if self.hidden {
             return;
         }
+        let selected = if self.at == 0 { PointerTarget::Button(self.button) } else { PointerTarget::Control(self.at - 1) };
+        self.lift.select(Some(selected), &d.look, self.reduce_motion, now);
         d.fill(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 36.0, [0.0, 0.0, 0.0, 0.58]);
         for (i, (x, w)) in Self::button_boxes().into_iter().enumerate() {
             let focused = self.at == 0 && self.button == i;
-            let scale = self.feedback.scale_for(PointerTarget::Button(i), now);
+            let target = PointerTarget::Button(i);
+            let depth = self.feedback.sample_for(target, now) * d.look.row_press_depth;
+            let (px, py) = PressShape::Bar.axes(depth);
+            let focus_scale = PressShape::option_scale(self.lift.at(target, now));
+            let scale = focus_scale * PressShape::text_scale(px, py);
             let (cx, cy) = (x + w / 2.0, BUTTONS_Y + BUTTON_H / 2.0);
-            let (w, h) = (w * scale, BUTTON_H * scale);
+            let (w, h) = (w * focus_scale * px, BUTTON_H * focus_scale * py);
             d.fill(cx - w / 2.0, cy - h / 2.0, w, h, h / 2.0, if focused { [0.95, 0.95, 0.96, 1.0] } else { [1.0, 1.0, 1.0, 0.14] });
             if let Some(text) = d.text(BUTTONS[i], if focused { &BUTTON_ON } else { &BUTTON }) {
                 text.draw_scaled(d, cx - text.advance * scale / 2.0, cy + (35.0 - BUTTON_H / 2.0) * scale, scale, 1.0);
@@ -419,7 +427,10 @@ impl Lab {
             }
             let middle = top + ROW_H / 2.0;
             let track = Self::track_x(index);
-            let scale = self.feedback.scale_for(PointerTarget::Control(index), now);
+            let target = PointerTarget::Control(index);
+            let depth = self.feedback.sample_for(target, now) * d.look.row_press_depth;
+            let lift = self.lift.at(target, now);
+            let scale = PressShape::option_scale(lift);
             match *control {
                 Control::Slider { name, label, min, max, step } => {
                     if let Some(text) = d.text_fit(label, &NAME, NAME_W) {
@@ -431,7 +442,7 @@ impl Lab {
                     d.fill(track, middle - thick / 2.0, TRACK_W, thick, thick / 2.0, [1.0, 1.0, 1.0, 0.14]);
                     let lit = if focused { 0.95 } else { 0.7 };
                     d.fill(track, middle - thick / 2.0, (TRACK_W * t).max(thick), thick, thick / 2.0, [lit, lit, lit, lit]);
-                    let knob = (if focused { 22.0 } else { 16.0 }) * scale;
+                    let knob = (16.0 + 6.0 * lift.clamp(0.0, 1.0)) * PressShape::Circle.axes(depth).0;
                     d.fill(track + TRACK_W * t - knob / 2.0, middle - knob / 2.0, knob, knob, knob / 2.0, [lit, lit, lit, lit]);
                     if let Some(text) = d.text(&shown(value, step), &VALUE) {
                         text.draw(d, track + TRACK_W + 24.0, middle + 7.0, 1.0);
@@ -442,7 +453,8 @@ impl Lab {
                         text.draw(d, left, middle + 8.0, 1.0);
                     }
                     let on = self.switch_on(toggle, liquid);
-                    let (w, h) = (60.0 * scale, 32.0 * scale);
+                    let (px, py) = PressShape::Bar.axes(depth);
+                    let (w, h) = (60.0 * scale * px, 32.0 * scale * py);
                     let x = track + (60.0 - w) / 2.0;
                     d.fill(x, middle - h / 2.0, w, h, h / 2.0, if on { [0.20, 0.62, 0.36, 1.0] } else { [1.0, 1.0, 1.0, 0.22] });
                     let inset = 3.0 * scale;

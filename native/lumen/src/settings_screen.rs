@@ -1,9 +1,10 @@
-use crate::anim::{tile_reorder_angle, Anim, ButtonPress, TileTap, EASE_OUT, EASE_SCROLL};
+use crate::anim::{tile_reorder_angle, Anim, ButtonPress, Spring, TileTap, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
 use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{Key, KeySource};
+use crate::liquid::{focus_row as animate_row_focus, PressShape, OPTION_LIFT};
 use crate::livetv::DEFAULT_ROW_CHANNELS;
 use crate::settings_options::{self as opts, cities_in, group_named, City, Facts, Group, Kind, Opt, GROUPS};
 use crate::settings_tv::{self as tv, Shared};
@@ -41,9 +42,7 @@ const DESCRIPTION_W: f32 = 540.0;
 const DESCRIPTION_LINE: f32 = 26.0 * 1.45;
 const DESCRIPTION_TOP: f32 = CARD_TOP + CARD + 40.0;
 const DESCRIPTION_BOTTOM: f32 = VIEW_TOP + VIEW_H;
-const LIFT_PRESS: f32 = 1.03;
-const UNFOCUSED_ROW_PLATE_ALPHA: f32 = 0.65;
-const LIFT_PILL: f32 = 1.08;
+const UNFOCUSED_ROW_PLATE_ALPHA: f32 = 0.50;
 const FOCUS_SHADOW: (f32, f32, f32) = (14.0, 28.0, 0.30);
 const SHAPE_MARGIN: f32 = 50.0;
 const GRID_COLUMNS: usize = 6;
@@ -81,7 +80,7 @@ const WP_ROW_END: f32 = WP_THUMB_H + WP_TITLE_GAP + 22.0 * 1.2;
 const WP_GRID_TOP: f32 = CONTENT_TOP + GRID_PAD;
 const WP_VIEW_H: f32 = 2.0 * WP_ROW_STEP + WP_ROW_END + 4.0;
 const WP_GRID_RIGHT: f32 = ROWS_EDGE + (WP_COLUMNS - 1) as f32 * WP_COL_STEP + WP_THUMB_W;
-const WP_GRID_MS: u32 = 250;
+const CONTENT_SWAP_MS: f32 = 220.0;
 const KEY_W: f32 = 72.0;
 const KEY_H: f32 = 64.0;
 const KEY_GAP: f32 = 10.0;
@@ -322,7 +321,7 @@ struct DepartingList {
     focus: usize,
     offset: f32,
     lift: f32,
-    only_pressed: bool,
+    separate_page: bool,
     // +1 for entering a deeper list, -1 when returning to its parent.
     direction: f32,
 }
@@ -340,9 +339,79 @@ fn list_motion(progress: f32, direction: f32) -> [(f32, f32); 2] {
     ]
 }
 
+struct GridScene {
+    tab: Tab,
+    items: Vec<Item>,
+    chosen: Vec<Item>,
+    offset: f32,
+    focused: Option<usize>,
+    selected: usize,
+    reorder: bool,
+}
+
+struct WallpaperScene {
+    category: usize,
+    offset: f32,
+    focused: Option<usize>,
+}
+
+struct ContentSwap<T> {
+    old: T,
+    direction: f32,
+    at: u32,
+    start: f32,
+}
+
+impl<T> ContentSwap<T> {
+    fn progress(&self, now: u32) -> f32 {
+        let left = 1.0 - self.start;
+        let phase = (now.wrapping_sub(self.at) as f32 / (CONTENT_SWAP_MS * left).max(1.0)).min(1.0);
+        self.start + left * crate::anim::eased(&EASE_OUT, phase)
+    }
+
+    fn poses(&self, now: u32) -> [(f32, f32); 2] {
+        let p = self.progress(now);
+        let [mut old, mut new] = list_motion(p, self.direction);
+        // Keep adjacent artwork from shining through as doubled logos. The
+        // short symmetric handoff preserves continuity on a fast reversal.
+        const HANDOFF: f32 = 0.58;
+        old.1 = ((HANDOFF - p) / HANDOFF).clamp(0.0, 1.0);
+        new.1 = ((p - (1.0 - HANDOFF)) / HANDOFF).clamp(0.0, 1.0);
+        [old, new]
+    }
+}
+
 struct Lift {
     index: usize,
-    anim: Anim,
+    anim: FocusMotion,
+}
+
+enum FocusMotion {
+    Row(Spring),
+    Other(Anim),
+}
+
+impl FocusMotion {
+    fn at(&self, now: u32) -> f32 {
+        match self { Self::Row(s) => s.at(now), Self::Other(a) => a.at(now) }
+    }
+
+    fn busy(&self, now: u32) -> bool {
+        match self { Self::Row(s) => s.busy(now), Self::Other(a) => a.busy(now) }
+    }
+
+    fn target(&self) -> f32 {
+        match self { Self::Row(s) => s.target(), Self::Other(a) => a.to_value() }
+    }
+
+    fn go(&mut self, to: f32, row_timing: (f32, f32), other_ms: f32, now: u32) {
+        if self.target() == to { return; }
+        match self {
+            Self::Row(s) if other_ms <= 1.0 => s.set(to),
+            Self::Row(s) => animate_row_focus(s, to, row_timing, now),
+            Self::Other(a) => a.go(to, other_ms, &EASE_OUT, now),
+        }
+    }
 }
 
 struct Picture {
@@ -378,8 +447,13 @@ pub struct SettingsScreen {
     reordering: bool,
     held: Option<Held>,
     wp_cat: usize,
-    wp_shown: usize,
-    wp_changed_at: u32,
+    wp_transition: Option<ContentSwap<WallpaperScene>>,
+    grid_transition: Option<ContentSwap<GridScene>>,
+    departing_grid: Option<GridScene>,
+    departing_wallpaper: Option<WallpaperScene>,
+    departing_text: Option<&'static str>,
+    entering_from_full: bool,
+    page_direction: f32,
     wp_index: usize,
     typed: String,
     folder_name: Option<FolderNameEdit>,
@@ -403,14 +477,15 @@ pub struct SettingsScreen {
     description: Option<DescriptionFade>,
     scroll: Anim,
     lifts: Vec<Lift>,
+    row_timing: (f32, f32),
     grid_scroll: Anim,
     grid_moves: HashMap<String, [Anim; 2]>,
     grid_unwobble: Option<Unwobble>,
     tile_tap: TileTap<TilePressTarget>,
     pill_x: Anim,
     pill_w: Anim,
-    pill_alpha: Anim,
-    button_lift: Anim,
+    chip_lift: Spring,
+    button_lift: Spring,
     measures: HashMap<String, f32>,
     wraps: HashMap<String, Vec<String>>,
     tile_colours: HashMap<String, Option<[f32; 3]>>,
@@ -641,8 +716,13 @@ impl SettingsScreen {
             reordering: false,
             held: None,
             wp_cat: 0,
-            wp_shown: 0,
-            wp_changed_at: now,
+            wp_transition: None,
+            grid_transition: None,
+            departing_grid: None,
+            departing_wallpaper: None,
+            departing_text: None,
+            entering_from_full: false,
+            page_direction: 1.0,
             wp_index: 0,
             typed: String::new(),
             folder_name: None,
@@ -665,15 +745,19 @@ impl SettingsScreen {
             pressed_button: None,
             description: Some(DescriptionFade::steady("")),
             scroll: Anim::still(0.0),
-            lifts: vec![Lift { index: 0, anim: Anim::still(1.0) }],
+            lifts: vec![Lift { index: 0, anim: FocusMotion::Row(Spring::still(1.0)) }],
+            row_timing: {
+                let look = crate::look::Look::defaults();
+                (look.row_lift_ms, look.row_lift_bounce)
+            },
             grid_scroll: Anim::still(0.0),
             grid_moves: HashMap::new(),
             grid_unwobble: None,
             tile_tap: TileTap::new(),
             pill_x: Anim::still(-1.0),
             pill_w: Anim::still(0.0),
-            pill_alpha: Anim::still(0.22),
-            button_lift: Anim::still(0.0),
+            chip_lift: Spring::still(0.0),
+            button_lift: Spring::still(0.0),
             measures: HashMap::new(),
             wraps: HashMap::new(),
             tile_colours: HashMap::new(),
@@ -698,7 +782,7 @@ impl SettingsScreen {
             screen.typed = name.clone();
         }
         screen.folder_name = Some(action);
-        screen.lifts = vec![Lift { index: screen.focus_code(), anim: Anim::still(1.0) }];
+        screen.lifts = vec![Lift { index: screen.focus_code(), anim: FocusMotion::Row(Spring::still(1.0)) }];
         screen
     }
 
@@ -707,6 +791,7 @@ impl SettingsScreen {
     }
 
     fn start(&mut self, d: &Draw) {
+        self.row_timing = (d.look.row_lift_ms, d.look.row_lift_bounce);
         if self.started {
             return;
         }
@@ -744,7 +829,7 @@ impl SettingsScreen {
         match self.page() {
             Page::Grid(tab) => self.grid_list(tab).0.get(self.grid_index)
                 .map(|item| TilePressTarget::Grid(tab, tile_key(&item.key))),
-            Page::Wallpaper => self.wp_list(self.wp_shown).get(self.wp_index)
+            Page::Wallpaper => self.wp_list(self.wp_cat).get(self.wp_index)
                 .map(|entry| TilePressTarget::Wallpaper(tile_key(&entry.key))),
             _ => None,
         }
@@ -866,6 +951,17 @@ impl SettingsScreen {
         }
     }
 
+    fn button_axes(&self, button: SettingButton, shape: PressShape, depth: f32, now: u32) -> (f32, f32) {
+        shape.axes(if self.reduce_motion { 0.0 } else { self.press.sample_for(button, now) * depth })
+    }
+
+    fn header_focus(&mut self, chip: bool, focused: bool, now: u32) {
+        let lift = if chip { &mut self.chip_lift } else { &mut self.button_lift };
+        let want = f32::from(focused);
+        if self.reduce_motion { lift.set(want); } else { animate_row_focus(lift, want, self.row_timing, now); }
+    }
+
+    #[cfg(test)]
     fn press_scale(&self, button: SettingButton, now: u32) -> f32 {
         if self.reduce_motion { 1.0 } else { self.press.scale_for(button, now) }
     }
@@ -1152,21 +1248,34 @@ impl SettingsScreen {
         self.grid_moves.clear();
         self.grid_unwobble = None;
         let travelling_list = list_transition(page, next);
+        self.page_direction = direction;
+        self.entering_from_full = matches!(page, Page::Grid(_) | Page::Wallpaper | Page::Text(_));
+        self.departing_grid = match page {
+            Page::Grid(tab) if !self.reduce_motion => Some(self.grid_scene(tab, now)),
+            _ => None,
+        };
+        self.departing_wallpaper = (page == Page::Wallpaper && !self.reduce_motion)
+            .then(|| self.wallpaper_scene(now));
+        self.departing_text = match page {
+            Page::Text(id) if !self.reduce_motion => Some(id),
+            _ => None,
+        };
+        self.grid_transition = None;
+        self.wp_transition = None;
         if !travelling_list {
             self.description = None;
         }
         self.departing_key = None;
-        let start = if self.departing.as_ref().is_some_and(|old| !old.only_pressed && old.page == next) {
+        let start = if self.departing.as_ref().is_some_and(|old| !old.separate_page && old.page == next) {
             1.0 - self.enter.at(now)
         } else {
             0.0
         };
-        self.departing = if !self.reduce_motion && (travelling_list || self.press_active(now)) {
+        self.departing = if !self.reduce_motion && (travelling_list || next != page) {
             let focus = self.focus();
             self.list_page()
-                .filter(|list| travelling_list || list.rows.get(focus).is_some_and(|row| self.pressed_button == Some(row.button)))
                 .map(|list| DepartingList {
-                    page, list, focus, offset: self.scroll.at(now), lift: self.lift_of(focus, now), only_pressed: !travelling_list, direction,
+                    page, list, focus, offset: self.scroll.at(now), lift: self.lift_of(focus, now), separate_page: !travelling_list, direction,
                 })
         } else {
             None
@@ -1206,24 +1315,24 @@ impl SettingsScreen {
     }
 
     fn lift_to(&mut self, index: usize, now: u32) {
+        let row = matches!(self.page(), Page::Root | Page::Group(_) | Page::Choice(_) | Page::Text(_));
+        let make = |value| if row { FocusMotion::Row(Spring::still(value)) } else { FocusMotion::Other(Anim::still(value)) };
         if self.lifts.is_empty() {
-            self.lifts.push(Lift { index, anim: Anim::still(1.0) });
+            self.lifts.push(Lift { index, anim: make(1.0) });
             return;
         }
         let ms = self.ms(160.0);
+        let timing = self.row_timing;
         for lift in &mut self.lifts {
-            if lift.index != index {
-                lift.anim.go(0.0, ms, &EASE_OUT, now);
-            }
+            let want = f32::from(lift.index == index);
+            lift.anim.go(want, timing, ms, now);
         }
         if !self.lifts.iter().any(|l| l.index == index) {
-            let mut anim = Anim::still(0.0);
-            anim.go(1.0, ms, &EASE_OUT, now);
+            let mut anim = make(0.0);
+            anim.go(1.0, timing, ms, now);
             self.lifts.push(Lift { index, anim });
-        } else if let Some(l) = self.lifts.iter_mut().find(|l| l.index == index) {
-            l.anim.go(1.0, ms, &EASE_OUT, now);
         }
-        self.lifts.retain(|l| l.index == index || l.anim.busy(now) || l.anim.to_value() > 0.0);
+        self.lifts.retain(|l| l.index == index || l.anim.busy(now) || l.anim.target() > 0.0);
     }
 
     fn focus_code(&self) -> usize {
@@ -1379,12 +1488,45 @@ impl SettingsScreen {
         Outcome::Stay
     }
 
-    fn set_mode(&mut self, tab: Tab, next: bool) {
+    fn grid_scene(&self, tab: Tab, now: u32) -> GridScene {
+        let (items, chosen) = self.grid_list(tab);
+        GridScene { tab, items, chosen, offset: self.grid_scroll.at(now),
+            focused: (self.zone == Zone::Content).then_some(self.grid_index),
+            selected: self.grid_index, reorder: self.reordering }
+    }
+
+    fn wallpaper_scene(&self, now: u32) -> WallpaperScene {
+        WallpaperScene { category: self.wp_cat, offset: self.grid_scroll.at(now),
+            focused: (self.zone == Zone::Content).then_some(self.wp_index) }
+    }
+
+    fn change_wallpaper_category(&mut self, category: usize, now: u32) {
+        if self.wp_cat == category { return; }
+        let old = self.wallpaper_scene(now);
+        let direction = if category > self.wp_cat { 1.0 } else { -1.0 };
+        let reversing = self.wp_transition.as_ref().filter(|swap| swap.old.category == category && swap.progress(now) < 1.0);
+        let start = reversing.map_or(0.0, |swap| 1.0 - swap.progress(now));
+        let original_scroll = reversing.map(|swap| swap.old.offset);
+        self.wp_transition = (!self.reduce_motion).then_some(ContentSwap { old, direction, at: now, start });
+        self.wp_cat = category;
+        self.wp_index = 0;
+        if let Some(offset) = original_scroll {
+            self.grid_scroll.set(offset);
+        } else {
+            self.settle_grid(now, true);
+        }
+    }
+
+    fn set_mode(&mut self, tab: Tab, next: bool, now: u32) {
         if next == self.reordering {
             return;
         }
-        let (items, _) = self.grid_list(tab);
-        let focused = items.get(self.grid_index).map(|i| i.key.clone());
+        let old = self.grid_scene(tab, now);
+        let focused = old.items.get(self.grid_index).map(|i| i.key.clone());
+        let start = self.grid_transition.as_ref().filter(|swap| swap.old.reorder == next && swap.progress(now) < 1.0)
+            .map_or(0.0, |swap| 1.0 - swap.progress(now));
+        self.grid_transition = (!self.reduce_motion).then_some(ContentSwap { old, direction: if next { 1.0 } else { -1.0 }, at: now, start });
+        self.grid_moves.clear();
         self.reordering = next;
         self.held = None;
         let (target, _) = self.grid_list(tab);
@@ -1466,7 +1608,7 @@ impl SettingsScreen {
         let ms = self.ms(260.0);
         let grid = match self.page() {
             Page::Grid(tab) => Some((self.grid_list(tab).0.len(), (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, 0.0))),
-            Page::Wallpaper => Some((self.wp_list(self.wp_shown).len(), (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0))),
+            Page::Wallpaper => Some((self.wp_list(self.wp_cat).len(), (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0))),
             _ => None,
         };
         if let Some((len, geometry)) = grid {
@@ -1488,7 +1630,7 @@ impl SettingsScreen {
         let offset = self.grid_scroll.to_value();
         let target = match self.page() {
             Page::Grid(tab) => grid_offset(self.grid_list(tab).0.len(), self.grid_index, offset, (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, 0.0)),
-            Page::Wallpaper => grid_offset(self.wp_list(self.wp_shown).len(), self.wp_index, offset, (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0)),
+            Page::Wallpaper => grid_offset(self.wp_list(self.wp_cat).len(), self.wp_index, offset, (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0)),
             _ => return,
         };
         if at_once {
@@ -1517,25 +1659,23 @@ impl SettingsScreen {
             PointerTarget::Grid(at) => {
                 self.zone = Zone::Content;
                 self.grid_index = at;
-                self.button_lift.go(0.0, self.ms(160.0), &EASE_OUT, now);
+                self.header_focus(false, false, now);
             }
             PointerTarget::Button => {
                 self.zone = Zone::Button;
-                self.button_lift.go(1.0, self.ms(160.0), &EASE_OUT, now);
+                self.header_focus(false, true, now);
             }
             PointerTarget::Chip(at) => {
                 self.zone = Zone::Chips;
                 if self.wp_cat != at {
-                    self.wp_cat = at;
-                    self.wp_index = 0;
-                    self.wp_changed_at = now;
+                    self.change_wallpaper_category(at, now);
                 }
-                self.pill_alpha.go(1.0, self.ms(160.0), &EASE_OUT, now);
+                self.header_focus(true, true, now);
             }
             PointerTarget::Wallpaper(at) => {
                 self.zone = Zone::Content;
                 self.wp_index = at;
-                self.pill_alpha.go(0.22, self.ms(160.0), &EASE_OUT, now);
+                self.header_focus(true, false, now);
             }
             PointerTarget::Key(row, col) => self.key_at = (row, col),
         }
@@ -1584,7 +1724,7 @@ impl SettingsScreen {
                 return outcome;
             }
             if let (true, Page::Grid(tab)) = (self.reordering, page) {
-                self.set_mode(tab, false);
+                self.set_mode(tab, false, now);
                 return Outcome::Stay;
             }
             return self.pop(now);
@@ -1643,8 +1783,8 @@ impl SettingsScreen {
         if key == Key::Ok {
             if self.zone == Zone::Button {
                 self.press_button(SettingButton::Reorder(tab), now);
-                self.set_mode(tab, !self.reordering);
-                self.button_lift.go(1.0, self.ms(160.0), &EASE_OUT, now);
+                self.set_mode(tab, !self.reordering, now);
+                self.header_focus(false, true, now);
                 return Outcome::Stay;
             }
             return self.activate_grid(tab, now);
@@ -1656,7 +1796,7 @@ impl SettingsScreen {
         if self.zone == Zone::Button {
             if key == Key::Down && count > 0 {
                 self.zone = Zone::Content;
-                self.button_lift.go(0.0, self.ms(160.0), &EASE_OUT, now);
+                self.header_focus(false, false, now);
             }
             return Outcome::Stay;
         }
@@ -1664,7 +1804,7 @@ impl SettingsScreen {
         match key {
             Key::Up if i < cols => {
                 self.zone = Zone::Button;
-                self.button_lift.go(1.0, self.ms(160.0), &EASE_OUT, now);
+                self.header_focus(false, true, now);
             }
             Key::Left | Key::Right | Key::Up | Key::Down => {
                 self.grid_index = crate::home::moved(i, key, count, cols, cols);
@@ -1681,12 +1821,10 @@ impl SettingsScreen {
                 Key::Left | Key::Right => {
                     let next = if key == Key::Left { self.wp_cat.saturating_sub(1) } else { (self.wp_cat + 1).min(categories.len().saturating_sub(1)) };
                     if next != self.wp_cat {
-                        self.wp_cat = next;
+                        self.change_wallpaper_category(next, now);
                         if let Some(button) = categories.get(next).and_then(|name| category_button(name)) {
                             self.press_button(button, now);
                         }
-                        self.wp_index = 0;
-                        self.wp_changed_at = now;
                     }
                 }
                 Key::Down | Key::Ok => {
@@ -1696,9 +1834,8 @@ impl SettingsScreen {
                                 self.press_button(button, now);
                             }
                         }
-                        self.wp_shown = self.wp_cat;
                         self.zone = Zone::Content;
-                        self.pill_alpha.go(0.22, self.ms(160.0), &EASE_OUT, now);
+                        self.header_focus(true, false, now);
                         self.settle_grid(now, true);
                     }
                 }
@@ -1706,7 +1843,7 @@ impl SettingsScreen {
             }
             return Outcome::Stay;
         }
-        let list = self.wp_list(self.wp_shown);
+        let list = self.wp_list(self.wp_cat);
         let i = self.wp_index;
         match key {
             Key::Ok => {
@@ -1721,7 +1858,7 @@ impl SettingsScreen {
             }
             Key::Up if i < WP_COLUMNS => {
                 self.zone = Zone::Chips;
-                self.pill_alpha.go(1.0, self.ms(160.0), &EASE_OUT, now);
+                self.header_focus(true, true, now);
             }
             Key::Left | Key::Right | Key::Up | Key::Down => {
                 self.wp_index = crate::home::moved(i, key, list.len(), WP_COLUMNS, WP_COLUMNS);
@@ -1822,15 +1959,17 @@ impl SettingsScreen {
     }
 
     pub fn moving(&self, now: u32) -> bool {
-        let anims = [&self.enter, &self.scroll, &self.grid_scroll, &self.pill_x, &self.pill_w, &self.pill_alpha, &self.button_lift];
+        let anims = [&self.enter, &self.scroll, &self.grid_scroll, &self.pill_x, &self.pill_w];
         anims.iter().any(|a| a.busy(now))
+            || self.chip_lift.busy(now) || self.button_lift.busy(now)
             || self.press_active(now)
             || (!self.reduce_motion && (self.tile_tap.active(now) || self.held.is_some()
                 || self.grid_unwobble.as_ref().is_some_and(|h| now.wrapping_sub(h.since) < GRID_SWAY_STOP_MS)
                 || self.grid_moves.values().any(|v| v.iter().any(|a| a.busy(now)))))
             || self.description.as_ref().is_some_and(|fade| fade.progress.busy(now))
             || self.lifts.iter().any(|l| l.anim.busy(now))
-            || (self.page() == Page::Wallpaper && self.wp_shown != self.wp_cat)
+            || self.wp_transition.as_ref().is_some_and(|t| t.progress(now) < 1.0)
+            || self.grid_transition.as_ref().is_some_and(|t| t.progress(now) < 1.0)
     }
 
     pub fn where_now(&mut self) -> Value {
@@ -1982,14 +2121,19 @@ impl SettingsScreen {
             let t = d.gfx.upload_rgba(&picture.rgba, picture.w, picture.h);
             d.keep(&format!("thumb:{id}"), t);
         }
-        if self.page() == Page::Wallpaper && self.wp_shown != self.wp_cat && now.wrapping_sub(self.wp_changed_at) as i32 >= WP_GRID_MS as i32 {
-            self.wp_shown = self.wp_cat;
-            self.settle_grid(now, true);
-        }
-        let prepared = match self.page() {
-            Page::Grid(tab) => Some(self.prepare_tiles(d, tab, now)),
+        let mut grid_swap = self.grid_transition.take().filter(|t| t.progress(now) < 1.0);
+        let mut wallpaper_swap = self.wp_transition.take().filter(|t| t.progress(now) < 1.0);
+        let mut outgoing_grid = self.departing_grid.take().filter(|_| self.enter.busy(now));
+        let mut outgoing_wallpaper = self.departing_wallpaper.take().filter(|_| self.enter.busy(now));
+        let mut outgoing_text = self.departing_text.take().filter(|_| self.enter.busy(now));
+        let incoming_grid = match self.page() {
+            Page::Grid(tab) => Some(self.grid_scene(tab, now)),
             _ => None,
         };
+        self.grid_moves.retain(|_, slide| slide.iter().any(|a| a.busy(now)));
+        let prepared = incoming_grid.as_ref().map(|grid| self.prepare_tiles(d, grid, now, true));
+        let previous_mode_tiles = grid_swap.as_ref().map(|swap| self.prepare_tiles(d, &swap.old, now, false));
+        let outgoing_tiles = outgoing_grid.as_ref().map(|grid| self.prepare_tiles(d, grid, now, false));
         d.gfx.into_screen();
         unsafe {
             glDisable(GL_BLEND);
@@ -2004,29 +2148,83 @@ impl SettingsScreen {
             self.departing = None;
             self.departing_key = None;
         }
-        // Full pages can fade in, but only the right-hand options column travels.
-        let dx = 0.0;
+        let [out, input] = list_motion(alpha, self.page_direction);
+        // The content is the only moving part; headings and header controls
+        // keep their anchors. An outgoing layer is never hit-testable.
+        let above = self.page_direction < 0.0;
+        if !above {
+            self.draw_departures(d, outgoing_grid.as_ref().zip(outgoing_tiles.as_deref()),
+                outgoing_wallpaper.as_ref(), outgoing_text, out, now);
+        }
         match self.page() {
-            Page::Grid(tab) => self.draw_grid(d, tab, prepared.unwrap_or_default(), dx, alpha, now),
-            Page::Wallpaper => self.draw_wallpaper(d, dx, alpha, now),
-            Page::Text(id) => self.draw_text_page(d, id, dx, alpha, now),
+            Page::Grid(_) => {
+                let grid = incoming_grid.as_ref().unwrap();
+                let pictures = prepared.as_deref().unwrap_or_default();
+                let blend = grid_swap.as_ref().map(|t| (t.old.reorder, t.progress(now)));
+                self.draw_grid_header(d, grid, blend, alpha, now, true);
+                if let (Some(swap), Some(old)) = (grid_swap.as_ref(), previous_mode_tiles.as_ref()) {
+                    let [a, b] = swap.poses(now);
+                    self.draw_grid_content(d, &swap.old, old, (a.0, a.1 * alpha), now, false);
+                    self.draw_grid_content(d, grid, pictures, (b.0, b.1 * alpha), now, true);
+                } else {
+                    self.draw_grid_content(d, grid, pictures, input, now, true);
+                }
+            }
+            Page::Wallpaper => {
+                self.draw_wallpaper_header(d, 0.0, alpha, now, true);
+                let current = self.wallpaper_scene(now);
+                if let Some(swap) = wallpaper_swap.as_ref() {
+                    let [a, b] = swap.poses(now);
+                    self.draw_wallpaper_content(d, &swap.old, (a.0, a.1 * alpha), now, false);
+                    self.draw_wallpaper_content(d, &current, (b.0, b.1 * alpha), now, true);
+                } else {
+                    self.draw_wallpaper_content(d, &current, input, now, true);
+                }
+            }
+            Page::Text(id) => self.draw_text_page(d, id, input.0, alpha, now, true),
             _ => {
                 if let Some(list) = self.list_page() {
                     self.draw_list(d, &list, alpha, now);
                 }
             }
         }
-        // Non-list destinations already start immediately. Retain only the
-        // departing pressed control during the existing fade, never its hitbox.
-        if self.departing.as_ref().is_some_and(|old| old.only_pressed) {
-            if let Some(old) = self.departing.take() {
-                let [outgoing, _] = list_motion(alpha, old.direction);
-                self.draw_rows(d, &old.list, old.focus, old.offset, outgoing, Some(old.lift), true, now);
-                self.departing = Some(old);
-            }
+        if above {
+            self.draw_departures(d, outgoing_grid.as_ref().zip(outgoing_tiles.as_deref()),
+                outgoing_wallpaper.as_ref(), outgoing_text, out, now);
         }
-        if let Some((id, r, c)) = self.departing_key {
+        self.grid_transition = grid_swap.take();
+        self.wp_transition = wallpaper_swap.take();
+        self.departing_grid = outgoing_grid.take();
+        self.departing_wallpaper = outgoing_wallpaper.take();
+        self.departing_text = outgoing_text.take();
+        if let Some((id, r, c)) = self.departing_key.filter(|_| self.departing_text.is_none()) {
             self.draw_keyboard_key(d, id, (r, c), 0.0, 1.0 - alpha, now, false);
+        }
+    }
+
+    fn draw_departures(&mut self, d: &mut Draw,
+        frozen_grid: Option<(&GridScene, &[Option<(Tex, Tex, Option<[f32; 3]>)>])>,
+        outgoing_wallpaper: Option<&WallpaperScene>, outgoing_text: Option<&'static str>,
+        out: (f32, f32), now: u32)
+    {
+        if out.1 <= 0.0 { return; }
+        let (outgoing_grid, outgoing_tiles) = frozen_grid.unzip();
+        if let Some(old) = self.departing.take_if(|old| old.separate_page) {
+            let detail = old.list.descriptions.get(old.focus).map_or("", String::as_str);
+            self.draw_side(d, &old.list.title, old.list.glyph, detail, 0.0, out.1);
+            self.draw_rows(d, &old.list, old.focus, old.offset, out, Some(old.lift), now);
+            self.departing = Some(old);
+        }
+        if let (Some(grid), Some(pictures)) = (outgoing_grid, outgoing_tiles) {
+            self.draw_grid_header(d, grid, None, out.1, now, false);
+            self.draw_grid_content(d, grid, pictures, out, now, false);
+        }
+        if let Some(view) = outgoing_wallpaper {
+            self.draw_wallpaper_header(d, 0.0, out.1, now, false);
+            self.draw_wallpaper_content(d, view, out, now, false);
+        }
+        if let Some(id) = outgoing_text {
+            self.draw_text_page(d, id, out.0, out.1, now, false);
         }
     }
 
@@ -2085,7 +2283,7 @@ impl SettingsScreen {
         let (text, opacity) = fade.visible(now);
         self.draw_description(d, text, 0.0, opacity * if self.departing.is_some() { 1.0 } else { alpha });
         self.description = Some(fade);
-        if let Some(old) = self.departing.take_if(|old| !old.only_pressed) {
+        if let Some(old) = self.departing.take_if(|old| !old.separate_page) {
             let [outgoing, incoming] = list_motion(alpha, old.direction);
             self.draw_side_plate(d, 0.0, 1.0);
             // Fade through the change at the same coordinates; never slide or double-print text.
@@ -2105,21 +2303,22 @@ impl SettingsScreen {
             }
             // Keep the child list on top in both directions and during a quick reversal.
             if old.direction > 0.0 {
-                self.draw_rows(d, &old.list, old.focus, old.offset, outgoing, Some(old.lift), false, now);
+                self.draw_rows(d, &old.list, old.focus, old.offset, outgoing, Some(old.lift), now);
             }
-            self.draw_rows(d, list, focus, self.scroll.at(now), incoming, None, false, now);
+            self.draw_rows(d, list, focus, self.scroll.at(now), incoming, None, now);
             if old.direction < 0.0 {
-                self.draw_rows(d, &old.list, old.focus, old.offset, outgoing, Some(old.lift), false, now);
+                self.draw_rows(d, &old.list, old.focus, old.offset, outgoing, Some(old.lift), now);
             }
             self.departing = Some(old);
         } else {
             self.draw_side(d, &list.title, list.glyph, "", 0.0, alpha);
-            self.draw_rows(d, list, focus, self.scroll.at(now), (0.0, alpha), None, false, now);
+            let pose = if self.entering_from_full { list_motion(alpha, self.page_direction)[1] } else { (0.0, alpha) };
+            self.draw_rows(d, list, focus, self.scroll.at(now), pose, None, now);
         }
     }
 
     // A frozen lift marks the outgoing list: it paints but never participates in hit testing.
-    fn draw_rows(&mut self, d: &mut Draw, list: &ListPage, focus: usize, offset: f32, (dx, alpha): (f32, f32), frozen_lift: Option<f32>, only_pressed: bool, now: u32) {
+    fn draw_rows(&mut self, d: &mut Draw, list: &ListPage, focus: usize, offset: f32, (dx, alpha): (f32, f32), frozen_lift: Option<f32>, now: u32) {
         let n = list.rows.len();
         let first = ((offset / ROW_STEP).floor() as usize).saturating_sub(1);
         let last = (((offset + VIEW_H) / ROW_STEP).ceil() as usize + 1).min(n);
@@ -2128,7 +2327,7 @@ impl SettingsScreen {
         d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H), fades);
         let ticks = list.rows.iter().any(|r| r.ticked.is_some());
         let order: Vec<usize> = (first..last).filter(|i| *i != focus).chain((first..last).filter(|i| *i == focus)).collect();
-        for i in order.into_iter().filter(|i| !only_pressed || *i == focus) {
+        for i in order {
             let row = &list.rows[i];
             let y = VIEW_TOP + TRACK_TOP + i as f32 * ROW_STEP - offset;
             let a = alpha;
@@ -2137,67 +2336,80 @@ impl SettingsScreen {
             }
             let focused = i == focus;
             let lift = frozen_lift.map_or_else(|| self.lift_of(i, now), |lift| if focused { lift } else { 0.0 });
-            let focus_scale = 1.0 + (LIFT_PRESS - 1.0) * lift;
-            let scale = focus_scale * self.press_scale(row.button, now);
+            let focus_scale = 1.0 + (OPTION_LIFT - 1.0) * lift;
+            let opacity = lift.clamp(0.0, 1.0);
+            let (px, py) = self.button_axes(row.button, PressShape::Bar, d.look.row_press_depth, now);
+            let (sx, sy) = (focus_scale * px, focus_scale * py);
             let x = ROW_X + dx;
-            let plate = Self::row_plate(d, focused);
-            // Dim the container only. Labels, values and selection glyphs keep
-            // their existing opacity, including scroll clipping and page fades.
-            let plate_alpha = a * if focused { 1.0 } else { UNFOCUSED_ROW_PLATE_ALPHA };
-            Self::plate(d, plate, x, y, ROW_W, ROW_H, scale, plate_alpha);
             let (cx, cy) = (x + ROW_W / 2.0, y + ROW_H / 2.0);
+            // Keep the Settings material and animate its focus with the same
+            // spring as Control Center. Press changes the paint, not the hit area.
+            for (has_focus, visibility) in [(false, UNFOCUSED_ROW_PLATE_ALPHA * (1.0 - opacity)), (true, opacity)] {
+                if visibility <= 0.0 { continue; }
+                let (plate, margin) = Self::row_plate(d, has_focus);
+                let (w, h) = ((ROW_W + 2.0 * margin) * sx, (ROW_H + 2.0 * margin) * sy);
+                d.picture(plate, cx - w / 2.0, cy - h / 2.0, w, h, a * visibility);
+            }
             if frozen_lift.is_none() {
                 let left = (cx - ROW_W * focus_scale / 2.0).max(LIST_LEFT);
                 let right = (cx + ROW_W * focus_scale / 2.0).min(DESIGN_W);
                 self.pointer_hits.add(PointerTarget::Row(i), [left, cy - ROW_H * focus_scale / 2.0, right - left, ROW_H * focus_scale], Some([VIEW_TOP, view_bottom]));
             }
-            let at = |px: f32| cx + (px - cx) * scale;
+            // Keep glyphs and text proportional; only the containing bar squashes.
+            let scale = focus_scale * (px * py).sqrt();
+            let at = |px: f32| cx + (px - cx) * sx;
             let base = cy + (baseline(y, ROW_H, 32.0) - cy) * scale;
-            let ink = if focused { FOCUS_INK } else { WHITE };
+            let ink = FOCUS_INK.map(|ink| 1.0 + (ink - 1.0) * opacity);
+            let label_alpha = a * (0.94 + 0.06 * opacity);
+            let write = |d: &mut Draw, text: &str, x: f32, alpha: f32| {
+                if let Some(t) = d.text(text, &ROW_TEXT) {
+                    d.inked_picture(t.picture, x - t.left * scale, base - t.baseline * scale,
+                        t.picture.w as f32 * scale, t.picture.h as f32 * scale, [ink[0], ink[1], ink[2], alpha]);
+                }
+            };
             let mut left = x + ROW_PAD;
             if ticks {
                 if row.ticked == Some(true) {
                     let tick = d.glyph(TICK, 30, 2.6);
                     let (tx, ty) = (at(left), cy + (cy - 15.0 - cy) * scale);
-                    d.inked_picture(tick, tx, ty, 30.0 * scale, 30.0 * scale, [ink[0], ink[1], ink[2], a * if focused { 1.0 } else { 0.94 }]);
+                    d.inked_picture(tick, tx, ty, 30.0 * scale, 30.0 * scale, [ink[0], ink[1], ink[2], label_alpha]);
                 }
                 left += 48.0;
             }
             let mut right = x + ROW_W - ROW_PAD;
             if row.chevron {
                 let chevron = d.glyph(CHEVRON, 24, 3.1);
-                let colour = if focused { [FOCUS_INK[0], FOCUS_INK[1], FOCUS_INK[2], 0.45 * a] } else { [1.0, 1.0, 1.0, 0.5 * a] };
+                let colour = [ink[0], ink[1], ink[2], (0.5 - 0.05 * opacity) * a];
                 d.inked_picture(chevron, at(right - 14.0 - 5.0), cy - 12.0 * scale, 24.0 * scale, 24.0 * scale, colour);
                 right -= 14.0 + 20.0;
             }
-            let row_style = if focused { &ROW_FOCUS } else { &ROW_TEXT };
             let value_room = if let Some(value) = &row.value {
-                let shown = self.fit(d, value, row_style, VALUE_MAX);
-                let w = self.measure(d, &shown, row_style);
-                Self::write_scaled(d, &shown, row_style, at(right - w), base, scale, a * if focused { 0.55 } else { 0.55 });
+                let shown = self.fit(d, value, &ROW_TEXT, VALUE_MAX);
+                let w = self.measure(d, &shown, &ROW_TEXT);
+                write(d, &shown, at(right) - w * scale, a * 0.55);
                 w + 24.0
             } else {
                 0.0
             };
-            let label = self.fit(d, &row.label, row_style, right - value_room - left);
-            Self::write_scaled(d, &label, row_style, at(left), base, scale, a * if focused { 1.0 } else { 0.94 });
+            let label = self.fit(d, &row.label, &ROW_TEXT, right - value_room - left);
+            write(d, &label, at(left), label_alpha);
         }
         d.clip(None);
     }
 
-    fn draw_text_page(&mut self, d: &mut Draw, id: &'static str, dx: f32, alpha: f32, now: u32) {
+    fn draw_text_page(&mut self, d: &mut Draw, id: &'static str, dx: f32, alpha: f32, now: u32, interactive: bool) {
         let placeholder = if id == FOLDER_NAME_ENTRY {
             let (title, detail) = if matches!(self.folder_name, Some(FolderNameEdit::Create(_))) {
                 ("New Folder", "Name this folder and move the selected app into it.")
             } else {
                 ("Rename Folder", "Change how this folder is named on Home and in Move to…")
             };
-            self.draw_side(d, title, "M3.5 7.5q0-2 2-2h4l2 2.5h7q2 0 2 2v7q0 2-2 2h-13q-2 0-2-2z", detail, dx, alpha);
+            self.draw_side(d, title, "M3.5 7.5q0-2 2-2h4l2 2.5h7q2 0 2 2v7q0 2-2 2h-13q-2 0-2-2z", detail, 0.0, alpha);
             "Folder name"
         } else {
             let all = self.options();
             let Some(o) = all.iter().find(|o| o.id == id).cloned() else { return };
-            self.draw_side(d, &o.label, group_named(o.group).1, &o.description, dx, alpha);
+            self.draw_side(d, &o.label, group_named(o.group).1, &o.description, 0.0, alpha);
             match &o.kind {
                 Kind::Text { placeholder, .. } => *placeholder,
                 _ => "",
@@ -2227,7 +2439,7 @@ impl SettingsScreen {
             .enumerate().flat_map(|(r, width)| (0..width).map(move |c| (r, c))).collect();
         keys.sort_by_key(|key| *key == self.key_at);
         for key in keys {
-            self.draw_keyboard_key(d, id, key, dx, alpha, now, true);
+            self.draw_keyboard_key(d, id, key, dx, alpha, now, interactive);
         }
     }
 
@@ -2240,16 +2452,20 @@ impl SettingsScreen {
         let actions = self.keyboard_actions().len() as f32;
         let kw = if r < KEY_ROWS.len() { KEY_W } else { (width - (actions - 1.0) * KEY_GAP) / actions };
         let (kx, ky) = (left + c as f32 * (kw + KEY_GAP), VIEW_TOP + 170.0 + r as f32 * (KEY_H + KEY_GAP));
-        let focused = !interactive || (r, c) == self.key_at;
-        let lift = if interactive { self.lift_of(r * 100 + c, now) } else { 1.0 };
-        let focus_scale = 1.0 + (LIFT_PILL - 1.0) * lift;
-        let scale = focus_scale * self.press_scale(SettingButton::Keyboard(id, r, c), now);
+        let focused = (r, c) == self.key_at;
+        let lift = if interactive { self.lift_of(r * 100 + c, now) } else { f32::from(focused) };
+        let focus_scale = PressShape::option_scale(lift);
+        let (px, py) = self.button_axes(SettingButton::Keyboard(id, r, c), PressShape::for_button(kw, KEY_H), d.look.row_press_depth, now);
+        let (sx, sy) = (focus_scale * px, focus_scale * py);
+        let scale = PressShape::text_scale(sx, sy);
         let plate = if focused {
             (Self::shape(d, &format!("set:key-focus:{kw}"), kw, KEY_H, 20.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: Some(FOCUS_SHADOW) }), SHAPE_MARGIN)
         } else {
             (Self::shape(d, &format!("set:key:{kw}"), kw, KEY_H, 20.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 0.09], rim: 1.0, shadow: None }), 0.0)
         };
-        Self::plate(d, plate, kx, ky, kw, KEY_H, scale, alpha);
+        let (tex, margin) = plate;
+        let (sw, sh) = ((kw + 2.0 * margin) * sx, (KEY_H + 2.0 * margin) * sy);
+        d.picture(tex, kx + (kw - sw) / 2.0, ky + (KEY_H - sh) / 2.0, sw, sh, alpha);
         let label = self.key_label(r, c);
         let style = if focused { &KEY_FOCUS } else { &KEY_TEXT };
         let w = self.measure(d, &label, style);
@@ -2262,6 +2478,11 @@ impl SettingsScreen {
 
     fn head(&mut self, d: &mut Draw, title: &str, left: f32, hint: &str, dx: f32, alpha: f32) {
         self.write(d, title, &TITLE, left + dx, baseline(HEADER_TOP, 72.0, 56.0), 0.62 * alpha);
+        self.draw_header_hint(d, hint, left, dx, alpha);
+    }
+
+    fn draw_header_hint(&mut self, d: &mut Draw, hint: &str, left: f32, dx: f32, alpha: f32) {
+        if hint.is_empty() || alpha <= 0.0 { return; }
         self.write(d, hint, &HINT, left + dx, baseline(HEAD_BOTTOM, 22.0 * 1.2, 22.0), 0.55 * alpha);
     }
 
@@ -2342,18 +2563,17 @@ impl SettingsScreen {
         p.set4(c"u_tilt", 0.0, 0.0, 0.0, 0.0);
     }
 
-    fn prepare_tiles(&mut self, d: &mut Draw, tab: Tab, now: u32) -> Vec<Option<(Tex, Tex, Option<[f32; 3]>)>> {
-        let (items, shown) = self.grid_list(tab);
-        self.grid_moves.retain(|_, slide| slide.iter().any(|a| a.busy(now)));
+    fn prepare_tiles(&mut self, d: &mut Draw, grid: &GridScene, now: u32, interactive: bool) -> Vec<Option<(Tex, Tex, Option<[f32; 3]>)>> {
+        let (items, shown) = (&grid.items, &grid.chosen);
         let mut out = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
-            let (_, y) = self.grid_tile_pos(i, &item.key, now);
+            let y = if interactive { self.grid_tile_pos(i, &item.key, now).1 } else { grid_cell_origin(i).1 - grid.offset };
             let near = y + TILE_H + 300.0 >= CONTENT_TOP && y - 300.0 <= CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD;
-            if !near && (i as isize - self.grid_index as isize).unsigned_abs() > GRID_COLUMNS * 4 {
+            if !near && (i as isize - grid.selected as isize).unsigned_abs() > GRID_COLUMNS * 4 {
                 out.push(None);
                 continue;
             }
-            let grey = !self.reordering && !shown.iter().any(|s| s.key == item.key);
+            let grey = !grid.reorder && !shown.iter().any(|s| s.key == item.key);
             let (icon, bg) = self.icon_picture(d, item, grey);
             let key = format!("stile:{}:{}", item.key, grey);
             let resting = match d.pictures.find(&key) {
@@ -2374,52 +2594,69 @@ impl SettingsScreen {
         out
     }
 
-    fn draw_grid(&mut self, d: &mut Draw, tab: Tab, pictures: Vec<Option<(Tex, Tex, Option<[f32; 3]>)>>, dx: f32, alpha: f32, now: u32) {
-        let (items, shown) = self.grid_list(tab);
-        let (title, noun) = match tab {
+    fn draw_grid_header(&mut self, d: &mut Draw, grid: &GridScene, blend: Option<(bool, f32)>, alpha: f32, now: u32, interactive: bool) {
+        let (title, noun) = match grid.tab {
             Tab::Apps => ("Apps", "apps"),
             Tab::Sources => ("Sources", "sources"),
             Tab::Channels => ("Channels", "channels"),
         };
-        let hint = if self.held.is_some() {
-            HINT_HOLDING
-        } else if self.reordering {
-            HINT_REORDER
+        let holding = interactive && self.held.is_some();
+        let hint = |mode| if holding { HINT_HOLDING }
+            else if mode { HINT_REORDER } else { HINT_SELECT };
+        let label = |mode| if mode { "Done".to_owned() } else { format!("Re-order {noun}") };
+        let hint_now = hint(grid.reorder);
+        let label_now = label(grid.reorder);
+        let old = blend.map(|(mode, t)| (label(mode), t));
+        if let Some((mode, t)) = blend {
+            let (old_hint, new_hint) = ((1.0 - 2.0 * t).max(0.0), (2.0 * t - 1.0).max(0.0));
+            self.head(d, title, GRID_LEFT, "", 0.0, alpha);
+            self.draw_header_hint(d, hint(mode), GRID_LEFT, 0.0, alpha * old_hint);
+            self.draw_header_hint(d, hint_now, GRID_LEFT, 0.0, alpha * new_hint);
         } else {
-            HINT_SELECT
-        };
-        self.head(d, title, GRID_LEFT, hint, dx, alpha);
-        self.draw_button(d, tab, &if self.reordering { "Done".to_string() } else { format!("Re-order {noun}") }, dx, alpha, now);
-        if self.reordering && items.is_empty() {
-            self.write(d, "Nothing on the home screen yet.", &HINT, GRID_LEFT + dx, baseline(CONTENT_TOP, 22.0 * 1.2, 22.0), 0.55 * alpha);
+            self.head(d, title, GRID_LEFT, hint_now, 0.0, alpha);
         }
-        let offset = self.grid_scroll.at(now);
-        let focused = (self.zone == Zone::Content).then_some(self.grid_index);
+        self.draw_button(d, grid.tab, &label_now, old.as_ref().map(|(s, t)| (s.as_str(), *t)),
+            grid.reorder, grid.focused.is_none(), alpha, now, interactive);
+    }
+
+    fn draw_grid_content(&mut self, d: &mut Draw, grid: &GridScene,
+        pictures: &[Option<(Tex, Tex, Option<[f32; 3]>)>], (dx, alpha): (f32, f32), now: u32, interactive: bool)
+    {
+        if alpha <= 0.0 { return; }
+        let (items, shown) = (&grid.items, &grid.chosen);
+        if grid.reorder && items.is_empty() {
+            self.write(d, "Nothing on the home screen yet.", &HINT, GRID_LEFT + dx,
+                baseline(CONTENT_TOP, 22.0 * 1.2, 22.0), 0.55 * alpha);
+        }
+        let offset = grid.offset;
+        let focused = grid.focused;
         let view_top = CONTENT_TOP - LIFT_ROOM;
         let view_bottom = CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD;
         let rows = items.len().div_ceil(GRID_COLUMNS);
         let fades = clipped_row_fades([view_top, view_bottom], CONTENT_TOP + GRID_PAD - offset,
             GRID_STEP, GRID_STEP - GRID_GAP, rows, FADE);
         d.clip_scroll((0.0, view_top, DESIGN_W, view_bottom - view_top), fades);
-        let lifted = self.held.as_ref().map(|h| h.index);
+        let lifted = if interactive { self.held.as_ref().map(|h| h.index) } else { None };
         let order: Vec<usize> = (0..items.len()).filter(|i| Some(*i) != focused && Some(*i) != lifted).chain(focused).chain(lifted.filter(|l| Some(*l) != focused)).collect();
         for i in order {
             let Some(Some((resting, icon, bg))) = pictures.get(i).copied() else { continue };
             let item = &items[i];
-            let (x, y) = self.grid_tile_pos(i, &item.key, now);
+            let (x, y) = if interactive { self.grid_tile_pos(i, &item.key, now) } else {
+                let (x, y) = grid_cell_origin(i); (x, y - offset)
+            };
             let x = x + dx;
             if y + TILE_H + 80.0 < CONTENT_TOP || y - 80.0 > CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD {
                 continue;
             }
-            let checked = !self.reordering && shown.iter().any(|s| s.key == item.key);
-            let f = self.lift_of(i, now);
-            let tile_alpha = alpha * grid_tile_opacity(f, checked, self.reordering);
+            let checked = !grid.reorder && shown.iter().any(|s| s.key == item.key);
+            let f = if interactive { self.lift_of(i, now) } else { f32::from(focused == Some(i)) };
+            let tile_alpha = alpha * grid_tile_opacity(f, checked, grid.reorder);
             let picked = lifted == Some(i);
             let f = if picked { 1.0 } else { f };
-            let scale = self.tile_press_scale(TilePressTarget::Grid(tab, tile_key(&item.key)), now);
-            let turn = self.grid_tile_turn(&item.key, now);
+            let scale = if interactive { self.tile_press_scale(TilePressTarget::Grid(grid.tab, tile_key(&item.key)), now) } else { 1.0 };
+            let turn = if interactive { self.grid_tile_turn(&item.key, now) } else { 0.0 };
             let (bx, by, w, h) = grid_tile_box(x, y, f, scale);
-            if alpha > 0.05 {
+            if interactive && alpha > 0.05 {
                 let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
                 self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
             }
@@ -2452,35 +2689,48 @@ impl SettingsScreen {
         d.clip(None);
     }
 
-    fn draw_button(&mut self, d: &mut Draw, tab: Tab, label: &str, dx: f32, alpha: f32, now: u32) {
-        let focused = self.zone == Zone::Button;
-        let f = self.button_lift.at(now);
-        let style = if focused { &BUTTON_FOCUS } else if self.reordering { &BUTTON_ON } else { &BUTTON };
+    fn draw_button(&mut self, d: &mut Draw, tab: Tab, label: &str, old_label: Option<(&str, f32)>, reordering: bool, focused: bool, alpha: f32, now: u32, interactive: bool) {
+        let f = if interactive { self.button_lift.at(now) } else { f32::from(focused) };
+        let style = if focused { &BUTTON_FOCUS } else if reordering { &BUTTON_ON } else { &BUTTON };
         let tw = self.measure(d, label, style);
+        let tw = old_label.map_or(tw, |(old, t)| self.measure(d, old, style) * (1.0 - t) + tw * t);
         let (w, h) = (tw + 60.0, 26.0 * 1.2 + 28.0);
-        let focus_scale = 1.0 + (LIFT_PILL - 1.0) * f;
-        let scale = focus_scale * self.press_scale(SettingButton::Reorder(tab), now);
-        let right = GRID_RIGHT + dx;
+        let focus_scale = PressShape::option_scale(f);
+        let (px, py) = self.button_axes(SettingButton::Reorder(tab), PressShape::Bar, d.look.row_press_depth, now);
+        let (sx, sy) = (focus_scale * px, focus_scale * py);
+        let scale = PressShape::text_scale(sx, sy);
+        let right = GRID_RIGHT;
         let (cx, cy) = (right - w * focus_scale / 2.0, HEADER_CONTROL_Y);
-        let (sw, sh) = (w * scale, h * scale);
+        let (sw, sh) = (w * sx, h * sy);
         let (x, y) = (cx - sw / 2.0, cy - sh / 2.0);
-        if alpha > 0.05 {
+        if interactive && alpha > 0.05 {
             self.pointer_hits.add(PointerTarget::Button, [right - w * focus_scale, cy - h * focus_scale / 2.0, w * focus_scale, h * focus_scale], None);
         }
-        let key = format!("set:button:{}:{}:{}", w as i32, focused, self.reordering);
+        // Reuse nearby shadow plates during width animation instead of baking
+        // a new blurred texture at every intermediate width.
+        let shape_w = if old_label.is_some() { (w / 8.0).round() * 8.0 } else { w };
+        let key = format!("set:button:{shape_w}:{focused}:{reordering}");
         let look = if focused {
-            ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: Some((14.0, 30.0, 0.3)) }
+            ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: Some(FOCUS_SHADOW) }
         } else {
-            ShapeLook { fill: [1.0, 1.0, 1.0, if self.reordering { 0.22 } else { 0.1 }], rim: 1.0, shadow: None }
+            ShapeLook { fill: [1.0, 1.0, 1.0, if reordering { 0.22 } else { 0.1 }], rim: 1.0, shadow: None }
         };
         let margin = if focused { SHAPE_MARGIN } else { 0.0 };
-        let plate = Self::shape(d, &key, w, h, h / 2.0, margin, look);
-        if focused {
-            let ring = Self::shape(d, &format!("set:button-ring:{}", w as i32), w + 12.0, h + 12.0, h / 2.0 + 6.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 0.1], rim: 0.0, shadow: None });
-            d.picture(ring, x - 6.0 * scale, y - 6.0 * scale, sw + 12.0 * scale, sh + 12.0 * scale, alpha);
+        let plate = Self::shape(d, &key, shape_w, h, h / 2.0, margin, look);
+        d.picture(plate, x - margin * sx, y - margin * sy, sw + 2.0 * margin * sx, sh + 2.0 * margin * sy, alpha);
+        let base = cy + (baseline(cy - h / 2.0, h, 26.0) - cy) * scale;
+        let mut ink = alpha;
+        if let Some((old, t)) = old_label {
+            let side = x + sw / 2.0;
+            let old_width = self.measure(d, old, style);
+            let label_width = self.measure(d, label, style);
+            Self::write_scaled(d, old, style, side - old_width * scale / 2.0, base, scale, alpha * (1.0 - 2.0 * t).max(0.0));
+            Self::write_scaled(d, label, style, side - label_width * scale / 2.0, base, scale, alpha * (2.0 * t - 1.0).max(0.0));
+            ink = 0.0;
         }
-        d.picture(plate, x - margin * scale, y - margin * scale, sw + 2.0 * margin * scale, sh + 2.0 * margin * scale, alpha);
-        Self::write_scaled(d, label, style, x + 30.0 * scale, cy + (baseline(cy - h / 2.0, h, 26.0) - cy) * scale, scale, alpha);
+        if ink > 0.0 {
+            Self::write_scaled(d, label, style, cx - self.measure(d, label, style) * scale / 2.0, base, scale, ink);
+        }
     }
 
     fn chips(&mut self, d: &Draw, categories: &[String]) -> Vec<(f32, f32)> {
@@ -2493,50 +2743,64 @@ impl SettingsScreen {
         }).collect()
     }
 
-    fn draw_wallpaper(&mut self, d: &mut Draw, dx: f32, alpha: f32, now: u32) {
+    fn draw_wallpaper_header(&mut self, d: &mut Draw, dx: f32, alpha: f32, now: u32, interactive: bool) {
         self.head(d, "Wallpaper", ROWS_EDGE, HINT_WALLPAPER, dx, alpha);
         let (categories, _, _) = self.wallpaper_tab();
         let chips = self.chips(d, &categories);
         let chips_w = chips.iter().map(|&(_, w)| w).sum::<f32>() + 12.0;
         let chips_y = HEADER_CONTROL_Y - CHIPS_H / 2.0;
         let chip_y = HEADER_CONTROL_Y - CHIP_H / 2.0;
-        let bar = Self::shape(d, &format!("set:chips:{}", chips_w as i32), chips_w, CHIPS_H, CHIPS_H / 2.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 0.1], rim: 1.0, shadow: None });
-        let bar_focus = Self::shape(d, &format!("set:chips-focus:{}", chips_w as i32), chips_w, CHIPS_H, CHIPS_H / 2.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 0.1], rim: 1.0, shadow: Some((14.0, 30.0, 0.3)) });
         let chips_focused = self.zone == Zone::Chips;
-        let plate = if chips_focused { bar_focus } else { bar };
-        d.picture(plate, WP_GRID_RIGHT - chips_w - SHAPE_MARGIN + dx, chips_y - SHAPE_MARGIN, chips_w + 2.0 * SHAPE_MARGIN, CHIPS_H + 2.0 * SHAPE_MARGIN, alpha);
+        if !chips.is_empty() {
+            // The normal dark focus shadow is not the extra white halo.
+            let bar = Self::shape(d, &format!("set:chips:{}:{chips_focused}", chips_w as i32),
+                chips_w, CHIPS_H, CHIPS_H / 2.0, SHAPE_MARGIN, ShapeLook {
+                    fill: [1.0, 1.0, 1.0, 0.1], rim: 1.0,
+                    shadow: chips_focused.then_some((14.0, 30.0, 0.30)),
+                });
+            d.picture(bar, WP_GRID_RIGHT - chips_w - SHAPE_MARGIN + dx, chips_y - SHAPE_MARGIN,
+                chips_w + 2.0 * SHAPE_MARGIN, CHIPS_H + 2.0 * SHAPE_MARGIN, alpha);
+        }
         if let Some(&(cx, cw)) = chips.get(self.wp_cat) {
             if self.pill_x.to_value() < 0.0 {
                 self.pill_x.set(cx);
                 self.pill_w.set(cw);
-                self.pill_alpha.set(if chips_focused { 1.0 } else { 0.22 });
+                self.chip_lift.set(f32::from(chips_focused));
             } else {
                 self.pill_x.go(cx, self.ms(160.0), &EASE_SCROLL, now);
                 self.pill_w.go(cw, self.ms(160.0), &EASE_SCROLL, now);
             }
             let (px, pw) = (self.pill_x.at(now), self.pill_w.at(now));
             let pill = Self::shape(d, &format!("set:pill:{}", cw as i32), cw, CHIP_H, CHIP_H / 2.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: None });
-            let scale = categories.get(self.wp_cat).and_then(|name| category_button(name)).map_or(1.0, |button| self.press_scale(button, now));
-            let (x, y, w, h) = scaled_tile_box((px + dx, chip_y), (pw, CHIP_H), scale);
-            d.picture(pill, x, y, w, h, alpha * self.pill_alpha.at(now));
+            let lift = if interactive { self.chip_lift.at(now) } else { f32::from(chips_focused) };
+            let focus_scale = PressShape::option_scale(lift);
+            let (sx, sy) = categories.get(self.wp_cat).and_then(|name| category_button(name)).map_or((1.0, 1.0), |button| self.button_axes(button, PressShape::Bar, d.look.row_press_depth, now));
+            let (w, h) = (pw * focus_scale * sx, CHIP_H * focus_scale * sy);
+            d.picture(pill, px + dx + (pw - w) / 2.0, chip_y + (CHIP_H - h) / 2.0, w, h, alpha * (0.22 + 0.78 * lift.clamp(0.0, 1.0)));
         }
         for (i, name) in categories.iter().enumerate() {
             let Some(&(cx, cw)) = chips.get(i) else { continue };
-            if alpha > 0.05 {
+            if interactive && alpha > 0.05 {
                 self.pointer_hits.add(PointerTarget::Chip(i), [cx + dx, chip_y, cw, CHIP_H], None);
             }
             let on = i == self.wp_cat;
             let style = if on && chips_focused { &CHIP_FOCUS } else if on { &CHIP_ON } else { &CHIP };
             let w = self.measure(d, name, style);
-            let scale = category_button(name).map_or(1.0, |button| self.press_scale(button, now));
+            let lift = if on { if interactive { self.chip_lift.at(now) } else { f32::from(chips_focused) } } else { 0.0 };
+            let (sx, sy) = category_button(name).map_or((1.0, 1.0), |button| self.button_axes(button, PressShape::Bar, d.look.row_press_depth, now));
+            let scale = PressShape::option_scale(lift) * PressShape::text_scale(sx, sy);
             let center = chip_y + CHIP_H / 2.0;
             Self::write_scaled(d, name, style, cx + cw / 2.0 - (w / 2.0) * scale + dx,
                 center + (baseline(chip_y, CHIP_H, 22.0) - center) * scale, scale, alpha * if on { 1.0 } else { 0.75 });
         }
+    }
+
+    fn draw_wallpaper_content(&mut self, d: &mut Draw, view: &WallpaperScene, (dx, alpha): (f32, f32), now: u32, interactive: bool) {
+        if alpha <= 0.0 { return; }
         let top = WP_GRID_TOP;
-        let list = self.wp_list(self.wp_shown);
-        let offset = self.grid_scroll.at(now);
-        let focused = (self.zone == Zone::Content).then_some(self.wp_index);
+        let list = self.wp_list(view.category);
+        let offset = view.offset;
+        let focused = view.focused;
         let visible = wallpaper_visible_indices(offset, list.len());
         let edges = [top - 20.0, top + WP_VIEW_H];
         let fades = clipped_row_fades(edges, top - offset, WP_ROW_STEP, WP_ROW_END, list.len().div_ceil(WP_COLUMNS), FADE);
@@ -2549,11 +2813,11 @@ impl SettingsScreen {
             if y + WP_ROW_STEP < top - 20.0 || y > top + WP_VIEW_H {
                 continue;
             }
-            let f = self.lift_of(i, now);
-            let press = self.tile_press_scale(TilePressTarget::Wallpaper(tile_key(&entry.key)), now);
+            let f = if interactive { self.lift_of(i, now) } else { f32::from(focused == Some(i)) };
+            let press = if interactive { self.tile_press_scale(TilePressTarget::Wallpaper(tile_key(&entry.key)), now) } else { 1.0 };
             let scale = (1.0 + 0.1 * f) * press;
             let (tx, ty, w, h) = wallpaper_tile_box(x, y, f, press);
-            if alpha > 0.05 {
+            if interactive && alpha > 0.05 {
                 let (hit_x, hit_y, hit_w, hit_h) = wallpaper_tile_box(x, y, f, 1.0);
                 self.pointer_hits.add(PointerTarget::Wallpaper(i), [hit_x, hit_y, hit_w, hit_h], Some([top - 20.0, top + WP_VIEW_H]));
             }
@@ -2628,12 +2892,34 @@ mod tests {
     }
 
     #[test]
+    fn settings_rows_match_control_center_focus_and_only_confirm_on_release() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        let mut reference = Spring::still(0.0);
+        let timing = screen.row_timing;
+        screen.set_focus(1, 100);
+        screen.lift_to(1, 100);
+        animate_row_focus(&mut reference, 1.0, timing, 100);
+        for now in [100, 116, 200, 320, 800] {
+            assert_eq!(screen.lift_of(1, now), reference.at(now));
+        }
+        let row = screen.list_page().unwrap().rows[1].button;
+        screen.press.begin(row, 820);
+        let depth = crate::look::Look::defaults().row_press_depth;
+        let (x, y) = PressShape::Bar.axes(depth * screen.press.sample_for(row, 820));
+        assert!(x > 1.0 && y < 1.0, "physical down paints immediately");
+        assert_eq!(screen.page(), Page::Root);
+        screen.press_button(row, 890);
+        assert!(!screen.press.held(row));
+        assert_eq!(PressShape::Bar.axes(depth * screen.press.sample_for(row, 1100)), (1.0, 1.0));
+    }
+
+    #[test]
     fn ok_and_click_press_the_same_outgoing_row_without_delaying_navigation() {
         for source in [KeySource::Dpad, KeySource::Animated] {
             let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
             assert_eq!(screen.react_from(Key::Ok, source, 240), Outcome::Stay);
             assert_eq!(screen.page(), Page::Grid(Tab::Apps));
-            assert!(screen.departing.as_ref().is_some_and(|old| old.only_pressed && old.page == Page::Root));
+            assert!(screen.departing.as_ref().is_some_and(|old| old.separate_page && old.page == Page::Root));
             assert!(screen.press_scale(SettingButton::Navigation(Page::Grid(Tab::Apps)), 288) < 1.0);
             assert_eq!(screen.press_scale(SettingButton::Reorder(Tab::Apps), 288), 1.0);
         }
@@ -2772,6 +3058,78 @@ mod tests {
         assert_eq!(screen.page(), Page::Root);
     }
 
+    fn with_all_settings_tile_grids(mut check: impl FnMut(Tab, &mut SettingsScreen)) {
+        for tab in [Tab::Apps, Tab::Sources, Tab::Channels] {
+            let apps = ["a", "b"].into_iter().map(|id| App {
+                id: id.into(), title: id.into(), icon: Icon::Missing, color: None
+            }).collect();
+            let mut screen = SettingsScreen::new(json!({"appIds":["b"]}), apps, 0);
+            screen.live.lock().unwrap().inputs = Some(["a", "b"].into_iter().map(|id| tv::Input {
+                app_id: id.into(), label: id.into(), icon: "tv.png".into()
+            }).collect());
+            screen.channels = ["a", "b"].into_iter().map(|id| ChannelTile {
+                id: id.into(), number: "1".into(), name: id.into(), logo: None
+            }).collect();
+            screen.push(Page::Grid(tab), 0, 1);
+            check(tab, &mut screen);
+        }
+    }
+
+    #[test]
+    fn reorder_modes_use_a_two_way_content_transition_on_every_grid() {
+        with_all_settings_tile_grids(|tab, screen| {
+            assert!(!screen.reordering);
+            let total = screen.grid_list(tab).0.len();
+            screen.set_mode(tab, true, 500);
+            let enter = screen.grid_transition.as_ref().unwrap();
+            assert!(!enter.old.reorder);
+            assert_eq!(enter.old.items.len(), total);
+            let [a, b] = enter.poses(575);
+            assert!(a.0 < 0.0 && b.0 > 0.0 && a.1 > 0.0 && b.1 > 0.0);
+            screen.set_mode(tab, false, 900);
+            let exit = screen.grid_transition.as_ref().unwrap();
+            assert!(exit.old.reorder);
+            let [a, b] = exit.poses(975);
+            assert!(a.0 > 0.0 && b.0 < 0.0 && a.1 > 0.0 && b.1 > 0.0);
+            assert_eq!(exit.progress(1150), 1.0);
+            screen.reduce_motion = true;
+            screen.set_mode(tab, true, 1250);
+            assert!(screen.grid_transition.is_none());
+            assert!(screen.reordering);
+        });
+    }
+
+    #[test]
+    fn reversing_reorder_keeps_both_layers_at_their_current_poses() {
+        with_all_settings_tile_grids(|tab, screen| {
+            screen.set_mode(tab, true, 500);
+            let [old, new] = screen.grid_transition.as_ref().unwrap().poses(575);
+            screen.set_mode(tab, false, 575);
+            let [from, to] = screen.grid_transition.as_ref().unwrap().poses(575);
+            assert!((from.0 - new.0).abs() < 0.001 && (from.1 - new.1).abs() < 0.001);
+            assert!((to.0 - old.0).abs() < 0.001 && (to.1 - old.1).abs() < 0.001);
+        });
+    }
+
+    #[test]
+    fn wallpaper_categories_fade_and_slide_without_moving_the_heading() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.push(Page::Wallpaper, 0, 0);
+        screen.grid_scroll.set(WP_ROW_STEP);
+        screen.change_wallpaper_category(1, 350);
+        let swap = screen.wp_transition.as_ref().unwrap();
+        assert_eq!(screen.wp_cat, 1);
+        assert_eq!(swap.old.category, 0);
+        assert_eq!(swap.old.offset, WP_ROW_STEP);
+        assert_eq!(screen.grid_scroll.at(350), 0.0);
+        assert!(screen.moving(400));
+        screen.change_wallpaper_category(0, 700);
+        assert_eq!(screen.wp_transition.as_ref().unwrap().direction, -1.0);
+        screen.reduce_motion = true;
+        screen.change_wallpaper_category(1, 1200);
+        assert!(screen.wp_transition.is_none());
+    }
+
     #[test]
     fn right_opens_dedicated_pages_from_settings_but_their_arrows_do_not_pop() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
@@ -2781,12 +3139,13 @@ mod tests {
             let selected = screen.focus();
             screen.react(Key::Right, 2);
             assert_eq!(screen.page(), Page::Grid(tab));
-            assert!(screen.departing.is_none());
+            assert!(screen.departing.as_ref().is_some_and(|old| old.separate_page));
             screen.react(Key::Left, 3);
             screen.react(Key::Right, 4);
             assert_eq!(screen.page(), Page::Grid(tab));
             screen.react(Key::Back, 5);
             assert_eq!((screen.page(), screen.focus()), (Page::Root, selected));
+            assert!(screen.departing_grid.as_ref().is_some_and(|grid| grid.tab == tab));
         }
 
         screen.pictures = WALLPAPER_CATEGORIES.iter().enumerate().map(|(i, cat)| Picture {
@@ -2797,7 +3156,7 @@ mod tests {
         focus_row(&mut screen, "Choose wallpaper", 8);
         screen.react(Key::Right, 9);
         assert_eq!(screen.page(), Page::Wallpaper);
-        assert!(screen.departing.is_none());
+        assert!(screen.departing.as_ref().is_some_and(|old| old.separate_page));
         screen.react(Key::Right, 10);
         assert_eq!(screen.wp_cat, 1);
         screen.react(Key::Left, 11);
@@ -2805,6 +3164,7 @@ mod tests {
         assert_eq!(screen.page(), Page::Wallpaper);
         screen.react(Key::Back, 12);
         assert_eq!(screen.page(), Page::Group(Group::Wallpaper));
+        assert!(screen.departing_wallpaper.is_some());
 
         screen.react(Key::Left, 13);
         focus_row(&mut screen, "Immich", 14);
@@ -2813,7 +3173,7 @@ mod tests {
             focus_row(&mut screen, label, 16);
             screen.react(Key::Right, 17);
             assert_eq!(screen.page(), Page::Text(id));
-            assert!(screen.departing.is_none());
+            assert!(screen.departing.as_ref().is_some_and(|old| old.separate_page));
             assert_eq!(screen.key_at, (1, 0));
             screen.react(Key::Right, 18);
             assert_eq!(screen.key_at, (1, 1));
@@ -3029,7 +3389,7 @@ mod tests {
         }).collect();
         let mut screen = SettingsScreen::new(json!({"appIds": ids}), apps, 0);
         screen.push(Page::Grid(Tab::Apps), 0, 0);
-        screen.set_mode(Tab::Apps, true);
+        screen.set_mode(Tab::Apps, true, 0);
         screen.grid_index = 10;
         screen.activate_grid(Tab::Apps, 100);
         screen.move_held(Tab::Apps, 1, 200);
@@ -3052,7 +3412,7 @@ mod tests {
         }).collect();
         let mut screen = SettingsScreen::new(json!({"appIds":["a","folder:Tools","b"]}), apps, 0);
         screen.push(Page::Grid(Tab::Apps), 0, 0);
-        screen.set_mode(Tab::Apps, true);
+        screen.set_mode(Tab::Apps, true, 0);
         screen.grid_index = 0;
         assert_eq!(screen.activate_grid(Tab::Apps, 0), Outcome::Stay);
         assert_eq!(screen.move_held(Tab::Apps, 50, 25), Outcome::Setting("appIds".into(), json!(["b","folder:Tools","a"])));
@@ -3313,7 +3673,7 @@ mod tests {
                 screen.react(key, 0);
                 assert_eq!(screen.grid_index, after, "{tab:?} {key:?}");
             }
-            screen.set_mode(tab, true);
+            screen.set_mode(tab, true, 0);
             for (at, key) in [(5, Key::Right), (6, Key::Left)] {
                 screen.grid_index = at;
                 screen.react(Key::Ok, 10);

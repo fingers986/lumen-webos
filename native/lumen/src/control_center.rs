@@ -1,5 +1,5 @@
 use crate::anim::{Anim, Spring, EASE};
-use crate::liquid::Bead;
+use crate::liquid::{focus_row, Bead, PressShape, OPTION_LIFT};
 use crate::look::Look;
 use crate::draw::{decoded, Draw, Glass, GlassScene, Shape, Style};
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
@@ -74,7 +74,6 @@ const SOUND_OUTPUT_CHECK_MS: u32 = 2_000;
 const OPT_H: f32 = 72.0;
 const OPT_GAP: f32 = 12.0;
 const FOCUS_LIFT: f32 = 1.1;
-const PRESS_LIFT: f32 = 1.03;
 const BUTTON: f32 = 58.0;
 const CONTROLS_BUTTON: usize = 0;
 const INPUTS_BUTTON: usize = 2;
@@ -324,11 +323,11 @@ impl Menu {
     fn lift_and_focus(&self, index: usize, now: u32) -> (f32, f32) {
         let f = self.beads[index].lift.at(now);
         if index != self.chosen {
-            return (1.0 + (PRESS_LIFT - 1.0) * f, f);
+            return (1.0 + (OPTION_LIFT - 1.0) * f, f);
         }
         let tile = self.tile_ink.at(now).clamp(0.0, 1.0);
         let focus = self.return_focus.as_ref().map_or(f, |focus| focus.at(now));
-        let lift = PRESS_LIFT + (FOCUS_LIFT - PRESS_LIFT) * tile;
+        let lift = OPTION_LIFT + (FOCUS_LIFT - OPTION_LIFT) * tile;
         (1.0 + (lift - 1.0) * focus, focus)
     }
 }
@@ -888,9 +887,7 @@ impl ControlCenter {
         };
         for (i, bead) in beads.iter_mut().enumerate() {
             let want = if visible && i == after.1 { 1.0 } else { 0.0 };
-            if bead.lift.target() != want {
-                bead.lift.to(want, if want > 0.0 { lift_ms } else { lift_ms * 0.7 }, if want > 0.0 { bounce } else { 0.0 }, now);
-            }
+            focus_row(&mut bead.lift, want, (lift_ms, bounce), now);
         }
         let _ = before;
     }
@@ -1580,7 +1577,9 @@ impl ControlCenter {
                 let f = if enabled { bead.lift.at(now) } else { 0.0 };
                 let p = if enabled { bead.press.at(now).max(self.physical_depth((0, at), now)) } else { 0.0 };
                 let lift = 1.0 + (FOCUS_LIFT - 1.0) * f;
-                let (mut sx, mut sy, mut alpha) = (lift * (1.0 + p * 0.45), lift * (1.0 - p), shown);
+                let shape = PressShape::for_button(w, h);
+                let (px, py) = shape.axes(p);
+                let (mut sx, mut sy, mut alpha) = (lift * px, lift * py, shown);
                 if let Some(menu) = &self.menu {
                     let rc = menu.recede[at].at(now);
                     sx *= 1.0 - 0.18 * rc;
@@ -1597,7 +1596,7 @@ impl ControlCenter {
                     self.pointer_bounds.add(rect);
                     if enabled && self.menu.is_none() {
                         let col = (x / step).round() as usize;
-                        let (hit_w, hit_h) = (w / (1.0 + p * 0.45), h / (1.0 - p).max(0.01));
+                        let (hit_w, hit_h) = (w / px, h / py);
                         self.pointer_hits.add(PointerTarget::Cell(r, col), [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], None);
                     }
                 }
@@ -1640,7 +1639,8 @@ impl ControlCenter {
                 let p = bead.press.at(now).max(self.physical_depth((1, j), now));
                 let (lift, f) = menu.lift_and_focus(j, now);
                 let (x, y) = place.at(left + cx, top + cy);
-                Shape { cx: x, cy: y, hw: hw * lift * (1.0 + p * 0.45) * place.sx, hh: hh * lift * (1.0 - p) * place.sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }
+                let (sx, sy) = PressShape::Bar.axes(p);
+                Shape { cx: x, cy: y, hw: hw * lift * sx * place.sx, hh: hh * lift * sy * place.sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }
             })
             .collect();
         let mut order: Vec<usize> = (0..shapes.len()).filter(|&j| j != menu.chosen).collect();
@@ -1680,7 +1680,8 @@ impl ControlCenter {
             }
             if menu.ends_at.is_none() && a > 0.05 {
                 let p = menu.beads[j].press.at(now).max(self.physical_depth((1, j), now));
-                let (hw, hh) = (s.hw / (1.0 + p * 0.45), s.hh / (1.0 - p).max(0.01));
+                let (sx, sy) = PressShape::Bar.axes(p);
+                let (hw, hh) = (s.hw / sx, s.hh / sy);
                 self.pointer_hits.add(PointerTarget::Menu(j), [s.cx - hw, s.cy - hh, 2.0 * hw, 2.0 * hh], None);
             }
             let k = (s.hh / (OPT_H / 2.0)).min(s.hw / (CONTROLS_W / 2.0));
@@ -1723,8 +1724,9 @@ impl ControlCenter {
             let (rx, ry, rk) = self.row_place(i, left, top, INPUTS_W, step, now);
             let (cx, cy) = (left + INPUTS_W / 2.0, top + i as f32 * step + OPT_H / 2.0);
             let (cx, cy) = place.at(rx + (cx - rx) * rk, ry + (cy - (top + i as f32 * step)) * rk);
-            let lift = 1.0 + (PRESS_LIFT - 1.0) * f;
-            let (sx, sy) = (lift * (1.0 + p * 0.45), lift * (1.0 - p));
+            let lift = 1.0 + (OPTION_LIFT - 1.0) * f;
+            let (px, py) = PressShape::Bar.axes(p);
+            let (sx, sy) = (lift * px, lift * py);
             let (w, h) = (INPUTS_W * sx * rk * place.sx, OPT_H * sy * rk * place.sy);
             let k = rk * place.ink() * (sx * sy).sqrt();
             if seen > 0.05 {

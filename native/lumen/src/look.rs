@@ -85,7 +85,7 @@ look! {
     row_stretch_ms = 420.0, 1.0, 3000.0;
     row_end_pull = 10.0, 0.0, 200.0;
     row_end_bounce = 0.4, 0.0, 0.95;
-    row_press_depth = 0.2, 0.0, 1.0;
+    row_press_depth = 0.05, 0.0, 1.0;
     row_press_ms = 380.0, 1.0, 3000.0;
     row_press_bounce = 0.45, 0.0, 0.95;
     folder_open_ms = 540.0, 1.0, 3000.0;
