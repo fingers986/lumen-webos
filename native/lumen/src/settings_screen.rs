@@ -127,6 +127,7 @@ pub enum Outcome {
     Stay,
     Close,
     RenamedFolder(String, String),
+    CreatedFolder(String, String),
     Setting(String, Value),
     Settings(Vec<(String, Value)>),
     Toast(String, bool),
@@ -341,6 +342,11 @@ pub(crate) enum PointerTarget {
     Key(usize, usize),
 }
 
+enum FolderNameEdit {
+    Rename(String),
+    Create(String),
+}
+
 pub struct SettingsScreen {
     pointer_hits: crate::pointer::Hits<PointerTarget>,
     config: Value,
@@ -356,7 +362,7 @@ pub struct SettingsScreen {
     wp_changed_at: u32,
     wp_index: usize,
     typed: String,
-    folder_name: Option<String>,
+    folder_name: Option<FolderNameEdit>,
     folder_error: Option<&'static str>,
     caps: bool,
     key_at: (usize, usize),
@@ -648,10 +654,20 @@ impl SettingsScreen {
     }
 
     pub(crate) fn rename_folder(config: Value, name: String, now: u32) -> Self {
+        Self::folder_editor(config, FolderNameEdit::Rename(name), now)
+    }
+
+    pub(crate) fn new_folder(config: Value, app_id: String, now: u32) -> Self {
+        Self::folder_editor(config, FolderNameEdit::Create(app_id), now)
+    }
+
+    fn folder_editor(config: Value, action: FolderNameEdit, now: u32) -> Self {
         let mut screen = Self::new(config, Vec::new(), now);
         screen.stack[0].page = Page::Text(FOLDER_NAME_ENTRY);
-        screen.typed = name.clone();
-        screen.folder_name = Some(name);
+        if let FolderNameEdit::Rename(name) = &action {
+            screen.typed = name.clone();
+        }
+        screen.folder_name = Some(action);
         screen.lifts = vec![Lift { index: screen.focus_code(), anim: Anim::still(1.0) }];
         screen
     }
@@ -1599,12 +1615,16 @@ impl SettingsScreen {
                 "Clear" => self.typed.clear(),
                 _ => {
                     let value = self.typed.trim().to_string();
-                    if let Some(old) = self.folder_name.as_ref() {
+                    if let Some(action) = self.folder_name.as_ref() {
+                        let old = match action { FolderNameEdit::Rename(name) => Some(name.as_str()), _ => None };
                         if let Some(reason) = crate::settings::folder_name_error(&self.config, old, &value) {
                             self.folder_error = Some(reason);
                             return Outcome::Stay;
                         }
-                        return Outcome::RenamedFolder(old.clone(), value);
+                        return match action {
+                            FolderNameEdit::Rename(name) => Outcome::RenamedFolder(name.clone(), value),
+                            FolderNameEdit::Create(id) => Outcome::CreatedFolder(id.clone(), value),
+                        };
                     }
                     if let Ok(mut live) = self.live.lock() {
                         if id == "immich-url" {
@@ -2004,7 +2024,12 @@ impl SettingsScreen {
 
     fn draw_text_page(&mut self, d: &mut Draw, id: &'static str, dx: f32, alpha: f32, now: u32) {
         let placeholder = if id == FOLDER_NAME_ENTRY {
-            self.draw_side(d, "Rename Folder", "M3.5 7.5q0-2 2-2h4l2 2.5h7q2 0 2 2v7q0 2-2 2h-13q-2 0-2-2z", "Change how this folder is named on Home and in Move to…", dx, alpha);
+            let (title, detail) = if matches!(self.folder_name, Some(FolderNameEdit::Create(_))) {
+                ("New Folder", "Name this folder and move the selected app into it.")
+            } else {
+                ("Rename Folder", "Change how this folder is named on Home and in Move to…")
+            };
+            self.draw_side(d, title, "M3.5 7.5q0-2 2-2h4l2 2.5h7q2 0 2 2v7q0 2-2 2h-13q-2 0-2-2z", detail, dx, alpha);
             "Folder name"
         } else {
             let all = self.options();
@@ -2504,8 +2529,20 @@ mod tests {
     }
 
     #[test]
+    fn new_folder_editor_starts_empty_and_returns_the_app_only_after_done() {
+        let mut screen = SettingsScreen::new_folder(json!({}), "app.a".into(), 0);
+        assert!(screen.typed.is_empty());
+        screen.key_at = (KEY_ROWS.len(), 4);
+        assert_eq!(screen.react(Key::Ok, 10), Outcome::Stay);
+        assert!(screen.folder_error.is_some());
+        screen.typed = "Movies".into();
+        assert_eq!(screen.react(Key::Ok, 20), Outcome::CreatedFolder("app.a".into(), "Movies".into()));
+        assert_eq!(screen.react(Key::Back, 30), Outcome::Close);
+    }
+
+    #[test]
     fn standalone_folder_keyboard_supports_spaces_and_validates_before_saving() {
-        let config = json!({"folders":[{"name":"Tools","appIds":["a"]}]});
+        let config = json!({"folders":[{"name":"Tools","appIds":["a"]},{"name":"Games","appIds":["b"]}]});
         let mut screen = SettingsScreen::rename_folder(config, "Tools".into(), 0);
         assert_eq!(screen.page(), Page::Text(FOLDER_NAME_ENTRY));
         assert_eq!(screen.typed, "Tools");

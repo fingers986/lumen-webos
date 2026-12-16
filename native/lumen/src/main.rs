@@ -406,6 +406,33 @@ fn strip_from_folders(config: &mut serde_json::Map<String, Value>, id: &str) {
     }
 }
 
+fn move_app_to_folder(config: &mut serde_json::Map<String, Value>, id: &str, name: &str, create: bool) -> bool {
+    let existing = config.get("folders").and_then(Value::as_array)
+        .and_then(|all| all.iter().find(|f| f["name"].as_str() == Some(name)));
+    if create {
+        if settings::folder_name_error(&Value::Object(config.clone()), None, name).is_some() {
+            return false;
+        }
+    } else if existing.is_none_or(|folder| !folder["appIds"].is_array()) {
+        return false;
+    } else if existing.is_some_and(|folder| folder["appIds"].as_array()
+        .is_some_and(|ids| ids.iter().any(|item| item.as_str() == Some(id)))) {
+        return true;
+    }
+    strip_from_folders(config, id);
+    let folders = config.entry("folders").or_insert_with(|| json!([]));
+    if !folders.is_array() { *folders = json!([]); }
+    let folders = folders.as_array_mut().expect("folder array");
+    if create {
+        folders.push(json!({"name": name, "appIds": [id]}));
+    } else if let Some(ids) = folders.iter_mut().find(|f| f["name"].as_str() == Some(name))
+        .and_then(|f| f["appIds"].as_array_mut())
+    {
+        ids.push(json!(id));
+    }
+    true
+}
+
 pub fn launch_view(launch_argument: &str) -> Option<String> {
     let launch: Value = serde_json::from_str(launch_argument).ok()?;
     launch["parameters"]["view"].as_str().map(String::from)
@@ -529,8 +556,8 @@ impl App {
         // Prior configs contain only app IDs: any new folder still starts at the end.
         // Once a folder is moved, its token participates in exactly the same order.
         shown.sort_by_key(|item| places.get(item.id.as_str()).copied().unwrap_or(usize::MAX));
-        let folder_config = self.saved.get("config").filter(|value| value.is_object()).unwrap_or(&self.saved);
-        self.home.folder_targets = settings::folder_targets(folder_config);
+        self.home.folder_targets = self.settings.folders.iter().filter(|folder| !folder.app_ids.is_empty())
+            .map(|folder| folder.name.clone()).collect();
         self.home.reduce_motion = self.settings.reduce_motion;
         if let Some(panel) = self.panel.as_mut() {
             panel.set_reduce_button_motion(self.settings.reduce_motion);
@@ -786,31 +813,10 @@ impl App {
                 c.insert("appIds".into(), Value::Array(ids));
                 strip_from_folders(c, &id);
             }),
-            Action::FolderAdd(id, name) => self.edit_settings(|c| {
-                strip_from_folders(c, &id);
-                let folders = c.entry("folders").or_insert_with(|| json!([]));
-                if !folders.is_array() {
-                    *folders = json!([]);
-                }
-                let list = folders.as_array_mut().expect("an array");
-                match list.iter_mut().find(|f| f["name"].as_str() == Some(&name)) {
-                    Some(folder) => {
-                        if let Some(ids) = folder["appIds"].as_array_mut() {
-                            ids.push(json!(id));
-                        }
-                    }
-                    None => list.push(json!({"name": name, "appIds": [id]})),
-                }
-            }),
+            Action::FolderAdd(id, name) => self.edit_settings(|c| { move_app_to_folder(c, &id, &name, false); }),
             Action::FolderOut(id) => self.edit_settings(|c| strip_from_folders(c, &id)),
-            Action::RenameFolder(name) => {
-                let config = self.saved.get("config").filter(|value| value.is_object()).unwrap_or(&self.saved);
-                let mut screen = settings_screen::SettingsScreen::rename_folder(config.clone(), name, ticks());
-                if !self.settings.reduce_motion { screen.skip_enter(); }
-                self.screen = Some(screen);
-                self.raise_curtain(None);
-                self.redraw = true;
-            }
+            Action::RenameFolder(name) => self.open_folder_name_editor(name, false),
+            Action::NewFolder(id) => self.open_folder_name_editor(id, true),
             Action::Uninstall(id) => {
                 note!("uninstall {}", id);
                 root::uninstall(&id.clone(), move |gone| {
@@ -846,6 +852,20 @@ impl App {
         let mut panel = control_center::ControlCenter::new(kind, clock, &self.draw.look, 0.0, origin_x, now);
         panel.set_reduce_button_motion(self.settings.reduce_motion);
         self.panel = Some(panel);
+        self.redraw = true;
+    }
+
+    fn open_folder_name_editor(&mut self, id_or_name: String, creating: bool) {
+        let config = self.saved.get("config").filter(|value| value.is_object()).unwrap_or(&self.saved).clone();
+        let now = ticks();
+        let mut screen = if creating {
+            settings_screen::SettingsScreen::new_folder(config, id_or_name, now)
+        } else {
+            settings_screen::SettingsScreen::rename_folder(config, id_or_name, now)
+        };
+        if !self.settings.reduce_motion { screen.skip_enter(); }
+        self.screen = Some(screen);
+        self.raise_curtain(None);
         self.redraw = true;
     }
 
@@ -921,6 +941,10 @@ impl App {
         match outcome {
             settings_screen::Outcome::Stay => {}
             settings_screen::Outcome::Close => self.close_settings(),
+            settings_screen::Outcome::CreatedFolder(id, name) => {
+                self.edit_settings(|c| { move_app_to_folder(c, &id, &name, true); });
+                self.close_settings();
+            }
             settings_screen::Outcome::RenamedFolder(old, new) => {
                 if old != new {
                     self.edit_settings(|config| { settings::rename_folder(config, &old, &new); });
@@ -2678,6 +2702,21 @@ fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creating_folders_is_opt_in_and_can_keep_more_than_three() {
+        let mut c = serde_json::Map::new();
+        assert!(!move_app_to_folder(&mut c, "0", "Games", false));
+        assert!(!c.contains_key("folders"));
+        for (id, name) in [("a","Series"), ("b","Movies"), ("c","Tools"), ("d","Games")] {
+            assert!(move_app_to_folder(&mut c, id, name, true));
+        }
+        assert!(!move_app_to_folder(&mut c, "e", "series", true));
+        assert!(!move_app_to_folder(&mut c, "e", " ", true));
+        assert!(move_app_to_folder(&mut c, "e", "Series", false));
+        assert_eq!(c["folders"].as_array().unwrap().len(), 4);
+        assert_eq!(c["folders"][0]["appIds"], json!(["a","e"]));
+    }
 
     #[test]
     fn home_order_moves_a_folder_like_a_tile_and_cleans_its_slot_when_emptied() {
