@@ -2,13 +2,12 @@ name: Lumen test IPK
 run-name: Lumen Native + Overlay test IPKs
 on:
   push:
-    tags:
-      - 'lumen-test-build-*'
+    branches:
+      - codex/test
 permissions:
   contents: read
 jobs:
   build:
-    if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
