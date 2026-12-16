@@ -38,8 +38,6 @@ const BAR_TOP: f32 = 806.0;
 const BAR_H: f32 = 224.0;
 const BAR_RADIUS: f32 = 74.0;
 const BAR_SHINE_HALF_WIDTH: f32 = 130.0;
-const BAR_EDGE_BEND_WIDTH: f32 = 9.0;
-const BAR_EDGE_BEND_GAIN: f32 = 0.35;
 // Only the outside edge of the left/right slot moves. Balanced gaps need
 // the difference between horizontal and vertical growth, not the full zoom.
 const BAR_END_TRAVEL: f32 = (TILE_W - TILE_H) / 2.0 * (LIFT_APP - 1.0);
@@ -693,7 +691,7 @@ fn glass_crop([x, y, w, h]: [f32; 4], bending: f32, magnify: f32) -> [f32; 4] {
 }
 
 fn glass_crop_for(d: &Draw, rect: [f32; 4], bend: f32) -> [f32; 4] {
-    glass_crop(rect, d.bend() * bend * d.look.side_bend.max(1.0), d.magnify())
+    glass_crop(rect, d.bend() * bend * d.look.side_bend.max(1.0) * crate::draw::GLASS_RIM_MAX_MULTIPLIER, d.magnify())
 }
 
 pub struct Home {
@@ -2773,7 +2771,7 @@ impl Home {
         let [left, right] = ends.edges();
         let [left_radius, right_radius] = ends.radii();
         rim.set4(c"u_dock_ends", left, right, left_radius, right_radius);
-        rim.set3(c"u_edge_bend", [PLATE_MARGIN, BAR_EDGE_BEND_WIDTH, BAR_EDGE_BEND_GAIN]);
+        rim.set1(c"u_plate_margin", PLATE_MARGIN);
         d.gfx.quad(rim, px, py, pw, iy - py);
         d.gfx.quad(rim, px, iy + ih, pw, py + ph - iy - ih);
         d.gfx.quad(rim, px, iy, ix - px, ih);

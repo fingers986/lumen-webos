@@ -144,11 +144,13 @@ impl NoticeBackdrop {
 // Include the falling bead, its tail and the capsule's swell, not just the
 // final label. Pad for the lens and filter, and round the crop outward so a
 // subpixel change in the animation doesn't reallocate all three textures.
+pub(crate) const GLASS_RIM_MAX_MULTIPLIER: f32 = 1.35;
+
 fn notice_capture_rect(shapes: &[Shape], bend: f32, magnify: f32, merge: f32) -> Option<[f32; 4]> {
     let mut edges = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
     for s in shapes.iter().filter(|s| s.alpha > 0.004 && s.hw > 0.5 && s.hh > 0.5) {
         let reach = 2.2 * s.tail.1.max(0.0) + 1.3 * s.swell.1.max(0.0) + merge * 0.25;
-        let size = |half: f32| (half + reach) * (1.0 + magnify.abs()) + bend.abs() + 32.0;
+        let size = |half: f32| (half + reach) * (1.0 + magnify.abs()) + bend.abs() * GLASS_RIM_MAX_MULTIPLIER + 32.0;
         let (x, y) = (size(s.hw), size(s.hh));
         edges[0] = edges[0].min(s.cx - x);
         edges[1] = edges[1].min(s.cy - y);

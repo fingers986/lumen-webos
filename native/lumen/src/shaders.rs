@@ -27,6 +27,12 @@ vec2 rr_normal(vec2 p, vec2 half_size, float r) {
   vec2 n = (q.x > 0.0 && q.y > 0.0) ? normalize(q) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
   return n * vec2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
 }
+// The same narrow rim as the Dock. Keep in sync with the capture padding.
+const float GLASS_RIM_WIDTH = 9.0;
+const float GLASS_RIM_GAIN = 0.35;
+float glass_rim_boost(float inset) {
+  return 1.0 + GLASS_RIM_GAIN * (1.0 - smoothstep(0.0, GLASS_RIM_WIDTH, max(0.0, inset)));
+}
 // A premultiplied matte coating over the live compositor layer, not a
 // screenshot or a backdrop blur. Shared by the two independent overlays.
 vec4 overlay_frost(vec2 uv, vec4 edge) {
@@ -215,14 +221,14 @@ vec4 glazed(vec3 col, vec2 q) {
 }
 uniform sampler2D u_lens;
 uniform float u_bend;
-uniform vec3 u_edge_bend;
+uniform float u_plate_margin;
 // Left and right expansion, followed by the two corner radii.
 uniform vec4 u_dock_ends;
 void main() {
   vec2 q = (v_px - u_plate.xy) / u_plate.zw;
   vec4 lens = texture2D(u_lens, q);
   if (lens.b <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, lens.a); return; }
-  vec2 half_bar = u_plate.zw * 0.5 - vec2(u_edge_bend.x);
+  vec2 half_bar = u_plate.zw * 0.5 - vec2(u_plate_margin);
   half_bar.x += (u_dock_ends.x + u_dock_ends.y) * 0.5;
   vec2 at = v_px - (u_plate.xy + u_plate.zw * 0.5);
   at.x -= (u_dock_ends.y - u_dock_ends.x) * 0.5;
@@ -242,10 +248,8 @@ void main() {
   }
   // Keep the lens profile everywhere, adding refraction only right
   // inside the contour. Finish and background sampling stay unchanged.
-  float inset = max(0.0, signed_inset);
-  float edge = 1.0 - smoothstep(0.0, u_edge_bend.y, inset);
   vec2 off = (lens.rg * 255.0 - 128.0) / 127.0 * u_bend / vec2(1920.0, 1080.0);
-  off *= 1.0 + u_edge_bend.z * edge;
+  off *= glass_rim_boost(signed_inset);
   vec2 uv = v_uv + (u_mag.xy - v_px) * u_mag.z / vec2(1920.0, 1080.0);
   vec4 c = glazed(behind(uv + off), q);
   gl_FragColor = vec4(c.rgb * lens.b, c.a * lens.b + (1.0 - lens.b) * lens.a);
@@ -499,13 +503,24 @@ void main() {
       float band = max(0.0001, min(bevel, r));
       float e = clamp(1.0 + d / band, 0.0, 1.0);
       float bend_px = mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.y;
-      float max_bend = 0.55 * band * (1.0 - max(0.0, u_shape.y));
-      float travel = smoothstep(0.0, 1.0, e) * clamp(bend_px, -max_bend, max_bend);
+      float slope_budget = 1.0 - max(0.0, u_shape.y);
+      float max_bend = 0.55 * band * slope_budget;
+      float base = clamp(bend_px, -max_bend, max_bend);
+      // The small rim boost shares the grid's displacement budget instead
+      // of multiplying the capped lens. For q=inset/rim, rim<=band/3,
+      // the combined outward slope is at most
+      // (0.90 + 0.20*q - (11.0/30.0)*q*q) * slope_budget < slope_budget.
+      float rim = min(GLASS_RIM_WIDTH, band / 3.0);
+      float q = clamp(-d / rim, 0.0, 1.0);
+      float near_edge = 1.0 - q;
+      float extra = min(GLASS_RIM_GAIN * abs(base), 0.45 * rim * slope_budget);
+      float travel = smoothstep(0.0, 1.0, e) * base + sign(base) * extra * near_edge * near_edge;
       off = (-n * travel - p * u_shape.y) / vec2(1920.0, 1080.0);
     } else {
       float e = clamp(1.0 + d / bevel, 0.0, 1.0);
       float lift = 1.0 - pow(max(1.0 - pow(e, u_shape.x), 0.0), 1.0 / u_shape.x);
-      off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.y - p * u_shape.y) / vec2(1920.0, 1080.0);
+      float travel = lift * mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.y;
+      off = (-n * travel * glass_rim_boost(-d) - p * u_shape.y) / vec2(1920.0, 1080.0);
     }
     seen = glass_sample(v_uv + off);
   }
@@ -674,7 +689,8 @@ void main() {
     float side = abs(n.x);
     float edge_in = clamp(1.0 + d / (bezel * mix(1.0, u_side.x, side)), 0.0, 1.0);
     float lift = 1.0 - pow(max(1.0 - pow(edge_in, u_shape.x), 0.0), 1.0 / u_shape.x);
-    vec2 off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * bezel / u_bend.y - p * u_shape.y) / vec2(1920.0, 1080.0);
+    float travel = lift * mix(1.0, u_side.y, side) * u_bend.x * bezel / u_bend.y;
+    vec2 off = (-n * travel * glass_rim_boost(-d) - p * u_shape.y) / vec2(1920.0, 1080.0);
     seen = glass_sample(v_uv + off);
   }
   float grey = dot(seen, vec3(0.299, 0.587, 0.114));
