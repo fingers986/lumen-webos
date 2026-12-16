@@ -53,7 +53,7 @@ use home::{Action, Home, Key, KeySource, Shown};
 use look::Look;
 use serde_json::{json, Value};
 use settings::{ClockFormat, Settings};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, CStr, CString};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -399,6 +399,11 @@ fn strip_from_folders(config: &mut serde_json::Map<String, Value>, id: &str) {
         }
     }
     folders.retain(|f| f["appIds"].as_array().is_some_and(|ids| !ids.is_empty()));
+    let folder_ids: HashSet<String> = folders.iter().filter_map(|f| f["name"].as_str())
+        .map(|name| format!("folder:{name}")).collect();
+    if let Some(app_order) = config.get_mut("appIds").and_then(Value::as_array_mut) {
+        app_order.retain(|item| item.as_str().is_none_or(|id| !id.starts_with("folder:") || folder_ids.contains(id)));
+    }
 }
 
 pub fn launch_view(launch_argument: &str) -> Option<String> {
@@ -505,6 +510,7 @@ impl App {
         let listed = apps::listed(&self.launch_points, &self.known);
         let ids = self.home_order_preview.as_ref().map_or(self.settings.app_ids.as_slice(), |draft| &draft.proposed);
         let chosen = if ids.is_empty() { listed.iter().take(APPS_WITHOUT_SETTINGS).cloned().collect() } else { apps::in_order(&listed, ids) };
+        let places: HashMap<String, usize> = ids.iter().cloned().enumerate().rev().map(|(i, id)| (id, i)).collect();
         let mut to_copy = Vec::new();
         let in_folder: Vec<String> = self.settings.folders.iter().flat_map(|f| f.app_ids.iter().cloned()).collect();
         let mut shown: Vec<Shown> = Vec::new();
@@ -520,6 +526,11 @@ impl App {
                 shown.push(Shown { id: format!("folder:{}", folder.name), title: folder.name, icon_file: None, glyph: None, color: None, inside: Some(inside) });
             }
         }
+        // Prior configs contain only app IDs: any new folder still starts at the end.
+        // Once a folder is moved, its token participates in exactly the same order.
+        shown.sort_by_key(|item| places.get(item.id.as_str()).copied().unwrap_or(usize::MAX));
+        let folder_config = self.saved.get("config").filter(|value| value.is_object()).unwrap_or(&self.saved);
+        self.home.folder_targets = settings::folder_targets(folder_config);
         self.home.reduce_motion = self.settings.reduce_motion;
         if let Some(panel) = self.panel.as_mut() {
             panel.set_reduce_button_motion(self.settings.reduce_motion);
@@ -711,14 +722,21 @@ impl App {
             self.home_order_preview = None;
         }
         let listed = apps::listed(&self.launch_points, &self.known);
-        let in_folders: HashSet<&str> = self.settings.folders.iter().flat_map(|f| f.app_ids.iter().map(String::as_str)).collect();
-        let visible: HashSet<String> = listed.iter().filter(|app| !in_folders.contains(app.id.as_str())).map(|app| app.id.clone()).collect();
+        let visible: HashSet<String> = self.home.visible_tile_ids().map(str::to_owned).collect();
         let original = self.home_order_preview.as_ref().map_or_else(|| {
-            if self.settings.app_ids.is_empty() {
+            let mut order = if self.settings.app_ids.is_empty() {
                 listed.iter().take(APPS_WITHOUT_SETTINGS).map(|app| app.id.clone()).collect()
             } else {
                 self.settings.app_ids.clone()
+            };
+            // A folder first created under the old logic was only appended
+            // visually; add those missing tokens before taking the reorder preview.
+            for shown in self.home.visible_tile_ids().filter(|id| id.starts_with("folder:")) {
+                if !order.iter().any(|id| id == shown) {
+                    order.push(shown.to_owned());
+                }
             }
+            order
         }, |draft| draft.original.clone());
         let currently_shown = self.home_order_preview.as_ref().map_or(original.as_slice(), |draft| &draft.proposed);
         let Some(proposed) = preview_app_order(currently_shown, &visible, &id, by) else { return };
@@ -785,6 +803,14 @@ impl App {
                 }
             }),
             Action::FolderOut(id) => self.edit_settings(|c| strip_from_folders(c, &id)),
+            Action::RenameFolder(name) => {
+                let config = self.saved.get("config").filter(|value| value.is_object()).unwrap_or(&self.saved);
+                let mut screen = settings_screen::SettingsScreen::rename_folder(config.clone(), name, ticks());
+                if !self.settings.reduce_motion { screen.skip_enter(); }
+                self.screen = Some(screen);
+                self.raise_curtain(None);
+                self.redraw = true;
+            }
             Action::Uninstall(id) => {
                 note!("uninstall {}", id);
                 root::uninstall(&id.clone(), move |gone| {
@@ -895,6 +921,12 @@ impl App {
         match outcome {
             settings_screen::Outcome::Stay => {}
             settings_screen::Outcome::Close => self.close_settings(),
+            settings_screen::Outcome::RenamedFolder(old, new) => {
+                if old != new {
+                    self.edit_settings(|config| { settings::rename_folder(config, &old, &new); });
+                }
+                self.close_settings();
+            }
             settings_screen::Outcome::Setting(name, value) => self.settings_changed(vec![(name, value)]),
             settings_screen::Outcome::Settings(changes) => self.settings_changed(changes),
             settings_screen::Outcome::Restore => self.restore_settings(),
@@ -2646,6 +2678,17 @@ fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_order_moves_a_folder_like_a_tile_and_cleans_its_slot_when_emptied() {
+        let keys: Vec<String> = ["a", "b", "folder:Tools", "c"].map(str::to_owned).to_vec();
+        let visible: HashSet<String> = keys.iter().cloned().collect();
+        assert_eq!(preview_app_order(&keys, &visible, "folder:Tools", -2).unwrap(), ["folder:Tools", "a", "b", "c"]);
+        let mut saved = json!({"appIds":keys,"folders":[{"name":"Tools","appIds":["x"]}]});
+        strip_from_folders(saved.as_object_mut().unwrap(), "x");
+        assert_eq!(saved["folders"], json!([]));
+        assert_eq!(saved["appIds"], json!(["a","b","c"]));
+    }
 
     #[test]
     fn input_shortcut_opens_only_an_explicit_single_available_source() {

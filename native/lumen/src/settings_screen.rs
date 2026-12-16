@@ -87,6 +87,8 @@ const KEY_H: f32 = 64.0;
 const KEY_GAP: f32 = 10.0;
 const KEY_ROWS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm./-"];
 const KEY_ACTIONS: [&str; 4] = ["ABC", "Delete", "Clear", "Save"];
+const FOLDER_KEYS: [&str; 5] = ["ABC", "Space", "Delete", "Clear", "Done"];
+const FOLDER_NAME_ENTRY: &str = "folder-name";
 const HINT_SELECT: &str = "OK adds or removes an item · Select Reorder to move items · Back returns";
 const HINT_REORDER: &str = "OK picks up or drops an item · Select Done to finish";
 const HINT_HOLDING: &str = "Arrows move it · OK puts it down · Back cancels";
@@ -124,6 +126,7 @@ const KEY_FOCUS: Style = Style { ink: FOCUS_INK, ..KEY_TEXT };
 pub enum Outcome {
     Stay,
     Close,
+    RenamedFolder(String, String),
     Setting(String, Value),
     Settings(Vec<(String, Value)>),
     Toast(String, bool),
@@ -353,6 +356,8 @@ pub struct SettingsScreen {
     wp_changed_at: u32,
     wp_index: usize,
     typed: String,
+    folder_name: Option<String>,
+    folder_error: Option<&'static str>,
     caps: bool,
     key_at: (usize, usize),
     live: Shared,
@@ -607,6 +612,8 @@ impl SettingsScreen {
             wp_changed_at: now,
             wp_index: 0,
             typed: String::new(),
+            folder_name: None,
+            folder_error: None,
             caps: false,
             key_at: (1, 0),
             live: Shared::default(),
@@ -640,12 +647,28 @@ impl SettingsScreen {
         }
     }
 
+    pub(crate) fn rename_folder(config: Value, name: String, now: u32) -> Self {
+        let mut screen = Self::new(config, Vec::new(), now);
+        screen.stack[0].page = Page::Text(FOLDER_NAME_ENTRY);
+        screen.typed = name.clone();
+        screen.folder_name = Some(name);
+        screen.lifts = vec![Lift { index: screen.focus_code(), anim: Anim::still(1.0) }];
+        screen
+    }
+
+    fn keyboard_actions(&self) -> &'static [&'static str] {
+        if self.folder_name.is_some() { &FOLDER_KEYS } else { &KEY_ACTIONS }
+    }
+
     fn start(&mut self, d: &Draw) {
         if self.started {
             return;
         }
         self.started = true;
         self.app_dir = d.app_dir.clone();
+        if self.folder_name.is_some() {
+            return;
+        }
         self.cities = cities_in(&std::fs::read_to_string(format!("{}/assets/cities.tsv", d.app_dir)).unwrap_or_default());
         self.pictures = std::fs::read_to_string(format!("{}/assets/wallpapers.tsv", d.app_dir))
             .unwrap_or_default()
@@ -1235,7 +1258,16 @@ impl SettingsScreen {
             h.index = dest;
         }
         self.grid_index = dest;
-        self.changed(vec![(Self::order_key(tab).into(), json!(opts::moved(&keys, from, dest)))])
+        let moved = opts::moved(&keys, from, dest);
+        let order = if tab == Tab::Apps {
+            // Settings only shows apps. Reorder those slots without
+            // removing or displacing the folder tiles positioned on Home.
+            let mut next = moved.into_iter();
+            self.strings("appIds").unwrap_or_default().into_iter().map(|id| {
+                if keys.contains(&id) { next.next().unwrap_or(id) } else { id }
+            }).collect()
+        } else { moved };
+        self.changed(vec![(Self::order_key(tab).into(), json!(order))])
     }
 
     fn activate_grid(&mut self, tab: Tab) -> Outcome {
@@ -1252,7 +1284,12 @@ impl SettingsScreen {
         if self.held.take().is_some() {
             return Outcome::Stay;
         }
-        self.held = Some(Held { index: self.grid_index, original: shown.iter().map(|i| i.key.clone()).collect() });
+        let original = if tab == Tab::Apps {
+            self.strings("appIds").unwrap_or_default()
+        } else {
+            shown.iter().map(|i| i.key.clone()).collect()
+        };
+        self.held = Some(Held { index: self.grid_index, original });
         Outcome::Stay
     }
 
@@ -1527,7 +1564,7 @@ impl SettingsScreen {
                 c.to_string()
             }
         } else {
-            (if col == 0 && self.caps { "abc" } else { KEY_ACTIONS[col] }).to_string()
+            (if col == 0 && self.caps { "abc" } else { self.keyboard_actions()[col] }).to_string()
         }
     }
 
@@ -1536,26 +1573,39 @@ impl SettingsScreen {
         if key == Key::Ok {
             self.press_button(SettingButton::Keyboard(id, row, col), now);
         }
-        let width = |row: usize| if row < KEY_ROWS.len() { KEY_ROWS[row].len() } else { KEY_ACTIONS.len() };
+        let action_keys = self.keyboard_actions();
+        let width = |row: usize| if row < KEY_ROWS.len() { KEY_ROWS[row].len() } else { action_keys.len() };
+        if self.folder_name.is_some() && matches!(key, Key::Digit(_) | Key::Ok) {
+            self.folder_error = None;
+        }
+        let can_add = self.folder_name.is_none() || self.typed.chars().count() < 24;
         let across = |col: usize, from: usize, to: usize| ((col as f32 + 0.5) * width(to) as f32 / width(from) as f32) as usize;
         match key {
             Key::Left if col > 0 => self.key_at.1 -= 1,
             Key::Right if col + 1 < width(row) => self.key_at.1 += 1,
             Key::Up if row > 0 => self.key_at = (row - 1, across(col, row, row - 1).min(width(row - 1) - 1)),
             Key::Down if row < KEY_ROWS.len() => self.key_at = (row + 1, across(col, row, row + 1).min(width(row + 1) - 1)),
-            Key::Digit(n) => self.typed.push_str(&n.to_string()),
+            Key::Digit(n) if can_add => self.typed.push_str(&n.to_string()),
             Key::Ok if row < KEY_ROWS.len() => {
-                let typed = self.key_label(row, col);
-                self.typed.push_str(&typed);
-            }
-            Key::Ok => match col {
-                0 => self.caps = !self.caps,
-                1 => {
-                    self.typed.pop();
+                if can_add {
+                    let typed = self.key_label(row, col);
+                    self.typed.push_str(&typed);
                 }
-                2 => self.typed.clear(),
+            }
+            Key::Ok => match action_keys[col] {
+                "ABC" => self.caps = !self.caps,
+                "Space" => { if can_add { self.typed.push(' '); } }
+                "Delete" => { self.typed.pop(); }
+                "Clear" => self.typed.clear(),
                 _ => {
                     let value = self.typed.trim().to_string();
+                    if let Some(old) = self.folder_name.as_ref() {
+                        if let Some(reason) = crate::settings::folder_name_error(&self.config, old, &value) {
+                            self.folder_error = Some(reason);
+                            return Outcome::Stay;
+                        }
+                        return Outcome::RenamedFolder(old.clone(), value);
+                    }
                     if let Ok(mut live) = self.live.lock() {
                         if id == "immich-url" {
                             live.immich.url = value;
@@ -1953,13 +2003,18 @@ impl SettingsScreen {
     }
 
     fn draw_text_page(&mut self, d: &mut Draw, id: &'static str, dx: f32, alpha: f32, now: u32) {
-        let all = self.options();
-        let Some(o) = all.iter().find(|o| o.id == id).cloned() else { return };
-        let placeholder = match &o.kind {
-            Kind::Text { placeholder, .. } => *placeholder,
-            _ => "",
+        let placeholder = if id == FOLDER_NAME_ENTRY {
+            self.draw_side(d, "Rename Folder", "M3.5 7.5q0-2 2-2h4l2 2.5h7q2 0 2 2v7q0 2-2 2h-13q-2 0-2-2z", "Change how this folder is named on Home and in Move to…", dx, alpha);
+            "Folder name"
+        } else {
+            let all = self.options();
+            let Some(o) = all.iter().find(|o| o.id == id).cloned() else { return };
+            self.draw_side(d, &o.label, group_named(o.group).1, &o.description, dx, alpha);
+            match &o.kind {
+                Kind::Text { placeholder, .. } => *placeholder,
+                _ => "",
+            }
         };
-        self.draw_side(d, &o.label, group_named(o.group).1, &o.description, dx, alpha);
         let (x, y) = (ROW_X + dx, VIEW_TOP + TRACK_TOP);
         let plate = Self::row_plate(d, true);
         Self::plate(d, plate, x, y, ROW_W, ROW_H, 1.0, alpha);
@@ -1976,8 +2031,11 @@ impl SettingsScreen {
             let caret = Self::shape(d, "set:caret", 3.0, 38.0, 1.5, 0.0, ShapeLook { fill: [0.067, 0.067, 0.067, 1.0], rim: 0.0, shadow: None });
             d.picture(caret, caret_x, y + (ROW_H - 38.0) / 2.0, 3.0, 38.0, alpha);
         }
-        self.write(d, "Arrows and OK type · Save keeps it · Back cancels", &DESCRIPTION, VIEW_X + 84.0 + dx, baseline(VIEW_TOP + 110.0, 26.0 * 1.2, 26.0), 0.55 * alpha);
-        let mut keys: Vec<_> = KEY_ROWS.iter().map(|row| row.len()).chain([KEY_ACTIONS.len()])
+        let hint = if id == FOLDER_NAME_ENTRY { "Arrows and OK type · Done saves · Back cancels" }
+            else { "Arrows and OK type · Save keeps it · Back cancels" };
+        self.write(d, self.folder_error.unwrap_or(hint), &DESCRIPTION, VIEW_X + 84.0 + dx,
+            baseline(VIEW_TOP + 110.0, 26.0 * 1.2, 26.0), if self.folder_error.is_some() { alpha } else { 0.55 * alpha });
+        let mut keys: Vec<_> = KEY_ROWS.iter().map(|row| row.len()).chain([self.keyboard_actions().len()])
             .enumerate().flat_map(|(r, width)| (0..width).map(move |c| (r, c))).collect();
         keys.sort_by_key(|key| *key == self.key_at);
         for key in keys {
@@ -1991,7 +2049,8 @@ impl SettingsScreen {
         }
         let width = KEY_ROWS[0].len() as f32 * (KEY_W + KEY_GAP) - KEY_GAP;
         let left = ROW_X + (ROW_W - width) / 2.0 + dx;
-        let kw = if r < KEY_ROWS.len() { KEY_W } else { (width - 3.0 * KEY_GAP) / 4.0 };
+        let actions = self.keyboard_actions().len() as f32;
+        let kw = if r < KEY_ROWS.len() { KEY_W } else { (width - (actions - 1.0) * KEY_GAP) / actions };
         let (kx, ky) = (left + c as f32 * (kw + KEY_GAP), VIEW_TOP + 170.0 + r as f32 * (KEY_H + KEY_GAP));
         let focused = !interactive || (r, c) == self.key_at;
         let lift = if interactive { self.lift_of(r * 100 + c, now) } else { 1.0 };
@@ -2444,6 +2503,25 @@ mod tests {
     }
 
     #[test]
+    fn standalone_folder_keyboard_supports_spaces_and_validates_before_saving() {
+        let config = json!({"folders":[{"name":"Tools","appIds":["a"]}]});
+        let mut screen = SettingsScreen::rename_folder(config, "Tools".into(), 0);
+        assert_eq!(screen.page(), Page::Text(FOLDER_NAME_ENTRY));
+        assert_eq!(screen.typed, "Tools");
+        screen.key_at = (KEY_ROWS.len(), 1);
+        assert_eq!(screen.react(Key::Ok, 100), Outcome::Stay);
+        assert_eq!(screen.typed, "Tools ");
+        screen.key_at = (2, 0);
+        screen.react(Key::Ok, 140);
+        screen.key_at = (KEY_ROWS.len(), 4);
+        assert_eq!(screen.react(Key::Ok, 220), Outcome::RenamedFolder("Tools".into(), "Tools a".into()));
+        screen.typed = " Games ".into();
+        assert_eq!(screen.react(Key::Ok, 320), Outcome::Stay);
+        assert!(screen.folder_error.is_some());
+        assert_eq!(screen.react(Key::Back, 340), Outcome::Close);
+    }
+
+    #[test]
     fn keyboards_press_only_the_activated_key_and_save_leaves_without_delay() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
         screen.push(Page::Group(Group::Photos), 0, 1);
@@ -2666,6 +2744,20 @@ mod tests {
             assert!((screen.lift_of(1, 560) - old).abs() < 1e-6);
             assert!((screen.lift_of(0, 560) - new).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn settings_app_reorder_and_cancel_keep_the_home_folder_slot() {
+        let apps = ["a", "b"].into_iter().map(|id| App {
+            id: id.into(), title: id.into(), icon: Icon::Missing, color: None,
+        }).collect();
+        let mut screen = SettingsScreen::new(json!({"appIds":["a","folder:Tools","b"]}), apps, 0);
+        screen.push(Page::Grid(Tab::Apps), 0, 0);
+        screen.set_mode(Tab::Apps, true);
+        screen.grid_index = 0;
+        assert_eq!(screen.activate_grid(Tab::Apps), Outcome::Stay);
+        assert_eq!(screen.move_held(Tab::Apps, 1), Outcome::Setting("appIds".into(), json!(["b","folder:Tools","a"])));
+        assert_eq!(screen.react(Key::Back, 100), Outcome::Setting("appIds".into(), json!(["a","folder:Tools","b"])));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Glass, GlassScene, 
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::livetv::{self, Programme};
-use crate::settings::Forecast;
+use crate::settings::{Forecast, FOLDER_PRESETS};
 use crate::text::Shadow;
 use crate::weather::{self, Weather};
 use serde_json::{json, Value};
@@ -62,7 +62,6 @@ const SHADOW_GRID: [f32; 3] = [26.0, 40.0, 0.46];
 const VEIL_TINT: f32 = 0.26;
 const WALLPAPER_FADE_MS: f32 = 450.0;
 const TILE_WITHOUT_COLOUR: [f32; 3] = [0.16, 0.17, 0.22];
-const FOLDER_COLOUR: [f32; 3] = [0.231, 0.259, 0.337];
 const INK_ON_PHOTO: [f32; 3] = [0.933, 0.933, 0.933];
 const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 const TIME_LEFT: f32 = ROWS_EDGE - 6.0;
@@ -112,7 +111,6 @@ const FOLDER_COLUMNS: usize = 3;
 const FOLDER_ROW_STEP: f32 = 176.0;
 const FOLDER_HEADER_H: f32 = 96.0;
 const FOLDER_ROWS_IN_VIEW: usize = ((DESIGN_H - FOLDER_PANEL_TOP - FOLDER_HEADER_H - 24.0) / FOLDER_ROW_STEP) as usize;
-const FOLDER_PRESETS: [&str; 3] = ["Games", "Tools", "Media"];
 pub const DOCK_DROP_MS: f32 = 350.0;
 pub const HOLD_MS: u32 = 600;
 pub const GUIDE_TILE: &str = "livetv:guide";
@@ -212,6 +210,7 @@ pub enum Action {
     Remove(String),
     Uninstall(String),
     FolderAdd(String, String),
+    RenameFolder(String),
     FolderOut(String),
     Guide,
     Channel(String),
@@ -247,6 +246,7 @@ pub enum Zone {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuItem {
     Edit,
+    Rename,
     Uninstall,
     Remove,
     AddToFolder,
@@ -757,6 +757,7 @@ pub struct Home {
     moving: Option<String>,
     reorder_visual: Option<ReorderVisual>,
     menu: Menu,
+    pub(crate) folder_targets: [String; FOLDER_PRESETS.len()],
     tile_press: Option<TilePress>,
     menu_backdrop: BackdropCapture,
     folder_backdrop: BackdropCapture,
@@ -1030,8 +1031,13 @@ fn scaled_into(dst: &mut [u8], dst_w: usize, (x0, y0, w, h): (usize, usize, usiz
             let s = &src.rgba[(sy * src.w as usize + sx) * 4..][..4];
             let d = &mut dst[((y0 + y) * dst_w + x0 + x) * 4..][..4];
             let a = s[3] as f32 / 255.0 * cover_a;
-            for c in 0..3 {
-                d[c] = (s[c] as f32 * a + d[c] as f32 * (1.0 - a)) as u8;
+            let behind = d[3] as f32 / 255.0 * (1.0 - a);
+            let merged = a + behind;
+            if merged > 0.0 {
+                for c in 0..3 {
+                    d[c] = ((s[c] as f32 * a + d[c] as f32 * behind) / merged).round() as u8;
+                }
+                d[3] = (255.0 * merged).round() as u8;
             }
         }
     }
@@ -1054,7 +1060,7 @@ fn glyph_picture(path: &str) -> Decoded {
 
 fn folder_picture(inside: &[Shown]) -> Decoded {
     let (w, h) = (TILE_W as usize, TILE_H as usize);
-    let mut rgba: Vec<u8> = std::iter::repeat([59u8, 66, 86, 255]).take(w * h).flatten().collect();
+    let mut rgba = vec![0; w * h * 4];
     let (left, top, area_w, area_h) = (0.12 * TILE_W, 0.14 * TILE_H, 0.76 * TILE_W, 0.72 * TILE_H);
     let (mini_w, mini_h) = (0.47 * area_w, 0.47 * area_h);
     for (at, app) in inside.iter().take(4).enumerate() {
@@ -1092,6 +1098,7 @@ impl Home {
             moving: None,
             reorder_visual: None,
             menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, opened_at: None },
+            folder_targets: FOLDER_PRESETS.map(str::to_owned),
             tile_press: None,
             menu_backdrop: BackdropCapture::default(),
             folder_backdrop: BackdropCapture::default(),
@@ -1343,7 +1350,7 @@ impl Home {
         self.pointer_areas.clear();
         self.cols = cols;
         self.bar_count = bar_count;
-        self.tiles = apps.into_iter().map(|app| Tile { gradient: None, bg: app.color.or_else(|| app.inside.is_some().then_some(FOLDER_COLOUR)), app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        self.tiles = apps.into_iter().map(|app| Tile { gradient: None, bg: app.color, app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         let kept = focused_id.and_then(|id| self.tiles.iter().position(|tile| tile.app.id == id));
         let near = || {
             let (row, col) = old_place;
@@ -1383,7 +1390,10 @@ impl Home {
     }
 
     fn lower(&self) -> bool {
-        self.engaged && matches!(self.zone, Zone::Rows | Zone::Menu) && (self.place_of(self.focus).0 > 0 || self.in_live) && !(self.zone == Zone::Menu && self.menu.from_folder)
+        // A folder and its child's context menu are layers over the same
+        // grid location; neither changes the root viewport's scroll target.
+        self.engaged && matches!(self.zone, Zone::Rows | Zone::Menu | Zone::Folder)
+            && (self.place_of(self.focus).0 > 0 || self.in_live)
     }
 
     pub fn live_preview_box(&self) -> Option<(String, [f32; 4])> {
@@ -1695,7 +1705,7 @@ impl Home {
             Zone::Folder => self.folder.as_ref().and_then(|(_, inside)| inside.get(self.folder_index))
                 .map(|tile| (true, tile.app.id.clone())),
             Zone::Rows if self.moving.is_none() && !self.in_live => self.tiles.get(self.focus)
-                .filter(|tile| tile.app.inside.is_none()).map(|tile| (false, tile.app.id.clone())),
+                .map(|tile| (false, tile.app.id.clone())),
             _ => None,
         }
     }
@@ -1769,6 +1779,11 @@ impl Home {
     }
 
     fn current_menu(&self) -> Vec<MenuItem> {
+        if !self.menu.from_folder && self.menu_app().is_some_and(|id| self.tiles.iter()
+            .any(|tile| tile.app.id == id && tile.app.inside.is_some()))
+        {
+            return vec![MenuItem::Edit, MenuItem::Rename];
+        }
         let can_uninstall = self.menu_app().is_some_and(crate::root::can_uninstall);
         menu_items(self.menu.from_folder, self.menu.folders, can_uninstall)
     }
@@ -1779,6 +1794,10 @@ impl Home {
 
     pub(crate) fn reordering(&self) -> bool {
         self.moving.is_some()
+    }
+
+    pub(crate) fn visible_tile_ids(&self) -> impl Iterator<Item = &str> {
+        self.tiles.iter().map(|tile| tile.app.id.as_str())
     }
 
     pub(crate) fn cancel_reorder(&mut self) {
@@ -2087,6 +2106,14 @@ impl Home {
                     self.menu.confirm = true;
                     return None;
                 }
+                if pick == MenuItem::Rename {
+                    let name = self.menu.pointer_app.as_deref().and_then(|id| self.tiles.iter()
+                        .find(|tile| tile.app.id == id)).map(|tile| tile.app.title.clone());
+                    self.menu.pointer_app = None;
+                    self.tile_press = None;
+                    self.zone = Zone::Rows;
+                    return name.map(Action::RenameFolder);
+                }
                 let id = self.moving.take().or_else(|| self.menu.pointer_app.take())?;
                 self.zone = Zone::Rows;
                 self.tile_press = None;
@@ -2098,7 +2125,7 @@ impl Home {
                 return Some(match pick {
                     MenuItem::Uninstall => Action::Uninstall(id),
                     MenuItem::Remove => Action::Remove(id),
-                    MenuItem::Into(at) => Action::FolderAdd(id, FOLDER_PRESETS[at].to_string()),
+                    MenuItem::Into(at) => Action::FolderAdd(id, self.folder_targets[at].clone()),
                     _ => return None,
                 });
             }
@@ -2342,7 +2369,7 @@ impl Home {
             return None;
         }
         match target.region {
-            PointerRegion::Tile(at) => self.tiles.get(at).filter(|tile| tile.app.inside.is_none()).map(|tile| tile.app.id.as_str()),
+            PointerRegion::Tile(at) => self.tiles.get(at).map(|tile| tile.app.id.as_str()),
             PointerRegion::Folder(at) => self.folder.as_ref()?.1.get(at).map(|tile| tile.app.id.as_str()),
             _ => None,
         }
@@ -2587,14 +2614,15 @@ impl Home {
         json!({"screen": "home", "controls": false, "resting": !self.engaged, "focused": focused})
     }
 
-    fn menu_label(&self, item: MenuItem) -> &'static str {
+    fn menu_label(&self, item: MenuItem) -> &str {
         match item {
             MenuItem::Uninstall if self.menu.confirm => "Press OK again to uninstall",
             MenuItem::Uninstall => "Delete App",
             MenuItem::Edit => "Edit Home Screen",
+            MenuItem::Rename => "Rename Folder",
             MenuItem::Remove => "Remove from Home Screen",
             MenuItem::AddToFolder => "Move to…",
-            MenuItem::Into(at) => FOLDER_PRESETS[at],
+            MenuItem::Into(at) => &self.folder_targets[at],
             MenuItem::TakeOut => "Take out of Folder",
         }
     }
@@ -2675,7 +2703,7 @@ impl Home {
         }
         p.set3(c"u_shadow", shadow);
         p.set1(c"u_focus", focus);
-        p.set1(c"u_wide", if tile.app.inside.is_some() || tile.app.id.starts_with(CHANNEL_PREFIX) { 1.0 } else { 0.0 });
+        p.set1(c"u_wide", if tile.app.inside.is_some() { 2.0 } else if tile.app.id.starts_with(CHANNEL_PREFIX) { 1.0 } else { 0.0 });
         p.set4(c"u_tilt", 0.0, 0.0, 0.0, 0.0);
         // Shared by the Home grid, Dock, folder tiles and Live TV tiles.
         p.set1(c"u_reflect", 1.0);
@@ -3203,7 +3231,7 @@ impl Home {
         }
         // The tallest possible page determines the safe top once: the
         // panel never flips sides or jumps when Move to… is opened.
-        let pages = if self.menu.from_folder { items.len() } else { FOLDER_PRESETS.len() + 1 };
+        let pages = if self.menu.from_folder || items.contains(&MenuItem::Rename) { items.len() } else { FOLDER_PRESETS.len() + 1 };
         let (left, top) = menu_place(self.menu.anchor, pages);
         let h = menu_height(items.len());
         let elapsed = self.menu.opened_at.map_or(200, |at| now.wrapping_sub(at));
@@ -3256,8 +3284,10 @@ impl Home {
                 let icon = d.glyph(MENU_NEXT, 24, 1.8);
                 d.inked_picture(icon, x + w - 31.0, cy - 12.0, 24.0, 24.0, ink);
             }
-            if let Some(text) = d.text(self.menu_label(*item), style) {
-                text.draw_scaled(d, content + 46.0, cy + 8.0 * press, press, alpha);
+            let label = self.menu_label(*item);
+            if let Some(text) = d.text(label, style) {
+                let ink_scale = press.min((w - 92.0) / text.advance.max(1.0));
+                text.draw_scaled(d, content + 46.0, cy + 8.0 * ink_scale, ink_scale, alpha);
             }
         }
     }
@@ -3858,6 +3888,59 @@ mod tests {
         assert_eq!(home.glass_wallpaper_fade_at(start), Some((old_blur, 0.0)));
         assert_eq!(home.glass_wallpaper_fade_at(half), Some((old_blur, home.wallpaper_fade.at(half))));
         assert_eq!(home.glass_wallpaper_fade_at(start + WALLPAPER_FADE_MS as u32), None);
+    }
+
+    #[test]
+    fn folder_icon_composites_only_mini_tiles_over_a_transparent_canvas() {
+        let folder = folder_picture(&[app("missing-icon")]);
+        let px = |x: usize, y: usize| &folder.rgba[(y * folder.w as usize + x) * 4..][..4];
+        assert_eq!(px(5, 5), &[0, 0, 0, 0]);
+        assert_eq!(px(120, 120), &[0, 0, 0, 0]);
+        assert_eq!(px(70, 42), &[255, 255, 255, 36]);
+        assert_eq!(tile_backdrop(None, 0.0)[3], 0.10, "same tint as a transparent app tile");
+    }
+
+    #[test]
+    fn folder_and_child_menu_do_not_change_the_grid_target_for_either_input() {
+        for pointer in [false, true] {
+            let mut home = Home::new();
+            let mut folder = app("folder:Tools");
+            folder.title = "Tools".into();
+            folder.inside = Some(vec![app("a")]);
+            home.tiles = [app("dock"), app("grid"), folder].into_iter().map(|app| Tile {
+                app, bg: None, gradient: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0)
+            }).collect();
+            home.bar_count = 1;
+            home.cols = 1;
+            home.engaged = true;
+            home.focus = 2;
+            home.settle(0);
+            let shift = home.shift.target();
+            assert!(home.lower());
+            if pointer { home.focus_at_pointer(Some(PointerRegion::Tile(2))); }
+            assert_eq!(home.react(Key::Ok), None);
+            assert_eq!(home.zone, Zone::Folder);
+            assert!(home.lower());
+            assert!(home.hold_focused(300));
+            assert!(home.menu.from_folder);
+            assert!(home.lower());
+            home.react(Key::Back);
+            assert_eq!(home.zone, Zone::Folder);
+            assert!(home.lower());
+            home.react(Key::Back);
+            assert_eq!(home.zone, Zone::Rows);
+            assert!(home.lower());
+            assert_eq!(home.shift.target(), shift);
+            assert_eq!(home.focus, 2);
+            assert!(home.hold_focused(600));
+            assert_eq!(home.current_menu(), [MenuItem::Edit, MenuItem::Rename]);
+            home.react(Key::Down);
+            assert_eq!(home.react(Key::Ok), Some(Action::RenameFolder("Tools".into())));
+            assert!(home.hold_focused(900));
+            assert_eq!(home.react(Key::Ok), None);
+            assert_eq!(home.moving.as_deref(), Some("folder:Tools"));
+            assert_eq!(home.react(Key::Up), Some(Action::Move("folder:Tools".into(), -1)));
+        }
     }
 
     #[test]

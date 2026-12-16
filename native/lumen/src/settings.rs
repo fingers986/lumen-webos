@@ -1,4 +1,6 @@
-use serde_json::Value;
+use serde_json::{json, Map, Value};
+
+pub(crate) const FOLDER_PRESETS: [&str; 3] = ["Games", "Tools", "Media"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ClockFormat {
@@ -58,6 +60,64 @@ pub enum Forecast {
 pub struct Folder {
     pub name: String,
     pub app_ids: Vec<String>,
+}
+
+pub(crate) fn folder_targets(saved: &Value) -> [String; FOLDER_PRESETS.len()] {
+    let targets = saved["folderTargets"].as_array();
+    let mut names = std::array::from_fn(|i| targets.and_then(|t| t.get(i)).and_then(Value::as_str)
+        .filter(|n| !n.trim().is_empty()).unwrap_or(FOLDER_PRESETS[i]).to_owned());
+    // Match any older user-created names to an unused slot so they stay
+    // selectable after an upgrade without creating duplicate destinations.
+    if let Some(folders) = saved["folders"].as_array() {
+        let occupied: Vec<&str> = folders.iter().filter_map(|folder| folder["name"].as_str()).collect();
+        for name in occupied.iter().copied().filter(|n| !n.trim().is_empty()) {
+            if !names.iter().any(|n| n == name) {
+                if let Some(slot) = names.iter_mut().find(|n| !occupied.contains(&n.as_str())) {
+                    *slot = name.to_owned();
+                }
+            }
+        }
+    }
+    names
+}
+
+pub(crate) fn folder_name_error(saved: &Value, old: &str, new: &str) -> Option<&'static str> {
+    if new.is_empty() {
+        return Some("Enter a folder name.");
+    }
+    if new.chars().count() > 24 || new.chars().any(char::is_control) {
+        return Some("Use up to 24 characters.");
+    }
+    let taken = |name: &str| name != old && name.to_lowercase() == new.to_lowercase();
+    if folder_targets(saved).iter().any(|name| taken(name))
+        || saved["folders"].as_array().is_some_and(|all| all.iter()
+            .any(|f| f["name"].as_str().is_some_and(taken)))
+    {
+        return Some("That folder name is already in use.");
+    }
+    None
+}
+
+pub(crate) fn rename_folder(config: &mut Map<String, Value>, old: &str, new: &str) -> bool {
+    let saved = Value::Object(config.clone());
+    if old == new || folder_name_error(&saved, old, new).is_some() {
+        return false;
+    }
+    let Some(folder) = config.get_mut("folders").and_then(Value::as_array_mut)
+        .and_then(|all| all.iter_mut().find(|f| f["name"].as_str() == Some(old))) else { return false };
+    folder["name"] = json!(new);
+    if let Some(order) = config.get_mut("appIds").and_then(Value::as_array_mut) {
+        let old_id = format!("folder:{old}");
+        for id in order.iter_mut().filter(|id| id.as_str() == Some(&old_id)) {
+            *id = json!(format!("folder:{new}"));
+        }
+    }
+    let mut targets = folder_targets(&saved);
+    if let Some(slot) = targets.iter_mut().find(|name| name.as_str() == old) {
+        *slot = new.to_owned();
+        config.insert("folderTargets".into(), json!(targets));
+    }
+    true
 }
 
 pub(crate) fn home_dock_after_idle(saved: &Value) -> bool {
@@ -198,6 +258,19 @@ mod tests {
         assert_eq!(saved.clock_format, ClockFormat::TwentyFour);
         assert!(!saved.new_wallpaper_on_launch);
         assert_eq!(saved.wallpaper_picks, ["cloud:x"]);
+    }
+
+    #[test]
+    fn a_folder_rename_keeps_contents_and_reuses_the_same_move_to_slot() {
+        let mut saved = json!({"folders":[{"name":"Tools","appIds":["a","b"]}],"appIds":["c","folder:Tools","a","b"]});
+        assert!(!rename_folder(saved.as_object_mut().unwrap(), "Tools", "games"));
+        assert!(!rename_folder(saved.as_object_mut().unwrap(), "Tools", ""));
+        assert!(rename_folder(saved.as_object_mut().unwrap(), "Tools", "TV Tools"));
+        assert_eq!(saved["folders"][0], json!({"name":"TV Tools","appIds":["a","b"]}));
+        assert_eq!(saved["appIds"], json!(["c","folder:TV Tools","a","b"]));
+        assert_eq!(folder_targets(&saved), ["Games", "TV Tools", "Media"]);
+        assert!(rename_folder(saved.as_object_mut().unwrap(), "TV Tools", "Apps"));
+        assert_eq!(folder_targets(&saved), ["Games", "Apps", "Media"]);
     }
 
     #[test]

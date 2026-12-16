@@ -358,7 +358,10 @@ void main() {
   }
   if (u_wide > 0.5) {
     vec4 icon = texture2D(u_icon, p / u_box.zw + 0.5);
-    face = vec4(icon.rgb, 1.0);
+    // Wide channel art remains opaque. A folder uses the same wide
+    // coordinates, but its mini-tile atlas has a transparent background.
+    face = u_wide > 1.5 ? vec4(icon.rgb * icon.a, icon.a) + face * (1.0 - icon.a)
+                        : vec4(icon.rgb, 1.0);
   } else if (abs(p.x) < hs.y) {
     vec4 icon = texture2D(u_icon, p / u_box.w + 0.5);
     face = vec4(icon.rgb * icon.a, icon.a) + face * (1.0 - icon.a);
