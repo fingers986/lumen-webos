@@ -47,8 +47,6 @@ const BAR_REPAINT_END: f32 = PLATE_MARGIN + 320.0;
 const GRID_DROP: f32 = 40.0;
 const LIFT_APP: f32 = 1.20;
 const LIFT_SECONDARY: f32 = 1.14;
-const LIFT_MOVING: f32 = 1.06;
-const MOVING_RISE: f32 = 10.0;
 const REORDER_IN_MS: u32 = 150;
 const REORDER_OUT_MS: u32 = 170;
 const WOBBLE_PERIOD_MS: u32 = 520;
@@ -667,14 +665,11 @@ impl ReorderVisual {
         }
         let t = Self::smooth(elapsed as f32 / REORDER_IN_MS as f32);
         let mix = self.from_mix + (1.0 - self.from_mix) * t;
-        // Finish shrinking before starting the sinusoidal sway.
-        let angle = if elapsed < REORDER_IN_MS {
-            self.from_angle * (1.0 - t)
-        } else {
-            let age = elapsed - REORDER_IN_MS;
-            let phase = (age % WOBBLE_PERIOD_MS) as f32 / WOBBLE_PERIOD_MS as f32 * std::f32::consts::TAU;
-            1.5_f32.to_radians() * Self::smooth(age as f32 / WOBBLE_RAMP_MS as f32) * phase.sin()
-        };
+        // Start swaying immediately, ramping the angle without moving or
+        // resizing the already focused tile.
+        let phase = (elapsed % WOBBLE_PERIOD_MS) as f32 / WOBBLE_PERIOD_MS as f32 * std::f32::consts::TAU;
+        let angle = self.from_angle * (1.0 - t)
+            + 1.5_f32.to_radians() * Self::smooth(elapsed as f32 / WOBBLE_RAMP_MS as f32) * phase.sin();
         (mix, angle)
     }
 
@@ -2854,11 +2849,8 @@ impl Home {
         let f = self.tile_focus(at, now);
         let left = tile_left(col) + self.pull_x(row, now);
         let top = row_top(row) + self.row_offset(row, now);
-        let (carry, _) = self.reorder_pose(&self.tiles[at].app.id, now);
-        let normal_scale = 1.0 + (LIFT_APP - 1.0) * f;
-        let scale = normal_scale + (LIFT_MOVING - normal_scale) * carry;
-        let rise = MOVING_RISE * carry;
-        let frame = centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0 - rise), (TILE_W * scale, TILE_H * scale));
+        let scale = 1.0 + (LIFT_APP - 1.0) * f;
+        let frame = centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0), (TILE_W * scale, TILE_H * scale));
         let (x, y, w, h) = self.tiles[at].motion.shape(frame, now);
         (x, y, w, h, f.clamp(0.0, 1.0))
     }
@@ -4392,33 +4384,33 @@ mod tests {
         let start = grid.tile_box(6, 20);
         assert!((start.3 - TILE_H * LIFT_APP).abs() < 0.001);
         let halfway = grid.tile_box(6, 20 + REORDER_IN_MS / 2);
-        assert!(halfway.3 < start.3 && halfway.3 > TILE_H * LIFT_MOVING);
-        let dropped_at = 20 + REORDER_IN_MS + 110;
+        assert_eq!(halfway, start);
+        let dropped_at = 20 + WOBBLE_PERIOD_MS / 4;
         let (x, y, w, h, _) = grid.tile_box(6, dropped_at);
         assert!((x + w / 2.0 - tile_centre(col)).abs() < 0.001);
-        assert!((y + h / 2.0 - (base_y - MOVING_RISE)).abs() < 0.001);
-        assert!((h - TILE_H * LIFT_MOVING).abs() < 0.001);
+        assert!((y + h / 2.0 - base_y).abs() < 0.001);
+        assert_eq!((x, y, w, h, 1.0), start);
         let angle = grid.reorder_pose(&grid.tiles[6].app.id, dropped_at).1;
         assert!(angle > 0.0);
         assert_eq!(grid.rows_key(Key::Ok), Some(Action::FinishMove(true)));
         grid.update_reorder_visual(dropped_at);
         assert_eq!(grid.tile_box(6, dropped_at), (x, y, w, h, 1.0));
         assert_eq!(grid.reorder_pose(&grid.tiles[6].app.id, dropped_at).1, angle);
-        assert!(grid.tile_box(6, dropped_at + REORDER_OUT_MS / 2).3 > h);
-        assert!((grid.tile_box(6, dropped_at + REORDER_OUT_MS).3 - start.3).abs() < 0.001);
+        assert_eq!(grid.tile_box(6, dropped_at + REORDER_OUT_MS / 2), start);
+        assert_eq!(grid.tile_box(6, dropped_at + REORDER_OUT_MS), start);
         assert_eq!(grid.reorder_pose(&grid.tiles[6].app.id, dropped_at + REORDER_OUT_MS), (0.0, 0.0));
     }
 
     #[test]
-    fn reorder_sway_starts_after_shrinking_and_loops_without_restarting() {
+    fn reorder_sway_ramps_immediately_and_loops_without_restarting() {
         let visual = ReorderVisual { id: "app".into(), lifting: true, since: u32::MAX - 30, from_mix: 0.0, from_angle: 0.0 };
         let pose_at = |elapsed| visual.pose(visual.since.wrapping_add(elapsed));
         assert_eq!(pose_at(0), (0.0, 0.0));
-        assert_eq!(pose_at(REORDER_IN_MS), (1.0, 0.0));
-        let elapsed = REORDER_IN_MS + WOBBLE_PERIOD_MS / 4;
+        assert!(pose_at(30).1 > 0.0, "do not wait for the former shrink phase");
+        let elapsed = WOBBLE_PERIOD_MS + WOBBLE_PERIOD_MS / 4;
         assert!((pose_at(elapsed).1 - 1.5_f32.to_radians()).abs() < 0.0001);
         assert_eq!(pose_at(elapsed), pose_at(elapsed + WOBBLE_PERIOD_MS));
-        let boundary = REORDER_IN_MS + WOBBLE_PERIOD_MS;
+        let boundary = WOBBLE_PERIOD_MS;
         assert!(pose_at(boundary - 1).1 < 0.0 && pose_at(boundary + 1).1 > 0.0);
         assert!((pose_at(boundary - 1).1 + pose_at(boundary + 1).1).abs() < 0.0001);
     }
