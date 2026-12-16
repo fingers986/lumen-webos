@@ -887,10 +887,13 @@ fn tile_centre(col: usize) -> f32 {
     tile_left(col) + TILE_W / 2.0
 }
 
-fn dock_shine_span(centre: f32) -> Option<(f32, f32)> {
-    let left = BAR_X + BAR_RADIUS;
-    let right = BAR_X + BAR_W - BAR_RADIUS;
-    // Shorten the two ends evenly instead of pushing the bright point inward.
+fn dock_shine_span(centre: f32, ends: DockEnds) -> Option<(f32, f32)> {
+    let [extend_left, extend_right] = ends.edges();
+    let [radius_left, radius_right] = ends.radii();
+    let left = BAR_X - extend_left + radius_left;
+    let right = BAR_X + BAR_W + extend_right - radius_right;
+    // Use the straight top edge of the actual animated plate. Shorten the
+    // sides evenly so the brightest point stays over the focused tile.
     let half = BAR_SHINE_HALF_WIDTH.min(centre - left).min(right - centre);
     (half > 0.0).then_some((centre - half, 2.0 * half))
 }
@@ -2781,7 +2784,7 @@ impl Home {
             None => self.shine_alpha.at(now),
         };
         if glow > 0.0 {
-            if let Some((x, width)) = dock_shine_span(self.shine_x.at(now)) {
+            if let Some((x, width)) = dock_shine_span(self.shine_x.at(now), ends) {
                 d.p.shine.activate();
                 d.p.shine.set4(c"u_box", x, bar_y, width, 28.0);
                 d.p.shine.set1(c"u_alpha", glow);
@@ -4514,7 +4517,7 @@ mod tests {
     fn dock_shine_stays_centered_on_every_tile_without_spilling_into_the_corners() {
         for col in 0..COLS {
             let centre = tile_centre(col);
-            let (x, width) = dock_shine_span(centre).unwrap();
+            let (x, width) = dock_shine_span(centre, DockEnds::default()).unwrap();
             assert_eq!(x + width / 2.0, centre);
             assert!(x >= BAR_X + BAR_RADIUS);
             assert!(x + width <= BAR_X + BAR_W - BAR_RADIUS);
@@ -4524,7 +4527,28 @@ mod tests {
                 assert_eq!(width, 260.0);
             }
         }
-        assert_eq!(dock_shine_span(BAR_X), None);
+        assert_eq!(dock_shine_span(BAR_X, DockEnds::default()), None);
+    }
+
+    #[test]
+    fn dock_shine_grows_with_each_live_end_without_moving_its_centre() {
+        for (outer, other) in [(0, COLS - 1), (COLS - 1, 0)] {
+            let centre = tile_centre(outer);
+            let mut previous_width = 0.0;
+            for lift in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let ends = if outer == 0 { DockEnds::from_lifts(lift, 0.0) } else { DockEnds::from_lifts(0.0, lift) };
+                let (x, width) = dock_shine_span(centre, ends).unwrap();
+                let [left, _, w, _] = ends.bounds(BAR_TOP);
+                let [r_left, r_right] = ends.radii();
+                assert!((x + width / 2.0 - centre).abs() < 0.001);
+                assert!(x >= left + r_left - 0.001 && x + width <= left + w - r_right + 0.001);
+                assert!(width > previous_width);
+                previous_width = width;
+                assert_eq!(dock_shine_span(tile_centre(other), ends).unwrap().1, 172.0);
+                assert_eq!(dock_shine_span(tile_centre(2), ends).unwrap().1, 260.0);
+            }
+            assert!((previous_width - 206.4).abs() < 0.001);
+        }
     }
 
     #[test]
