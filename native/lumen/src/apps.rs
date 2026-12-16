@@ -24,28 +24,47 @@ impl AppBadges {
         json!({"versions":self.versions,"pending":self.pending}).to_string()
     }
 
+    pub(crate) fn is_snapshot(reply: &Value) -> bool {
+        reply["returnValue"].as_bool() == Some(true)
+            && reply["apps"].as_array().is_some_and(|rows| !rows.is_empty())
+    }
+
+    #[cfg(test)]
     pub fn observe(&mut self, reply: &Value) -> bool {
-        if reply["returnValue"].as_bool() != Some(true) {
-            return false;
-        }
-        let Some(rows) = reply["apps"].as_array().filter(|rows| !rows.is_empty()) else { return false };
+        self.observe_with_installs(reply, &BTreeSet::new())
+    }
+
+    pub(crate) fn observe_with_installs(&mut self, reply: &Value, installs: &BTreeSet<String>) -> bool {
+        if !Self::is_snapshot(reply) { return false; }
+        let rows = reply["apps"].as_array().unwrap();
         let mut versions = BTreeMap::new();
+        let mut incomplete = false;
         for row in rows {
-            let (Some(id), Some(version)) = (row["id"].as_str(), row["version"].as_str()) else { return false };
-            if id.is_empty() || version.is_empty() {
-                return false;
+            let id = row["id"].as_str().filter(|id| !id.is_empty());
+            let version = row["version"].as_str().filter(|v| !v.is_empty());
+            if let (Some(id), Some(version)) = (id, version) {
+                versions.insert(id.to_owned(), version.to_owned());
+            } else {
+                incomplete = true;
             }
-            versions.insert(id.to_owned(), version.to_owned());
         }
-        if self.versions.as_ref() == Some(&versions) {
-            return false;
-        }
+        if versions.is_empty() { return false; }
+        let before = self.pending.clone();
         if let Some(old) = &self.versions {
+            if incomplete {
+                // One malformed app must not block unrelated updates or
+                // turn an incomplete reply into mass uninstalls.
+                for (id, version) in old { versions.entry(id.clone()).or_insert_with(|| version.clone()); }
+            }
             self.pending.retain(|id| versions.contains_key(id));
             self.pending.extend(versions.iter().filter(|(id, version)| old.get(*id) != Some(*version)).map(|(id, _)| id.clone()));
         }
+        // A real install event still counts if remove + re-install happened
+        // between snapshots, even when the version ended at its old value.
+        self.pending.extend(installs.iter().filter(|id| versions.contains_key(*id)).cloned());
+        let changed = self.versions.as_ref() != Some(&versions) || self.pending != before;
         self.versions = Some(versions);
-        true
+        changed
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -54,6 +73,81 @@ impl AppBadges {
 
     pub fn opened(&mut self, id: &str) -> bool {
         self.pending.remove(id)
+    }
+}
+
+/// Both LG SAM subscriptions first send a complete snapshot. Subsequent
+/// listApps changes carry a nested app, but LG's listLaunchPoints sends the
+/// launch point at top level (OSE callers can also send it nested).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AppFeed { Installed, Tiles }
+
+impl AppFeed {
+    fn index(self) -> usize { match self { Self::Installed => 0, Self::Tiles => 1 } }
+
+    fn valid(self, reply: &Value) -> bool {
+        let list = match self { Self::Installed => "apps", Self::Tiles => "launchPoints" };
+        reply["subscribed"].as_bool() == Some(true) && (reply[list].is_array()
+            || matches!(reply["change"].as_str(), Some("added" | "updated" | "removed")))
+    }
+
+    fn added_app(self, reply: &Value) -> Option<&str> {
+        if reply["change"].as_str() != Some("added") || reply["changeReason"].as_str() != Some("appInstalled") { return None; }
+        match self {
+            Self::Installed => reply["app"]["id"].as_str(),
+            Self::Tiles => reply["id"].as_str().or_else(|| reply["launchPoint"]["id"].as_str()),
+        }.filter(|id| !id.is_empty())
+    }
+}
+
+pub(crate) const APP_EVENT_BATCH_MS: u32 = 55;
+const APP_FALLBACK_MS: u32 = 15_000;
+
+/// Event-driven on TV; the timer is only a fallback for a rejected or missing
+/// subscription, or to retry a failed paired snapshot.
+#[derive(Default)]
+pub(crate) struct AppWatch {
+    connected: [bool; 2],
+    due: Option<u32>,
+    attempted: Option<u32>,
+    installs: BTreeSet<String>,
+}
+
+impl AppWatch {
+    fn queue(&mut self, now: u32, after: u32) {
+        if self.due.is_none_or(|when| (when.wrapping_sub(now) as i32) > after as i32) {
+            self.due = Some(now.wrapping_add(after));
+        }
+    }
+
+    pub(crate) fn observe(&mut self, feed: AppFeed, reply: Option<&Value>, now: u32) {
+        let ready = std::mem::replace(&mut self.connected[feed.index()], reply.is_some_and(|reply| feed.valid(reply)));
+        let Some(reply) = reply.filter(|reply| feed.valid(reply)) else { return; };
+        // The installed-app stream owns the badge when it is available.
+        // A later launch-point echo must not re-arm an already opened badge.
+        if matches!(feed, AppFeed::Installed) || !self.connected[AppFeed::Installed.index()] {
+            if let Some(id) = feed.added_app(reply) { self.installs.insert(id.to_owned()); }
+        }
+        if ready || reply["change"].is_string() {
+            self.queue(now, APP_EVENT_BATCH_MS);
+        }
+    }
+
+    pub(crate) fn begin(&mut self, now: u32) -> BTreeSet<String> {
+        self.attempted = Some(now);
+        self.due = None;
+        std::mem::take(&mut self.installs)
+    }
+
+    pub(crate) fn retry(&mut self, installs: BTreeSet<String>, now: u32) {
+        self.installs.extend(installs);
+        self.queue(now, APP_FALLBACK_MS);
+    }
+
+    pub(crate) fn remaining(&self, now: u32) -> Option<u32> {
+        let due = self.due.or_else(|| (!self.connected.iter().all(|on| *on))
+            .then(|| self.attempted.map_or(now, |at| at.wrapping_add(APP_FALLBACK_MS))))?;
+        Some((due.wrapping_sub(now) as i32).max(0) as u32)
     }
 }
 
@@ -491,6 +585,40 @@ mod tests {
 mod app_badge_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn observed_g3_added_events_coalesce_and_healthy_streams_stop_periodic_scans() {
+        let mut watch = AppWatch::default();
+        watch.observe(AppFeed::Installed, Some(&json!({"subscribed":true,"apps":[]})), 0);
+        watch.observe(AppFeed::Tiles, Some(&json!({"subscribed":true,"launchPoints":[]})), 1);
+        assert_eq!(watch.remaining(60_000), None);
+        watch.observe(AppFeed::Tiles, Some(&json!({"subscribed":true,"change":"added","changeReason":"appInstalled","id":"space.nuvio.webos"})), 10);
+        watch.observe(AppFeed::Installed, Some(&json!({"subscribed":true,"change":"added","changeReason":"appInstalled","app":{"id":"space.nuvio.webos","version":"1.0.1"}})), 13);
+        assert_eq!(watch.remaining(64), Some(1));
+        assert_eq!(watch.begin(65).into_iter().collect::<Vec<_>>(), ["space.nuvio.webos"]);
+        watch.observe(AppFeed::Installed, Some(&json!({"subscribed":true,"change":"updated","app":{"id":"space.nuvio.webos","version":"1.0.2"}})), 70);
+        assert_eq!(watch.remaining(125), Some(0), "an event during an in-flight snapshot is not lost");
+        watch.observe(AppFeed::Tiles, None, 130);
+        assert!(watch.begin(130).is_empty());
+        assert_eq!(watch.remaining(131), Some(14_999));
+    }
+
+    #[test]
+    fn updates_compare_versions_and_an_explicit_same_version_reinstall_still_counts() {
+        let sample = |version: &str| json!({"returnValue":true, "apps":[{"id":"nuvio","version":version},{"id":"second","version":"1"}]});
+        let mut badges = AppBadges::default();
+        assert!(badges.observe(&sample("1.0.1")));
+        assert!(!badges.observe(&sample("1.0.1")));
+        assert!(!badges.contains("nuvio"));
+        let install = ["nuvio".into()].into_iter().collect();
+        assert!(badges.observe_with_installs(&sample("1.0.1"), &install));
+        assert!(badges.opened("nuvio"));
+        assert!(!badges.observe(&sample("1.0.1")));
+        assert!(badges.observe(&json!({"returnValue":true,"apps":[{"id":"nuvio","version":"1.0.2"},{"id":"broken"}]})));
+        assert!(badges.contains("nuvio"));
+        assert!(!badges.contains("second"));
+        assert!(badges.snapshot().contains("second"), "don't infer removal from incomplete data");
+    }
 
     #[test]
     fn app_badges_seed_once_and_remember_new_and_replaced_apps_until_opened() {

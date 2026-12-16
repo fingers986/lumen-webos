@@ -84,7 +84,6 @@ const PLAIN_W: i32 = 384;
 const PLAIN_H: i32 = 216;
 const BOOT_WINDOW_MS: u128 = 5000;
 const HOME_DOCK_IDLE_MS: u32 = 30_000;
-const APP_LIST_REFRESH_MS: u32 = 15_000;
 const HOME_TILE_HOLD_MS: u32 = 300;
 const SHOT_SETTLED_MS: u32 = 100_000;
 const FIXED_UNIX_NOW: u64 = 1_795_555_020;
@@ -325,9 +324,9 @@ pub struct App {
     saved: Value,
     known: Vec<apps::Known>,
     launch_points: Value,
-    launch_points_due: Option<u32>,
     launch_points_in_flight: bool,
-    badge_scan_due: Option<u32>,
+    app_watch_started: bool,
+    app_watch: apps::AppWatch,
     launch_points_pending: Option<Value>,
     initial_settings_ready: bool,
     icons_asked_for: HashSet<String>,
@@ -1223,34 +1222,43 @@ impl App {
         self.redraw = true;
     }
 
-    fn refresh_app_badges(&mut self, now: u32) {
-        if self.badge_scan_due.is_some_and(|due| (due.wrapping_sub(now) as i32) > 0) {
-            return;
+    fn watch_app_events(&mut self) {
+        if self.app_watch_started { return; }
+        self.app_watch_started = true;
+        for (feed, uri) in [(apps::AppFeed::Installed, LIST_INSTALLED_APPS), (apps::AppFeed::Tiles, LAUNCH_POINTS)] {
+            bus::subscribe(uri, json!({"subscribe": true}), move |reply| post(move |app| {
+                if let Err(why) = &reply { note!("app change feed {:?}: {}", feed, why); }
+                app.app_watch.observe(feed, reply.as_ref().ok(), ticks());
+            }));
         }
-        self.badge_scan_due = Some(now.wrapping_add(60_000));
-        bus::call(LIST_INSTALLED_APPS, json!({}), 6000, |reply| post(move |app| {
-            if let Ok(reply) = reply {
-                if app.home.app_badges.observe(&reply) {
-                    app.save_app_badges();
-                }
-            }
-        }));
     }
 
     fn refresh_launch_points(&mut self) {
         if self.on_its_own() || !self.initial_settings_ready || self.launch_points_in_flight {
             return;
         }
-        self.refresh_app_badges(ticks());
+        self.watch_app_events();
+        let installs = self.app_watch.begin(ticks());
         self.launch_points_in_flight = true;
-        self.launch_points_due = Some(ticks().wrapping_add(APP_LIST_REFRESH_MS));
-        bus::call(LAUNCH_POINTS, json!({}), 8000, |reply| post(move |app| {
-            app.launch_points_in_flight = false;
-            match reply {
-                Ok(points) => app.launch_points_arrived(points),
-                Err(why) => note!("apps: {}", why),
-            }
-        }));
+        bus::call(LAUNCH_POINTS, json!({}), 8000, |points| {
+            // Read versions after the roster, then hand both to the same UI
+            // job so a new tile can never paint before its matching badge.
+            bus::call(LIST_INSTALLED_APPS, json!({}), 6000, move |versions| post(move |app| {
+                app.launch_points_in_flight = false;
+                let version_ok = versions.as_ref().is_ok_and(apps::AppBadges::is_snapshot);
+                let points_ok = points.as_ref().is_ok_and(|reply| reply["launchPoints"].as_array().is_some_and(|rows| !rows.is_empty()));
+                if version_ok && app.home.app_badges.observe_with_installs(versions.as_ref().unwrap(), &installs) {
+                    app.save_app_badges();
+                }
+                if !version_ok || !points_ok {
+                    app.app_watch.retry(if version_ok { Default::default() } else { installs }, ticks());
+                }
+                match points {
+                    Ok(points) => app.launch_points_arrived(points),
+                    Err(why) => note!("apps: {}", why),
+                }
+            }));
+        });
     }
 
     fn app_order_being_edited(&self) -> bool {
@@ -1271,12 +1279,12 @@ impl App {
             || self.guide.is_some() || self.lab.is_some() || self.panel.is_some() {
             return None;
         }
-        let remaining = self.launch_points_due.map_or(0, |due| due.wrapping_sub(now) as i32);
-        if remaining <= 0 {
+        let remaining = self.app_watch.remaining(now)?;
+        if remaining == 0 {
             self.refresh_launch_points();
             None
         } else {
-            Some(remaining as u32)
+            Some(remaining)
         }
     }
 
@@ -2599,9 +2607,9 @@ fn run() -> i32 {
         saved: Value::Null,
         known: Vec::new(),
         launch_points: Value::Null,
-        launch_points_due: None,
         launch_points_in_flight: false,
-        badge_scan_due: None,
+        app_watch_started: false,
+        app_watch: Default::default(),
         launch_points_pending: None,
         initial_settings_ready: false,
         icons_asked_for: HashSet::new(),
