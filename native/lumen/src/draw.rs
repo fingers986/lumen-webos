@@ -770,19 +770,7 @@ impl Draw {
             .map(|texture| (texture, uv))
     }
 
-    pub(crate) fn soften_context_scene(&self, (scene, uv): GlassScene, filter: &mut [Tex; 2]) -> Option<GlassScene> {
-        // In screen-space pixels, independent of the size of the GL crop or
-        // the wallpaper's very small Liquid blur. Only the context card uses it.
-        let reach = 10.0;
-        self.soften_scene_passes(scene, filter, (reach * uv[0].abs() / DESIGN_W, reach * uv[1].abs() / DESIGN_H), 2)
-            .map(|texture| (texture, uv))
-    }
-
-    fn soften_scene(&self, scene: Tex, filter: &mut [Tex; 2], steps: (f32, f32)) -> Option<Tex> {
-        self.soften_scene_passes(scene, filter, steps, 1)
-    }
-
-    fn soften_scene_passes(&self, scene: Tex, filter: &mut [Tex; 2], (x_step, y_step): (f32, f32), passes: usize) -> Option<Tex> {
+    fn soften_scene(&self, scene: Tex, filter: &mut [Tex; 2], (x_step, y_step): (f32, f32)) -> Option<Tex> {
         if scene.tex == 0 {
             return None;
         }
@@ -799,15 +787,10 @@ impl Draw {
                 return None;
             }
         }
-        // Both passes preserve the crop's UV mapping and restore the main target.
+        // Preserve the capture's UV mapping and restore the main target.
         unsafe { glDisable(GL_BLEND) };
-        for pass in 0..passes {
-            // A second, differently spaced pass avoids showing a row of
-            // duplicate edges when app logos sit directly under menu text.
-            let (from, scale) = if pass == 0 { (scene, 1.0) } else { (filter[1], 0.61) };
-            self.draw_blur_pass(from, &filter[0], (x_step * scale, 0.0), 1.0);
-            self.draw_blur_pass(filter[0], &filter[1], (0.0, y_step * scale), 1.0);
-        }
+        self.draw_blur_pass(scene, &filter[0], (x_step, 0.0), 1.0);
+        self.draw_blur_pass(filter[0], &filter[1], (0.0, y_step), 1.0);
         self.gfx.into_screen();
         unsafe { glEnable(GL_BLEND) };
         Some(filter[1])

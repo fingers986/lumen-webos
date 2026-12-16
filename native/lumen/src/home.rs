@@ -753,14 +753,6 @@ impl BackdropCapture {
         Some(d.soften_panel_scene(scene, &mut self.softened).unwrap_or(scene))
     }
 
-    fn sample_context(&mut self, d: &Draw, [x, y, w, h]: [f32; 4]) -> Option<GlassScene> {
-        // Reserve enough real scene around the refracting edge for the soft
-        // background too; a bright app logo must not remain legible below a row.
-        let uv = d.gfx.capture_screen(&mut self.copied, [x - 32.0, y - 32.0, w + 64.0, h + 64.0])?;
-        let scene = (self.copied, uv);
-        Some(d.soften_context_scene(scene, &mut self.softened).unwrap_or(scene))
-    }
-
     fn clear(&mut self, d: &Draw) {
         d.gfx.free(&mut self.copied);
         for tex in &mut self.softened {
@@ -787,6 +779,10 @@ fn glass_crop([x, y, w, h]: [f32; 4], bending: f32, magnify: f32) -> [f32; 4] {
 
 fn glass_crop_for(d: &Draw, rect: [f32; 4], bend: f32) -> [f32; 4] {
     glass_crop(rect, d.bend() * bend * d.look.side_bend.max(1.0) * crate::draw::GLASS_RIM_MAX_MULTIPLIER, d.magnify())
+}
+
+fn local_glass_crop(d: &Draw, glass: &Glass) -> [f32; 4] {
+    glass_crop_for(d, [glass.x, glass.y, glass.w, glass.h], 1.0)
 }
 
 // A reorder changes the logical slots immediately. This layer retains each
@@ -3504,19 +3500,9 @@ impl Home {
             });
         let gap = if self.menu.from_folder { MENU_GAP_FOLDER } else { MENU_GAP_HOME };
         let [x, y, w, h] = menu_bounce_box(self.menu.anchor, gap, height, scale);
-        let (depth, bend) = (d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
         let panel = Glass { x, y, w, h, radius: 42.0 * scale, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
-        // The same scene soften used by folders lets menu text win over
-        // app logos behind the panel. Keep the shared Liquid shader/finish;
-        // in particular do not override brightness or bend for this menu.
-        let scene = self.menu_backdrop.sample_context(d, glass_crop_for(d, [x, y, w, h], bend));
-        let (fade, veil) = (self.glass_wallpaper_fade_at(now), self.glass_home_veil_at(now));
-        // Same tint and bounded refraction as the Control Center's
-        // submenus over the app grid. Bounded sampling prevents folded
-        // strips even when logos or dock tile edges sit under this card.
-        d.with_grid_control_glass(scene.is_some(), |d| {
-            d.with_home_glass(fade, veil, scene, true, |d| d.glass_bent(&panel, depth, bend));
-        });
+        let scene = self.menu_backdrop.sample(d, local_glass_crop(d, &panel));
+        self.draw_local_glass(d, &panel, scene, now);
         if let Some(motion) = motion {
             let poses = motion.poses(now);
             let old = usize::from(!self.menu.folders);
@@ -3633,10 +3619,7 @@ impl Home {
         let map = |x: f32, y: f32| (now_box.cx + (x - panel.cx) * sx, now_box.cy + (y - panel.cy) * sy);
         let radius = (34.0 + 10.0 * shown.clamp(0.0, 1.0)).min(now_box.h / 2.0);
         let glass = Glass { x: now_box.cx - now_box.w / 2.0, y: now_box.cy - now_box.h / 2.0, w: now_box.w, h: now_box.h, radius, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
-        // Folder tiles may themselves be translucent. Soften the actual
-        // grid under the panel enough that its logos cannot masquerade as
-        // large artwork leaking out of the folder's smaller tiles.
-        let scene = self.folder_backdrop.sample_context(d, glass_crop_for(d, [glass.x, glass.y, glass.w, glass.h], 1.0));
+        let scene = self.folder_backdrop.sample(d, local_glass_crop(d, &glass));
         self.draw_local_glass(d, &glass, scene, now);
         let ink = m.ink(now);
         let ink_scale = (sx + sy) / 2.0;
