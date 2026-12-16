@@ -761,7 +761,11 @@ pub fn privacy(action: &str, then: impl FnOnce(Result<String, String>) + Send + 
 }
 
 pub fn reboot(then: impl FnOnce(Result<String, String>) + Send + 'static) {
-    run(Some("(sleep 1; reboot) >/dev/null 2>&1 &".to_string()), 6000, then);
+    // Let Homebrew request a graceful tvpower reboot and own the fallback.
+    // Do not retry locally: the TV may have started shutting down before replying.
+    bus::call("luna://org.webosbrew.hbchannel.service/reboot", json!({}), 6000, move |reply| {
+        then(reply.map(|_| String::new()));
+    });
 }
 
 pub fn side_app_versions(then: impl FnOnce(Result<Vec<(String, String)>, String>) + Send + 'static) {
