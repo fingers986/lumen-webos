@@ -11,6 +11,7 @@ use crate::look::Look;
 use crate::pointer::Hits;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 const EDGE: f32 = 125.0;
 const ROWS_PREVIEW: [f32; 4] = [DESIGN_W - 64.0 - 448.0, DESIGN_H - 56.0 - 252.0, 448.0, 252.0];
@@ -129,6 +130,7 @@ pub struct Guide {
     wrapped: HashMap<String, (String, String)>,
     pointer_hits: Hits<PointerTarget>,
     pointer_channels: HashMap<usize, String>,
+    pending_watch: Option<Arc<()>>,
     pub preview: Option<bool>,
     pub preview_loading: bool,
 }
@@ -200,9 +202,27 @@ impl Guide {
             wrapped: HashMap::new(),
             pointer_hits: Hits::new(),
             pointer_channels: HashMap::new(),
+            pending_watch: None,
             preview: None,
             preview_loading: false,
         }
+    }
+
+    fn begin_watch(&mut self) -> Option<Arc<()>> {
+        if self.pending_watch.is_some() {
+            return None;
+        }
+        let ticket = Arc::new(());
+        self.pending_watch = Some(ticket.clone());
+        Some(ticket)
+    }
+
+    pub(crate) fn finish_watch(&mut self, ticket: &Arc<()>) -> bool {
+        if !self.pending_watch.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, ticket)) {
+            return false;
+        }
+        self.pending_watch = None;
+        true
     }
 
     pub fn bands(&self, live: &Live) -> Vec<[f32; 4]> {
@@ -1110,10 +1130,12 @@ impl crate::App {
                 c.insert("guideFull".into(), serde_json::json!(full));
             }),
             Outcome::Open(id) => {
-                let over = guide.over_live_tv();
-                self.watch(id);
-                if over {
-                    self.close_guide();
+                if !guide.over_live_tv() {
+                    self.watch(id);
+                } else if let Some(ticket) = self.guide.as_mut().and_then(Guide::begin_watch) {
+                    // Keep this overlay visible until the TV accepts the tune.
+                    // A failing tune leaves the Guide open to show its notice.
+                    self.watch_from_overlay_guide(id, ticket);
                 }
             }
         }
@@ -1134,6 +1156,18 @@ mod tests {
 
     const AT_21_17: u64 = 1_795_555_020;
     const AT_21_00: u64 = 1_795_554_000;
+
+    #[test]
+    fn overlay_guide_accepts_only_one_tune_and_ignores_a_previous_guides_result() {
+        let mut closed = Guide::new(false, true, AT_21_17);
+        let old = closed.begin_watch().unwrap();
+        let mut reopened = Guide::new(false, true, AT_21_17);
+        let current = reopened.begin_watch().unwrap();
+        assert!(reopened.begin_watch().is_none());
+        assert!(!reopened.finish_watch(&old));
+        assert!(reopened.finish_watch(&current));
+        assert!(reopened.begin_watch().is_some());
+    }
 
     fn channel(n: usize) -> Channel {
         Channel { id: format!("1_41_{n}_1_1_1_1"), signal: format!("{n}_1_1"), number: n.to_string(), name: format!("Channel {n}"), logo_path: None }

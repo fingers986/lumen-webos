@@ -116,6 +116,54 @@ const SPIN_MS: u32 = 900;
 
 pub(crate) type GlassScene = (Tex, [f32; 4]);
 
+enum LiquidSource {
+    Wallpaper(Option<(Tex, f32)>),
+    Scene(GlassScene),
+    Overlay,
+}
+
+#[derive(Default)]
+pub(crate) struct NoticeBackdrop {
+    capture: Tex,
+    filter: [Tex; 2],
+}
+
+impl NoticeBackdrop {
+    pub fn clear(&mut self, d: &Draw) {
+        d.gfx.free(&mut self.capture);
+        for tex in &mut self.filter {
+            d.gfx.free(tex);
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.capture.bytes() + self.filter.iter().map(Tex::bytes).sum::<usize>()
+    }
+}
+
+// Include the falling bead, its tail and the capsule's swell, not just the
+// final label. Pad for the lens and filter, and round the crop outward so a
+// subpixel change in the animation doesn't reallocate all three textures.
+fn notice_capture_rect(shapes: &[Shape], bend: f32, magnify: f32, merge: f32) -> Option<[f32; 4]> {
+    let mut edges = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for s in shapes.iter().filter(|s| s.alpha > 0.004 && s.hw > 0.5 && s.hh > 0.5) {
+        let reach = 2.2 * s.tail.1.max(0.0) + 1.3 * s.swell.1.max(0.0) + merge * 0.25;
+        let size = |half: f32| (half + reach) * (1.0 + magnify.abs()) + bend.abs() + 32.0;
+        let (x, y) = (size(s.hw), size(s.hh));
+        edges[0] = edges[0].min(s.cx - x);
+        edges[1] = edges[1].min(s.cy - y);
+        edges[2] = edges[2].max(s.cx + x);
+        edges[3] = edges[3].max(s.cy + y);
+    }
+    let snap = |a: f32, lower: bool, limit: f32| {
+        let p = a / 64.0;
+        ((if lower { p.floor() } else { p.ceil() }) * 64.0).clamp(0.0, limit)
+    };
+    let (left, top) = (snap(edges[0], true, DESIGN_W), snap(edges[1], true, DESIGN_H));
+    let (right, bottom) = (snap(edges[2], false, DESIGN_W), snap(edges[3], false, DESIGN_H));
+    (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
+}
+
 pub struct Draw {
     pub gfx: Gfx,
     pub p: Programs,
@@ -130,6 +178,7 @@ pub struct Draw {
     glass_home_veil: Option<(Tex, Tex, f32)>,
     glass_home_scene: Option<GlassScene>,
     pub veil_backdrop: Tex,
+    pub(crate) veil_fade: Option<(Tex, f32)>,
     measures: HashMap<String, (f32, f32, f32)>,
     fits: HashMap<String, String>,
 }
@@ -219,6 +268,7 @@ impl Draw {
             glass_home_veil: None,
             glass_home_scene: None,
             veil_backdrop: Tex::default(),
+            veil_fade: None,
             measures: HashMap::new(),
             fits: HashMap::new(),
         }
@@ -345,7 +395,19 @@ impl Draw {
 
     pub fn veil(&self) {
         if !self.gfx.drawing_layer() {
-            self.copy_whole(self.veil_backdrop, 1.0, 1.0, 0.0, 0.0);
+            if self.veil_fade.is_some() {
+                self.cover_veil(1.0);
+            } else {
+                self.copy_whole(self.veil_backdrop, 1.0, 1.0, 0.0, 0.0);
+            }
+        }
+    }
+
+    pub(crate) fn cover_veil(&self, opacity: f32) {
+        if let Some((previous, fade)) = self.veil_fade {
+            self.wallpaper_mix_alpha([self.veil_backdrop; 2], [previous; 2], fade, 0.0, opacity);
+        } else {
+            self.picture(self.veil_backdrop, 0.0, 0.0, DESIGN_W, DESIGN_H, opacity);
         }
     }
 
@@ -447,11 +509,39 @@ impl Draw {
         self.gfx.quad(p, g.x - GLASS_SHADOW_SIDE, g.y - GLASS_SHADOW_ABOVE, g.w + 2.0 * GLASS_SHADOW_SIDE, g.h + GLASS_SHADOW_ABOVE + GLASS_SHADOW_BELOW);
     }
 
-    pub fn liquid_glass(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32) {
-        self.liquid_glass_transition(shapes, drops, merge, list_merge, None);
+    pub fn liquid_glass_transition(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32, previous: Option<(Tex, f32)>) {
+        self.draw_liquid(shapes, drops, merge, list_merge, LiquidSource::Wallpaper(previous));
     }
 
-    pub fn liquid_glass_transition(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32, previous: Option<(Tex, f32)>) {
+    pub(crate) fn liquid_notice(&self, shapes: &[Shape], backdrop: &mut NoticeBackdrop, overlay: bool) {
+        let merge = self.look.msg_merge;
+        let source = if overlay {
+            // Nothing in this GL framebuffer is the TV's video or another
+            // app. Keep a premultiplied frost over the compositor's surface.
+            backdrop.clear(self);
+            LiquidSource::Overlay
+        } else {
+            let scene = notice_capture_rect(shapes, self.bend(), self.magnify(), merge)
+                .and_then(|rect| self.gfx.capture_screen(&mut backdrop.capture, rect))
+                .map(|uv| {
+                    let scene = backdrop.capture;
+                    let steps = if self.liquid {
+                        let reach = self.look.liquid_blur;
+                        (2.0 * reach / scene.w as f32, 2.0 * reach / scene.h as f32)
+                    } else {
+                        // Same spacing as the ordinary panel's kernel, but
+                        // expressed in this smaller screen-space crop.
+                        (3.5 * uv[0] / DESIGN_W, 3.5 * uv[1].abs() / DESIGN_H)
+                    };
+                    let filtered = self.soften_scene(scene, &mut backdrop.filter, steps).unwrap_or(scene);
+                    (filtered, uv)
+                });
+            scene.map_or(LiquidSource::Wallpaper(None), LiquidSource::Scene)
+        };
+        self.draw_liquid(shapes, &[], 1.0, merge, source);
+    }
+
+    fn draw_liquid(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32, source: LiquidSource) {
         let shown: Vec<&Shape> = shapes.iter().filter(|s| s.alpha > 0.004 && s.hw > 0.5 && s.hh > 0.5).take(shaders::LIQUID_SHAPES).collect();
         if shown.is_empty() {
             return;
@@ -481,17 +571,26 @@ impl Draw {
             }
         }
         let p = &self.p.liquid;
-        p.bind(0, c"u_glass", self.glass_backdrop.tex);
-        let (previous, fade) = previous.unwrap_or((self.glass_backdrop, 1.0));
+        let notice_frost = matches!(&source, LiquidSource::Overlay);
+        let (backdrop, [sx, sy, dx, dy], (previous, fade), overlay) = match source {
+            LiquidSource::Wallpaper(previous) => (
+                self.glass_backdrop, [1.0, 1.0, 0.0, 0.0],
+                previous.unwrap_or((self.glass_backdrop, 1.0)), self.see_through,
+            ),
+            LiquidSource::Scene((scene, uv)) => (scene, uv, (scene, 1.0), false),
+            LiquidSource::Overlay => (Tex::default(), [1.0, 1.0, 0.0, 0.0], (Tex::default(), 1.0), true),
+        };
+        p.bind(0, c"u_glass", backdrop.tex);
         p.bind(1, c"u_prev_glass", previous.tex);
+        p.set4(c"u_glass_uv", sx, sy, dx, dy);
         p.set1(c"u_wall_fade", fade);
         p.set4v(c"u_box", &boxes);
         p.set4v(c"u_drop", &drop);
         p.set4v(c"u_kind", &kind);
         p.set4v(c"u_blob", &blobs);
         p.set1(c"u_count", shown.len() as f32);
-        p.set4(c"u_join", merge.max(0.5), list_merge.max(0.5), self.look.cc_point, 0.0);
-        let full = if self.see_through { -1.0 } else if self.liquid { 1.0 } else { 0.0 };
+        p.set4(c"u_join", merge.max(0.5), list_merge.max(0.5), self.look.cc_point, if notice_frost { 1.0 } else { 0.0 });
+        let full = if overlay { -1.0 } else if self.liquid { 1.0 } else { 0.0 };
         p.set4(c"u_look", 0.0, full, self.look.sheen, self.look.rim_light);
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
         p.set1(c"u_shadow_strength", self.look.glass_shadow);
@@ -520,13 +619,18 @@ impl Draw {
         picture
     }
 
-    pub fn wallpaper_mix(&self, [wall, veil]: [Tex; 2], [old_wall, old_veil]: [Tex; 2], fade: f32, veiled: f32) {
+    pub fn wallpaper_mix(&self, current: [Tex; 2], previous: [Tex; 2], fade: f32, veiled: f32) {
+        self.wallpaper_mix_alpha(current, previous, fade, veiled, 1.0);
+    }
+
+    fn wallpaper_mix_alpha(&self, [wall, veil]: [Tex; 2], [old_wall, old_veil]: [Tex; 2], fade: f32, veiled: f32, opacity: f32) {
         let p = &self.p.backdrop;
         p.bind(0, c"u_wall", wall.tex);
         p.bind(1, c"u_veil", veil.tex);
         p.bind(2, c"u_old_wall", old_wall.tex);
         p.bind(3, c"u_old_veil", old_veil.tex);
         p.set2(c"u_mix", fade, veiled);
+        p.set1(c"u_opacity", opacity.clamp(0.0, 1.0));
         self.gfx.quad(p, 0.0, 0.0, DESIGN_W, DESIGN_H);
     }
 
@@ -607,14 +711,19 @@ impl Draw {
     }
 
     pub(crate) fn soften_panel_scene(&self, (scene, uv): GlassScene, filter: &mut [Tex; 2]) -> Option<GlassScene> {
+        let (w, h) = ((scene.w / 2).max(1), (scene.h / 2).max(1));
+        self.soften_scene(scene, filter, panel_blur_steps(self.liquid, self.look.liquid_blur, w, h, uv))
+            .map(|texture| (texture, uv))
+    }
+
+    fn soften_scene(&self, scene: Tex, filter: &mut [Tex; 2], (x_step, y_step): (f32, f32)) -> Option<Tex> {
         if scene.tex == 0 {
             return None;
         }
-        let (w, h) = ((scene.w / 2).max(1), (scene.h / 2).max(1));
-        let (x_step, y_step) = panel_blur_steps(self.liquid, self.look.liquid_blur, w, h, uv);
         if x_step == 0.0 && y_step == 0.0 {
-            return Some((scene, uv));
+            return Some(scene);
         }
+        let (w, h) = ((scene.w / 2).max(1), (scene.h / 2).max(1));
         for target in filter.iter_mut() {
             if target.tex == 0 || (target.w, target.h) != (w, h) {
                 self.gfx.free(target);
@@ -624,13 +733,13 @@ impl Draw {
                 return None;
             }
         }
-        // Both passes preserve the crop's UV mapping and leave the main target intact.
+        // Both passes preserve the crop's UV mapping and restore the main target.
         unsafe { glDisable(GL_BLEND) };
         self.draw_blur_pass(scene, &filter[0], (x_step, 0.0), 1.0);
         self.draw_blur_pass(filter[0], &filter[1], (0.0, y_step), 1.0);
         self.gfx.into_screen();
         unsafe { glEnable(GL_BLEND) };
-        Some((filter[1], uv))
+        Some(filter[1])
     }
 
     pub fn blurred(&self, from: Tex, halvings: i32, passes: i32, reach: f32, mul: f32) -> Tex {
@@ -697,6 +806,21 @@ fn plate_picture(p: &Plate, margin: f32) -> Decoded {
 #[cfg(test)]
 mod panel_blur_tests {
     use super::*;
+
+    #[test]
+    fn notice_crop_covers_the_capsule_and_falling_bead_with_lens_room() {
+        let shape = |cy, hw, hh, tail, swell| Shape {
+            cx: 960.0, cy, hw, hh, alpha: 1.0, tail: (0.0, tail), swell: (0.0, swell), ..Shape::default()
+        };
+        assert_eq!(notice_capture_rect(&[], 10.0, 0.15, 28.0), None);
+        let pill = shape(77.0, 145.0, 29.0, 0.0, 24.0);
+        let bead = shape(12.0, 17.0, 17.0, 24.0, 0.0);
+        let [x, y, w, h] = notice_capture_rect(&[pill, bead], 10.0, 0.15, 28.0).unwrap();
+        assert_eq!(y, 0.0);
+        assert!(x < 960.0 - 145.0 - 40.0 && x + w > 960.0 + 145.0 + 40.0);
+        assert!(y + h > 77.0 + 29.0 + 24.0 && h < DESIGN_H / 3.0);
+        assert!(w < DESIGN_W / 2.0);
+    }
 
     #[test]
     fn captured_liquid_glass_uses_the_wallpaper_blur_setting_instead_of_frosted_blur() {

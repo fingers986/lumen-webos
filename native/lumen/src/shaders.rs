@@ -78,6 +78,7 @@ uniform sampler2D u_veil;
 uniform sampler2D u_old_wall;
 uniform sampler2D u_old_veil;
 uniform vec2 u_mix;
+uniform float u_opacity;
 void main() {
   vec3 current;
   if (u_mix.y <= 0.0) current = texture2D(u_wall, v_uv).rgb;
@@ -90,7 +91,7 @@ void main() {
     else old = mix(texture2D(u_old_wall, v_uv).rgb, texture2D(u_old_veil, v_uv).rgb, u_mix.y);
     current = mix(old, current, u_mix.x);
   }
-  gl_FragColor = vec4(current, 1.0);
+  gl_FragColor = vec4(current * u_opacity, u_opacity);
 }
 "#;
 
@@ -549,11 +550,13 @@ pub const LIQUID_SHAPES: usize = 8;
 pub const LIQUID_FRAGMENT: &str = r#"#define N 8
 uniform sampler2D u_glass;
 uniform sampler2D u_prev_glass;
+uniform vec4 u_glass_uv;
 uniform float u_wall_fade;
 vec3 glass_sample(vec2 uv) {
-  vec3 current = texture2D(u_glass, uv).rgb;
+  vec2 at = uv * u_glass_uv.xy + u_glass_uv.zw;
+  vec3 current = texture2D(u_glass, at).rgb;
   if (u_wall_fade >= 1.0) return current;
-  return mix(texture2D(u_prev_glass, uv).rgb, current, u_wall_fade);
+  return mix(texture2D(u_prev_glass, at).rgb, current, u_wall_fade);
 }
 uniform float u_shadow_strength;
 uniform vec4 u_box[N];
@@ -641,6 +644,13 @@ void main() {
   float e = 0.75;
   vec2 n = normalize(vec2(field(v_px + vec2(e, 0.0)) - field(v_px - vec2(e, 0.0)), field(v_px + vec2(0.0, e)) - field(v_px - vec2(0.0, e))) + 1e-5);
   vec2 p = v_px - centre;
+  if (u_join.w > 0.5) {
+    float edge = 1.0 - smoothstep(0.0, 1.6, -d);
+    float line = edge * mix(0.12, 0.29, clamp(0.5 + 0.5 * dot(n, u_light.xy), 0.0, 1.0));
+    vec4 c = overlay_frost(p / max(hs * 2.0, vec2(1.0)) + 0.5, vec4(line));
+    gl_FragColor = vec4(c.rgb * a, c.a * a + (1.0 - c.a * a) * shadow) * fade;
+    return;
+  }
   vec3 seen;
   if (u_bend.x == 0.0 && u_shape.y == 0.0) seen = glass_sample(v_uv);
   else {

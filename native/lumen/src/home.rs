@@ -774,6 +774,7 @@ pub struct Home {
     pub open_apps: Vec<String>,
     pub unix_now: u64,
     toast: Option<crate::message::Message>,
+    notice_backdrop: crate::draw::NoticeBackdrop,
     pub look_for_toast: crate::look::Look,
     focus_changed: bool,
     mv: Move,
@@ -1095,6 +1096,7 @@ impl Home {
             open_apps: Vec::new(),
             unix_now: 0,
             toast: None,
+            notice_backdrop: crate::draw::NoticeBackdrop::default(),
             look_for_toast: crate::look::Look::defaults(),
             focus_changed: false,
             mv: Move::default(),
@@ -1223,6 +1225,11 @@ impl Home {
         self.veil_fade.at(now) * (1.0 - self.idle_wallpaper.at(now))
     }
 
+    pub(crate) fn cover_wallpaper_fade_at(&self, now: u32) -> Option<(Tex, f32)> {
+        let fade = self.wallpaper_fade.at(now);
+        (self.fading_from.veil.tex != 0 && fade < 1.0).then_some((self.fading_from.veil, fade))
+    }
+
     pub(crate) fn glass_wallpaper_fade_at(&self, now: u32) -> Option<(Tex, f32)> {
         let fade = self.wallpaper_fade.at(now);
         (self.fading_from.glass.tex != 0 && fade < 1.0).then_some((self.fading_from.glass, fade))
@@ -1230,7 +1237,8 @@ impl Home {
 
     pub fn backdrop_bytes(&self) -> usize {
         self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes()
-            + self.menu_backdrop.bytes() + self.folder_backdrop.bytes() + self.guide_backdrop.bytes() + self.panel_backdrop.bytes()
+            + self.menu_backdrop.bytes() + self.folder_backdrop.bytes() + self.guide_backdrop.bytes()
+            + self.panel_backdrop.bytes() + self.notice_backdrop.bytes()
     }
 
     pub fn look_changed(&mut self, d: &mut Draw) {
@@ -2486,6 +2494,7 @@ impl Home {
         self.folder_backdrop.clear(d);
         self.guide_backdrop.clear(d);
         self.panel_backdrop.clear(d);
+        self.notice_backdrop.clear(d);
         d.let_go(|key| !key.starts_with("icon:"));
     }
 
@@ -3212,51 +3221,58 @@ impl Home {
         self.toast.is_some()
     }
 
-    pub fn toast_over(&mut self, d: &mut Draw, now: u32) {
-        unsafe {
-            glEnable(GL_BLEND);
-            glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-        }
-        self.draw_toast(d, now);
-    }
-
-    fn draw_toast(&mut self, d: &mut Draw, now: u32) {
+    pub fn toast_over(&mut self, d: &mut Draw, now: u32, overlay: bool) {
         self.look_for_toast = d.look.clone();
-        let Some(message) = self.toast.as_mut() else { return };
+        let Some(message) = self.toast.as_mut() else {
+            self.notice_backdrop.clear(d);
+            return;
+        };
         let style = if message.error { &TOAST_ERROR } else { &TOAST };
         let Some(t) = d.text(&message.text, style) else { return };
         let Some((frame, alpha)) = message.frame((t.advance + 56.0) / 2.0, &d.look, self.reduce_motion, now) else {
             self.toast = None;
+            self.notice_backdrop.clear(d);
             return;
         };
-        d.liquid_glass(&frame.shapes(alpha), &[], 1.0, d.look.msg_merge);
+        let alpha_from = if overlay { GL_ONE } else { GL_ZERO };
+        let alpha_kept = if overlay { GL_ONE_MINUS_SRC_ALPHA } else { GL_ONE };
+        d.blend_over(alpha_from, alpha_kept);
+        d.liquid_notice(&frame.shapes(alpha), &mut self.notice_backdrop, overlay);
         if frame.ink > 0.003 {
             t.draw(d, crate::message::CX - t.advance / 2.0, crate::message::CY + 9.0, frame.ink);
         }
     }
 
-    pub fn draw(&mut self, d: &mut Draw, now: u32) {
+    pub fn draw(&mut self, d: &mut Draw, now: u32, toast_in_idle: bool) -> bool {
         let idle = self.idle_wallpaper.at(now).clamp(0.0, 1.0);
         if idle == 0.0 {
             d.gfx.free(&mut self.idle_print_scene);
-            return self.draw_home_scene(d, now);
+            self.draw_home_scene(d, now);
+            return false;
         }
         if self.idle_print_scene.tex == 0 {
             self.idle_print_scene = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
         }
         if self.idle_print_scene.tex == 0 {
-            return self.draw_home_scene(d, now);
+            self.draw_home_scene(d, now);
+            return false;
         }
 
         // Idle is a treatment of the entire current frame. The separate
         // Wallpaper Print Look setting still only controls the normal Home.
         d.gfx.screen_is(Some(self.idle_print_scene));
         self.draw_home_scene(d, now);
+        // Like the clock and weather, notices shown on plain Idle are part of
+        // its Print Look; cover and panel notices instead use the final frame.
+        if toast_in_idle {
+            self.toast_over(d, now, false);
+        }
         d.gfx.screen_is(None);
         unsafe { glDisable(GL_BLEND); }
         d.copy_whole(self.idle_print_scene, 1.0, 1.0, 0.0, 0.0);
         d.blend_over(GL_ZERO, GL_ONE);
         d.print_ambient_layer(self.idle_print_scene, idle);
+        toast_in_idle
     }
 
     fn draw_home_scene(&mut self, d: &mut Draw, now: u32) {
@@ -3323,7 +3339,7 @@ impl Home {
         if idle >= 1.0 {
             self.guide_backdrop.clear(d);
             self.draw_status(d, home_alpha, clock_alpha, asleep, idle);
-            return self.draw_toast(d, now);
+            return;
         }
         let chrome_alpha = home_alpha * (1.0 - idle);
         let in_lab = self.lab.is_some();
@@ -3364,7 +3380,7 @@ impl Home {
         }
         self.draw_top(d, chrome_alpha, now);
         if in_lab {
-            return self.draw_toast(d, now);
+            return;
         }
         if self.moving.is_some() && self.zone == Zone::Rows {
             let hint = Style { px: 26, weight: "500", spacing_em: 0.0, feature: "", ink: INK_ON_PHOTO, shadows: &TEXT_SHADOW };
@@ -3374,7 +3390,6 @@ impl Home {
         }
         self.draw_folder(d, now);
         self.draw_menu(d, panel_alpha, now);
-        self.draw_toast(d, now);
     }
 
     fn dock_bar_y(&self, now: u32) -> f32 {

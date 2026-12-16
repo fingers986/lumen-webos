@@ -150,7 +150,7 @@ impl App {
         let Some(s) = self.saver.as_mut() else { return };
         let over_home = !self.alone && !s.covers(now);
         if over_home {
-            self.home.draw(&mut self.draw, now);
+            self.home.draw(&mut self.draw, now, false);
         }
         s.draw(&mut self.draw, now, over_home);
     }

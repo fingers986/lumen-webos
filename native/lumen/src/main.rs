@@ -1715,14 +1715,27 @@ impl App {
     }
 
     fn draw_frame(&mut self, now: u32) {
+        self.draw.veil_fade = self.home.cover_wallpaper_fade_at(now);
         if self.saver.is_some() {
             return self.draw_saver(now);
         }
+        let printed_notice = self.draw_scene(now);
+        // Capture only after every Native layer (including transitions and
+        // panels) is composed, and never capture or paint the notice twice.
+        let overlay = self.side.is_some();
+        if !printed_notice && !(self.side == Some(side_apps::Side::Guide) && self.guide.is_none()) {
+            self.home.toast_over(&mut self.draw, now, overlay);
+        }
+    }
+
+    fn draw_scene(&mut self, now: u32) -> bool {
         if self.side == Some(side_apps::Side::Dock) {
-            return self.home.draw_dock(&mut self.draw, now);
+            self.home.draw_dock(&mut self.draw, now);
+            return false;
         }
         if self.side == Some(side_apps::Side::Quick) {
-            return self.draw_quick(now);
+            self.draw_quick(now);
+            return false;
         }
         if self.side == Some(side_apps::Side::Guide) && self.guide.is_none() {
             self.draw.gfx.into_screen();
@@ -1730,7 +1743,7 @@ impl App {
                 glClearColor(0.0, 0.0, 0.0, 0.0);
                 glClear(GL_COLOR_BUFFER_BIT);
             }
-            return;
+            return false;
         }
         let covered = self.guide.is_some() || self.screen.is_some();
         if covered && self.curtain.as_ref().is_some_and(|c| c.leaving.is_some()) {
@@ -1738,13 +1751,14 @@ impl App {
         }
         if covered && self.curtain.is_none() {
             self.draw_cover(now);
-            return self.home.toast_over(&mut self.draw, now);
+            return false;
         }
         if !covered && self.curtain.as_ref().is_some_and(|c| c.leaving.is_none()) {
             self.curtain.take().map(|c| c.free(&self.draw));
         }
-        self.draw_home(now);
+        let printed_notice = self.draw_home(now);
         self.draw_curtain(now);
+        printed_notice
     }
 
     fn draw_cover(&mut self, now: u32) {
@@ -1803,7 +1817,6 @@ impl App {
                 None => self.guide.is_none() && self.screen.is_some(),
             };
             c.show(&self.draw, &bands, settings_backdrop, now);
-            self.home.toast_over(&mut self.draw, now);
         }
         if c.done(&self.draw.look, now) {
             c.free(&self.draw);
@@ -1812,10 +1825,11 @@ impl App {
         }
     }
 
-    fn draw_home(&mut self, now: u32) {
+    fn draw_home(&mut self, now: u32) -> bool {
         self.lab_tick(now);
         self.home.panel_open = self.panel.as_ref().is_some_and(|p| !p.closing());
-        self.home.draw(&mut self.draw, now);
+        let plain_home = self.panel.is_none() && self.curtain.is_none() && self.lab.is_none();
+        let printed_notice = self.home.draw(&mut self.draw, now, plain_home);
         let liquid = self.draw.liquid;
         if let Some(lab) = self.lab.as_mut() {
             lab.draw(&mut self.draw, liquid);
@@ -1836,17 +1850,26 @@ impl App {
             self.panel = None;
             self.home.panel_glass_scenes(&self.draw, now, None);
         }
+        printed_notice
     }
 
     fn moving(&self, now: u32) -> bool {
         if let Some(moving) = self.saver_moving(now) {
             return moving;
         }
+        if self.side.is_none() && (self.screen.is_some() || self.guide.is_some())
+            && self.home.cover_wallpaper_fade_at(now).is_some()
+        {
+            return true;
+        }
         if self.curtain.as_ref().is_some_and(|c| !c.done(&self.draw.look, now)) {
             return true;
         }
+        if self.home.toast_showing() && !(self.side == Some(side_apps::Side::Guide) && self.guide.is_none()) {
+            return true;
+        }
         if let Some(guide) = &self.guide {
-            return guide.moving(now) || self.home.toast_showing();
+            return guide.moving(now);
         }
         if self.side == Some(side_apps::Side::Dock) {
             return self.home.moving(now);
@@ -1855,10 +1878,10 @@ impl App {
             return self.panel.as_ref().is_some_and(|p| p.moving(now));
         }
         if let Some(screen) = &self.screen {
-            return screen.moving(now) || self.home.toast_showing();
+            return screen.moving(now);
         }
         if let Some(lab) = &self.lab {
-            return lab.moving() || self.home.moving(now) || self.home.toast_showing();
+            return lab.moving() || self.home.moving(now);
         }
         self.home.moving(now) || self.panel.as_ref().is_some_and(|p| p.moving(now))
     }
