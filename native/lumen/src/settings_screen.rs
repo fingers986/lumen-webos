@@ -312,6 +312,10 @@ fn grid_tile_box(x: f32, y: f32, focus: f32, moving: bool) -> (f32, f32, f32, f3
     scaled_tile_box((x, y - rise), (TILE_W, TILE_H), scale)
 }
 
+fn app_tile_opacity(focus: f32, in_dock: bool, reordering: bool) -> f32 {
+    if in_dock || reordering { 1.0 } else { 0.75 + 0.25 * focus.clamp(0.0, 1.0) }
+}
+
 fn wallpaper_tile_box(x: f32, y: f32, focus: f32) -> (f32, f32, f32, f32) {
     scaled_tile_box((x, y), (WP_THUMB_W, WP_THUMB_H), 1.0 + 0.1 * focus)
 }
@@ -1246,8 +1250,16 @@ impl SettingsScreen {
         if grid || self.page() == Page::Wallpaper {
             self.settle_grid(now, false);
         }
+        self.update_key_lift(key, source, now);
+        out
+    }
+
+    fn update_key_lift(&mut self, key: Key, source: KeySource, now: u32) {
         let focus = self.focus_code();
-        if grid && key.is_direction() {
+        let grid = matches!(self.page(), Page::Grid(_));
+        if self.page() == Page::Grid(Tab::Apps) {
+            self.static_grid_focus = false;
+        } else if grid && key.is_direction() {
             self.static_grid_focus = source == KeySource::Dpad;
         }
         if grid && self.static_grid_focus {
@@ -1258,7 +1270,6 @@ impl SettingsScreen {
         } else {
             self.lift_to(focus, now);
         }
-        out
     }
 
     #[cfg(test)]
@@ -1944,9 +1955,12 @@ impl SettingsScreen {
         Decoded { rgba, w: size as i32, h: size as i32 }
     }
 
-    fn tile_uniforms(d: &Draw, icon: Tex, bg: Option<[f32; 3]>, (x, y, w, h): (f32, f32, f32, f32), shadow: [f32; 3], focus: f32, wide: bool) {
+    fn tile_uniforms(d: &Draw, icon: Tex, bg: Option<[f32; 3]>, (x, y, w, h): (f32, f32, f32, f32), shadow: [f32; 3], focus: f32, wide: bool, opacity: f32) {
         let p = &d.p.tile;
         p.bind(0, c"u_icon", icon.tex);
+        p.set1(c"u_tile_opacity", opacity);
+        p.set1(c"u_reflect", 0.0);
+        p.set1(c"u_pointer_light", 0.0);
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", TILE_RADIUS * w / TILE_W);
         let [r, g, b, a] = tile_backdrop(bg, focus);
@@ -1981,7 +1995,7 @@ impl SettingsScreen {
                     let resting = d.gfx.blank(w as i32, h as i32);
                     unsafe { glDisable(GL_BLEND) }
                     d.gfx.at_design_scale_into(&resting);
-                    Self::tile_uniforms(d, icon, bg, (TILE_MARGIN, TILE_MARGIN, TILE_W, TILE_H), SHADOW_REST, 0.0, matches!(item.look, Look::Channel(..)));
+                    Self::tile_uniforms(d, icon, bg, (TILE_MARGIN, TILE_MARGIN, TILE_W, TILE_H), SHADOW_REST, 0.0, matches!(item.look, Look::Channel(..)), 1.0);
                     d.gfx.quad(&d.p.tile, 0.0, 0.0, w, h);
                     d.keep(&key, resting);
                     resting
@@ -2027,7 +2041,11 @@ impl SettingsScreen {
             }
             let checked = !self.reordering && shown.iter().any(|s| s.key == item.key);
             let f = self.lift_of(i, now);
-            let tile_alpha = alpha * if !self.reordering && !checked { 0.75 } else { 1.0 };
+            let tile_alpha = if tab == Tab::Apps {
+                alpha * app_tile_opacity(f, checked, self.reordering)
+            } else {
+                alpha * if !self.reordering && !checked { 0.75 } else { 1.0 }
+            };
             let is_lifted = lifted == Some(i);
             let lift = if self.static_grid_focus { 0.0 } else { f };
             let (bx, by, w, h) = grid_tile_box(x, y, lift, is_lifted);
@@ -2044,7 +2062,9 @@ impl SettingsScreen {
                 let lift = if is_lifted { 1.0 } else { f };
                 let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_LIFT[k] - SHADOW_REST[k]) * lift);
                 let margin = shadow[0] + shadow[1] + 4.0;
-                Self::tile_uniforms(d, icon, bg, (bx, by, w, h), shadow, lift, matches!(item.look, Look::Channel(..)));
+                // Apply the same opacity to the animated and cached paths.
+                let opacity = if tab == Tab::Apps { tile_alpha } else { 1.0 };
+                Self::tile_uniforms(d, icon, bg, (bx, by, w, h), shadow, lift, matches!(item.look, Look::Channel(..)), opacity);
                 d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
             }
             if checked {
@@ -2382,6 +2402,37 @@ mod tests {
         assert!(screen.point(50.0, 50.0, 900));
         assert_eq!(screen.key_at, (2, 0));
         assert_eq!(screen.scroll.to_value(), 0.0);
+    }
+
+    #[test]
+    fn apps_dpad_and_pointer_share_animated_zoom_and_dimming() {
+        let apps = ["a", "b"].into_iter().map(|id| App {
+            id: id.into(), title: id.into(), icon: Icon::Missing, color: None,
+        }).collect();
+        let mut screen = SettingsScreen::new(json!({}), apps, 0);
+        screen.push(Page::Grid(Tab::Apps), 0, 0);
+        screen.update_key_lift(Key::Ok, KeySource::Dpad, 0);
+        assert_eq!(screen.lift_of(0, 0), 1.0);
+
+        screen.react(Key::Right, 300);
+        screen.update_key_lift(Key::Right, KeySource::Dpad, 300);
+        assert_eq!(screen.grid_index, 1);
+        assert!(!screen.static_grid_focus);
+        let old = screen.lift_of(0, 360);
+        let new = screen.lift_of(1, 360);
+        assert!(old > 0.0 && old < 1.0 && new > 0.0 && new < 1.0);
+        assert!(grid_tile_box(0.0, 0.0, old, false).2 > TILE_W);
+        assert!(app_tile_opacity(old, false, false) < 1.0);
+        assert!(app_tile_opacity(old, false, false) > 0.75);
+        assert_eq!(app_tile_opacity(screen.lift_of(0, 470), false, false), 0.75);
+        assert_eq!(app_tile_opacity(screen.lift_of(1, 470), false, false), 1.0);
+        assert_eq!(app_tile_opacity(old, true, false), 1.0);
+        assert_eq!(app_tile_opacity(old, false, true), 1.0);
+
+        screen.pointer_hits.add(PointerTarget::Grid(0), [0.0, 0.0, 100.0, 100.0], None);
+        assert!(screen.point(50.0, 50.0, 500));
+        assert!((screen.lift_of(1, 560) - old).abs() < 1e-6);
+        assert!((screen.lift_of(0, 560) - new).abs() < 1e-6);
     }
 
     #[test]

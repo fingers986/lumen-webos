@@ -2505,6 +2505,7 @@ impl Home {
     fn tile_uniforms(d: &Draw, tile: &Tile, icon: Tex, (x, y, w, h): (f32, f32, f32, f32), radius: f32, shadow: [f32; 3], focus: f32) {
         let p = &d.p.tile;
         p.bind(0, c"u_icon", icon.tex);
+        p.set1(c"u_tile_opacity", 1.0);
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", radius);
         let [r, g, b, a] = tile_backdrop(tile.bg, focus);

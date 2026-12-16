@@ -269,6 +269,7 @@ uniform vec4 u_gradient_top;
 uniform vec3 u_gradient_bottom;
 uniform vec3 u_shadow;
 uniform float u_focus;
+uniform float u_tile_opacity;
 uniform float u_wide;
 uniform float u_turn;
 uniform vec4 u_tilt;
@@ -308,7 +309,7 @@ void main() {
   float d = rr(p, hs, u_radius);
   float a = clamp(0.5 - d, 0.0, 1.0);
   float shadow = u_shadow.z * (1.0 - smoothstep(-0.6 * u_shadow.y, u_shadow.y, rr(p - vec2(0.0, u_shadow.x), hs, u_radius)));
-  if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow); return; }
+  if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow * u_tile_opacity); return; }
   vec4 face = vec4(u_bg.rgb * u_bg.a, u_bg.a);
   if (u_gradient_top.a > 0.5) {
     float v = clamp(p.y / u_box.w + 0.5, 0.0, 1.0);
@@ -402,7 +403,7 @@ void main() {
     face = mix(face, vec4(0.0, 0.0, 0.0, 1.0), 0.18 * edge * max(n.y, 0.0));
   }
   // Keep the outer shadow outside the face, even when the face is translucent.
-  gl_FragColor = face * a + vec4(0.0, 0.0, 0.0, (1.0 - a) * shadow);
+  gl_FragColor = (face * a + vec4(0.0, 0.0, 0.0, (1.0 - a) * shadow)) * u_tile_opacity;
 }
 "#;
 
