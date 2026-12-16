@@ -29,14 +29,16 @@ const LIVE_BOTTOM: f32 = 780.0;
 const GRID_START_SHIFT: f32 = BAR_TILES_TOP - GRID_TOP;
 const GRID_TOP_ROOM: f32 = 28.0;
 const GRID_BOTTOM_ROOM: f32 = 30.0;
-const BAR_X: f32 = 85.0;
+// Use one optical gutter for the resting end tiles and the glass corners.
+// Keep the existing vertical centre, so Home's grid scroll origin stays put.
+const BAR_PADDING: f32 = 32.0;
+const BAR_CENTER_Y: f32 = 918.0;
+const BAR_X: f32 = ROWS_EDGE - BAR_PADDING;
 const BAR_ABOVE_TILES: f32 = 40.0;
-const BAR_W: f32 = 1750.0;
-// Original Dock bounds. Place the resting tile using the glass midpoint
-// so focus zoom can grow evenly without changing the Dock size.
-const BAR_TOP: f32 = 806.0;
-const BAR_H: f32 = 224.0;
-const BAR_RADIUS: f32 = 74.0;
+const BAR_W: f32 = COLS as f32 * TILE_W + (COLS - 1) as f32 * TILE_GAP + 2.0 * BAR_PADDING;
+const BAR_H: f32 = TILE_H + 2.0 * BAR_PADDING;
+const BAR_TOP: f32 = BAR_CENTER_Y - BAR_H / 2.0;
+const BAR_RADIUS: f32 = TILE_RADIUS + BAR_PADDING;
 const BAR_SHINE_HALF_WIDTH: f32 = 130.0;
 const BAR_EDGE_BEND_WIDTH: f32 = 9.0;
 const BAR_EDGE_BEND_GAIN: f32 = 0.35;
@@ -817,6 +819,27 @@ fn tile_left(col: usize) -> f32 {
 
 fn tile_centre(col: usize) -> f32 {
     tile_left(col) + TILE_W / 2.0
+}
+
+fn dock_concentric_geometry(row: usize, col: usize, w: f32, h: f32) -> (f32, f32) {
+    let side = if row != 0 {
+        0.0
+    } else if col == 0 {
+        1.0
+    } else if col + 1 == COLS {
+        -1.0
+    } else {
+        0.0
+    };
+    if side == 0.0 {
+        return (0.0, TILE_RADIUS * w / TILE_W);
+    }
+    // At the outer corners, compensate for the wide tile growing more
+    // sideways than vertically. The tile and glass then share a corner
+    // centre throughout ordinary zoom, with radius difference = inset.
+    let inset = (BAR_H - h) / 2.0;
+    let shift = side * ((w - TILE_W) - (h - TILE_H)) / 2.0;
+    (shift, (BAR_RADIUS - inset).clamp(0.0, w.min(h) / 2.0))
 }
 
 fn dock_shine_span(centre: f32) -> Option<(f32, f32)> {
@@ -2571,7 +2594,9 @@ impl Home {
         let normal_scale = 1.0 + (LIFT_APP - 1.0) * f;
         let scale = normal_scale + (LIFT_MOVING - normal_scale) * carry;
         let rise = MOVING_RISE * carry;
-        let frame = centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0 - rise), (TILE_W * scale, TILE_H * scale));
+        let (w, h) = (TILE_W * scale, TILE_H * scale);
+        let (inward, _) = dock_concentric_geometry(row, col, w, h);
+        let frame = centred_tile_box((left + TILE_W / 2.0 + inward, top + TILE_H / 2.0 - rise), (w, h));
         let (x, y, w, h) = self.tiles[at].motion.shape(frame, now);
         (x, y, w, h, f.clamp(0.0, 1.0))
     }
@@ -2587,7 +2612,8 @@ impl Home {
         } else {
             return;
         };
-        self.pointer_areas.push(PointerArea { region, rect, radius: TILE_RADIUS * rect[2] / TILE_W, tilt, turn });
+        let (_, radius) = dock_concentric_geometry(row, self.place_of(at).1, rect[2], rect[3]);
+        self.pointer_areas.push(PointerArea { region, rect, radius, tilt, turn });
     }
 
     fn draw_tile(&mut self, d: &Draw, at: usize, resting: Tex, icon: Tex, now: u32) {
@@ -2620,7 +2646,8 @@ impl Home {
         let lifted = if row > 0 { SHADOW_GRID } else { SHADOW_BAR };
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(carry)), if row > 0 { d.look.grid_shadow } else { 1.0 });
         let margin = shadow[0] + shadow[1] + 4.0;
-        Self::tile_uniforms(d, tile, icon, (x, y, w, h), TILE_RADIUS * w / TILE_W, shadow, f);
+        let (_, radius) = dock_concentric_geometry(row, col, w, h);
+        Self::tile_uniforms(d, tile, icon, (x, y, w, h), radius, shadow, f);
         d.p.tile.set1(c"u_reflect", 1.0);
         let hover_light = self.pointer_tilt.as_ref().is_some_and(|p| p.tile == at)
             || self.returning_tilts.iter().any(|p| p.tile == at && p.pointer && p.at(now).is_some());
@@ -2684,7 +2711,13 @@ impl Home {
             None => self.shine_alpha.at(now),
         };
         if glow > 0.0 {
-            if let Some((x, width)) = dock_shine_span(self.shine_x.at(now)) {
+            let centre = self.shine_x.at(now);
+            let inward: f32 = [0, COLS - 1].into_iter().filter(|&col| col < self.bar_count && col < self.tiles.len()).map(|col| {
+                let (x, _, w, _, _) = self.tile_box(col, now);
+                let weight = (1.0 - (centre - tile_centre(col)).abs() / (TILE_W + TILE_GAP)).clamp(0.0, 1.0);
+                (x + w / 2.0 - tile_centre(col)) * weight
+            }).sum();
+            if let Some((x, width)) = dock_shine_span(centre + inward) {
                 d.p.shine.activate();
                 d.p.shine.set4(c"u_box", x, bar_y, width, 28.0);
                 d.p.shine.set1(c"u_alpha", glow);
@@ -2705,7 +2738,13 @@ impl Home {
                 continue;
             }
             let col = self.place_of(at).1;
-            let (cx, cy) = (tile_centre(col) + self.pull_x(row, now), open_dot_row_y(row) + self.row_offset(row, now));
+            let cx = if row == 0 {
+                let (x, _, w, _, _) = self.tile_box(at, now);
+                x + w / 2.0
+            } else {
+                tile_centre(col) + self.pull_x(row, now)
+            };
+            let cy = open_dot_row_y(row) + self.row_offset(row, now);
             d.fill(cx - OPEN_DOT / 2.0 - 3.0, cy - OPEN_DOT / 2.0 - 3.0, OPEN_DOT + 6.0, OPEN_DOT + 6.0, OPEN_DOT / 2.0 + 3.0, [0.0, 0.0, 0.0, 0.2 * shown]);
             d.fill(cx - OPEN_DOT / 2.0, cy - OPEN_DOT / 2.0, OPEN_DOT, OPEN_DOT, OPEN_DOT / 2.0, [1.0, 1.0, 1.0, 0.92 * shown]);
         }
@@ -3804,23 +3843,29 @@ mod tests {
     }
 
     #[test]
-    fn original_dock_bounds_keep_tiles_centered_through_zoom() {
+    fn dock_end_tiles_match_the_glass_inset_and_corner_through_zoom() {
+        let eps = 0.001;
+        let close = |a: f32, b: f32| assert!((a - b).abs() < eps, "{a} != {b}");
         for overlay in [false, true] {
             let mut home = hover_home(overlay, 0);
             let top = home.dock_bar_y(0);
-            assert_eq!(top, 806.0);
-            assert_eq!(top + BAR_H, 1030.0);
-            let anchor = tile_left(0) + TILE_W / 2.0;
-            let base_y = top + BAR_H / 2.0;
-            for scale in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                home.tiles[0].motion.lift.set(scale);
-                let (x, y, w, h, _) = home.tile_box(0, 0);
-                assert!((y + h / 2.0 - base_y).abs() < 0.001);
-                assert!((x + w / 2.0 - anchor).abs() < 0.001);
-                assert!(((y - top) - (top + BAR_H - (y + h))).abs() < 0.001);
-                assert!(y >= top && y + h <= top + BAR_H);
-                assert!((w - TILE_W * (1.0 + 0.20 * scale)).abs() < 0.001);
-                assert!((h - TILE_H * (1.0 + 0.20 * scale)).abs() < 0.001);
+            close(top, 814.0);
+            close(top + BAR_H / 2.0, 918.0);
+            for col in [0, COLS - 1] {
+                for focus in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    home.tiles[col].motion.lift.set(focus);
+                    let (x, y, w, h, _) = home.tile_box(col, 0);
+                    let gap = y - top;
+                    let side = if col == 0 { x - BAR_X } else { BAR_X + BAR_W - (x + w) };
+                    let (inward, radius) = dock_concentric_geometry(0, col, w, h);
+                    close(y + h / 2.0, BAR_CENTER_Y);
+                    close(x + w / 2.0, tile_centre(col) + inward);
+                    close(gap, side);
+                    close(gap, top + BAR_H - (y + h));
+                    close(gap, BAR_RADIUS - radius);
+                    close(w, TILE_W * (1.0 + 0.20 * focus));
+                    close(h, TILE_H * (1.0 + 0.20 * focus));
+                }
             }
         }
     }
