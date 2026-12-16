@@ -476,6 +476,12 @@ impl Drop for ControlCenter {
 }
 
 impl ControlCenter {
+    pub(crate) fn submenu_uses_current_home(&self) -> bool {
+        // Keep using the same glass while the selected row morphs back into
+        // its tile. Pending reads can open a menu from inside draw().
+        self.menu.is_some() || self.picture_request.is_some() || self.sound_request.is_some()
+    }
+
     pub(crate) fn is_controls(&self) -> bool {
         matches!(self.kind, Kind::Controls)
     }
@@ -1792,6 +1798,19 @@ mod tests {
             assert_eq!(menu.index, 1);
         }
         tvcontrols::patch(|values| *values = before);
+    }
+
+    #[test]
+    fn submenu_uses_current_home_until_the_return_animation_finishes() {
+        let mut panel = panel();
+        assert!(!panel.submenu_uses_current_home());
+        panel.open_menu(Cell::Clock, 0);
+        assert!(panel.submenu_uses_current_home());
+        panel.close_menu(false, 1000);
+        let end = panel.menu.as_ref().unwrap().ends_at.unwrap();
+        assert!(panel.submenu_uses_current_home());
+        panel.settle(end);
+        assert!(!panel.submenu_uses_current_home());
     }
 
     #[test]

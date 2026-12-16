@@ -1791,7 +1791,8 @@ impl App {
             lab.draw(&mut self.draw, liquid);
         }
         let controls = self.panel.as_ref().is_some_and(|p| p.is_controls());
-        let scene = self.home.panel_grid_scene(&self.draw, now, controls);
+        let submenu = self.panel.as_ref().is_some_and(control_center::ControlCenter::submenu_uses_current_home);
+        let scene = self.home.panel_grid_scene(&self.draw, now, controls, submenu);
         if let Some(panel) = self.panel.as_mut() {
             let fade = self.home.glass_wallpaper_fade_at(now);
             let veil = self.home.glass_home_veil_at(now);
@@ -1799,7 +1800,7 @@ impl App {
         }
         if self.panel.as_ref().is_some_and(|p| p.closed(now)) {
             self.panel = None;
-            self.home.panel_grid_scene(&self.draw, now, false);
+            self.home.panel_grid_scene(&self.draw, now, false, false);
         }
     }
 

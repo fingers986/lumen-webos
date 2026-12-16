@@ -1139,8 +1139,12 @@ impl Home {
         !self.dock && self.lab.is_none() && (self.viewport_lower() || self.drop.at(now) > 0.0)
     }
 
-    pub(crate) fn panel_grid_scene(&mut self, d: &Draw, now: u32, controls: bool) -> Option<(Tex, [f32; 4])> {
-        if !controls || !self.panel_shows_app_grid(now) {
+    fn panel_uses_composed_home(&self, now: u32, controls: bool, submenu: bool) -> bool {
+        controls && !self.dock && self.lab.is_none() && (submenu || self.panel_shows_app_grid(now))
+    }
+
+    pub(crate) fn panel_grid_scene(&mut self, d: &Draw, now: u32, controls: bool, submenu: bool) -> Option<(Tex, [f32; 4])> {
+        if !self.panel_uses_composed_home(now, controls, submenu) {
             self.release_panel_grid_scene(d);
             return None;
         }
@@ -1149,7 +1153,7 @@ impl Home {
         // before the panel draws itself. This does not reach other webOS apps.
         let uv = d.gfx.capture_screen(&mut self.panel_grid_backdrop, [DESIGN_W * 0.5, 0.0, DESIGN_W * 0.5, DESIGN_H])?;
         // The ordinary glasses sample a preblurred wallpaper. Apply the
-        // same ordering to the grid: soften the live copy, then refract it.
+        // same ordering to the current Home: soften the live copy, then refract it.
         let filtered = d.soften_panel_scene(self.panel_grid_backdrop, &mut self.panel_grid_filter)?;
         Some((filtered, uv))
     }
@@ -3887,6 +3891,18 @@ mod tests {
         let dot = open_dot_row_y(0);
         assert!(((dot - BAR_TOP) - (row_top(0) - dot)).abs() < 0.001);
         assert_eq!(open_dot_row_y(1), row_top(1) - BAR_ABOVE_TILES / 2.0);
+    }
+
+    #[test]
+    fn composed_home_is_used_for_submenus_on_the_dock_but_not_overlay() {
+        let mut home = hover_home(false, 0);
+        assert!(!home.panel_uses_composed_home(0, true, false));
+        assert!(home.panel_uses_composed_home(0, true, true));
+        assert!(!home.panel_uses_composed_home(0, false, true));
+        home.drop.set(1.0);
+        assert!(home.panel_uses_composed_home(0, true, false));
+        home.dock = true;
+        assert!(!home.panel_uses_composed_home(0, true, true));
     }
 
     #[test]
