@@ -43,13 +43,8 @@ vec4 overlay_frost(vec2 uv, vec4 edge) {
 }
 "#;
 
-pub const COPY_FRAGMENT: &str = r#"uniform sampler2D u_tex;
-uniform vec4 u_uvx;
-uniform float u_mul;
-uniform float u_print;
-uniform float u_keep_alpha;
-uniform float u_layer_opacity;
-vec3 print_look(vec3 c, float coverage) {
+macro_rules! print_look_glsl {
+    () => { r#"vec3 print_look(vec3 c, float coverage) {
   float t = length((v_px - vec2(460.8, 64.8)) / vec2(1632.0, 1026.0));
   vec4 light = t < 0.38 ? mix(vec4(vec3(1.0, 0.957, 0.871) * 0.07, 0.07), vec4(0.0), t / 0.38) : vec4(0.0, 0.0, 0.0, 0.36 * min((t - 0.38) / 0.62, 1.0));
   c = light.rgb * coverage + c * (1.0 - light.a);
@@ -57,7 +52,16 @@ vec3 print_look(vec3 c, float coverage) {
   c *= 0.86;
   return c;
 }
-void main() {
+"# };
+}
+
+pub const COPY_FRAGMENT: &str = concat!(r#"uniform sampler2D u_tex;
+uniform vec4 u_uvx;
+uniform float u_mul;
+uniform float u_print;
+uniform float u_keep_alpha;
+uniform float u_layer_opacity;
+"#, print_look_glsl!(), r#"void main() {
   vec4 rgba = texture2D(u_tex, v_uv * u_uvx.xy + u_uvx.zw);
   float coverage = mix(1.0, rgba.a, u_keep_alpha);
   vec3 c = rgba.rgb;
@@ -66,7 +70,40 @@ void main() {
   }
   gl_FragColor = vec4(c * u_mul, coverage) * u_layer_opacity;
 }
-"#;
+"#);
+
+/// The scene carries the actual RGB plus foreground coverage in alpha.
+/// Apply the affine Print Look to the scene, then swap the wallpaper's
+/// contribution for the preprinted/dimmed ambient version.
+pub const IDLE_PRINT_FRAGMENT: &str = concat!(r#"uniform sampler2D u_scene;
+uniform sampler2D u_home_wall;
+uniform sampler2D u_home_veil;
+uniform sampler2D u_old_wall;
+uniform sampler2D u_old_veil;
+uniform sampler2D u_idle_wall;
+uniform sampler2D u_old_idle_wall;
+uniform vec3 u_amounts; // wallpaper fade, veil, Idle transition
+"#, print_look_glsl!(), r#"
+void main() {
+  vec4 scene = texture2D(u_scene, v_uv);
+  vec3 home = texture2D(u_home_wall, v_uv).rgb;
+  vec3 ambient = texture2D(u_idle_wall, v_uv).rgb;
+  if (u_amounts.y > 0.0) {
+    home = mix(home, texture2D(u_home_veil, v_uv).rgb, u_amounts.y);
+  }
+  if (u_amounts.x < 1.0) {
+    vec3 old = texture2D(u_old_wall, v_uv).rgb;
+    if (u_amounts.y > 0.0) {
+      old = mix(old, texture2D(u_old_veil, v_uv).rgb, u_amounts.y);
+    }
+    home = mix(old, home, u_amounts.x);
+    ambient = mix(texture2D(u_old_idle_wall, v_uv).rgb, ambient, u_amounts.x);
+  }
+  vec3 printed = print_look(scene.rgb, 1.0)
+      + (ambient - print_look(home, 1.0)) * (1.0 - scene.a);
+  gl_FragColor = vec4(mix(scene.rgb, printed, u_amounts.z), 1.0);
+}
+"#);
 
 pub const BLUR_FRAGMENT: &str = r#"uniform sampler2D u_tex;
 uniform vec2 u_step;

@@ -349,20 +349,21 @@ struct Move {
 #[derive(Default)]
 struct FadingWallpaper {
     sharp: Tex,
+    idle_sharp: Tex,
     glass: Tex,
     veil: Tex,
 }
 
 impl FadingWallpaper {
     fn clear(&mut self, d: &Draw) {
-        for texture in [&mut self.sharp, &mut self.glass, &mut self.veil] {
+        for texture in [&mut self.sharp, &mut self.idle_sharp, &mut self.glass, &mut self.veil] {
             d.gfx.free(texture);
             *texture = Tex::default();
         }
     }
 
     fn bytes(&self) -> usize {
-        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes()
+        self.sharp.bytes() + self.idle_sharp.bytes() + self.glass.bytes() + self.veil.bytes()
     }
 }
 
@@ -723,6 +724,7 @@ pub struct Home {
     folder_scroll: Anim,
     folder_motion: FolderMotion,
     sharp: Tex,
+    idle_sharp: Tex,
     fading_from: FadingWallpaper,
     wallpaper_fade: Anim,
     pub night: bool,
@@ -1050,6 +1052,7 @@ impl Home {
             folder_scroll: Anim::still(0.0),
             folder_motion: FolderMotion::shut(),
             sharp: Tex::default(),
+            idle_sharp: Tex::default(),
             fading_from: FadingWallpaper::default(),
             wallpaper_fade: Anim::still(1.0),
             night: false,
@@ -1130,11 +1133,39 @@ impl Home {
         [d.look.glass_halvings as i32, d.look.glass_passes as i32, d.look.veil_halvings as i32, d.look.veil_passes as i32, (glass_reach * 1000.0) as i32]
     }
 
+    fn ambient_sharp(sharp: Tex, idle: Tex) -> Tex {
+        // Once-printed Home wallpaper can be reused without allocating another texture.
+        if idle.tex != 0 { idle } else { sharp }
+    }
+
+    fn keep_ambient_wallpaper(&mut self, d: &Draw, fade: f32) {
+        let from = &mut self.fading_from;
+        if from.sharp.tex != 0 && fade <= 0.0 {
+            d.gfx.free(&mut self.idle_sharp);
+            self.idle_sharp = Tex::default();
+        } else if from.sharp.tex != 0 && fade < 1.0 && (from.idle_sharp.tex != 0 || self.idle_sharp.tex != 0) {
+            // Freeze the ambient pair independently if wallpaper rotation retargets mid-fade.
+            let previous = Self::ambient_sharp(from.sharp, from.idle_sharp);
+            let current = Self::ambient_sharp(self.sharp, self.idle_sharp);
+            let frozen = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
+            d.gfx.stretched_over(&frozen);
+            d.wallpaper_mix([current; 2], [previous; 2], fade, 0.0);
+            d.gfx.free(&mut from.idle_sharp);
+            d.gfx.free(&mut self.idle_sharp);
+            from.idle_sharp = frozen;
+            self.idle_sharp = Tex::default();
+        } else {
+            d.gfx.free(&mut from.idle_sharp);
+            from.idle_sharp = std::mem::take(&mut self.idle_sharp);
+        }
+    }
+
     pub fn set_wallpaper(&mut self, d: &mut Draw, wallpaper: &Decoded, fade: bool, now: u32) {
         let mut raw = d.gfx.upload_rgba(&wallpaper.rgba, wallpaper.w, wallpaper.h);
         unsafe { glDisable(GL_BLEND) }
         if fade && self.sharp.tex != 0 && !self.reduce_motion {
             let visible = self.wallpaper_fade.at(now);
+            self.keep_ambient_wallpaper(d, visible);
             // If a second picture arrives mid-fade, start from the visible mix,
             // not from either endpoint. This extra blending happens only on a retarget.
             d.keep_wallpaper_source(&mut self.fading_from.sharp, &mut self.sharp, visible);
@@ -1145,11 +1176,20 @@ impl Home {
         } else {
             self.fading_from.clear(d);
             d.gfx.free(&mut self.sharp);
+            d.gfx.free(&mut self.idle_sharp);
+            self.idle_sharp = Tex::default();
             self.wallpaper_fade = Anim::still(1.0);
         }
         self.sharp = d.gfx.blank(d.gfx.screen_w, d.gfx.screen_h);
         d.gfx.stretched_over(&self.sharp);
-        d.copy_printed(raw, crate::wallpaper::home_crop(raw.w, raw.h), crate::wallpaper::home_light(self.night), self.print);
+        let crop = crate::wallpaper::home_crop(raw.w, raw.h);
+        let light = crate::wallpaper::home_light(self.night);
+        d.copy_printed(raw, crop, light, self.print);
+        if !self.print {
+            self.idle_sharp = d.gfx.blank(d.gfx.screen_w.min(DESIGN_W as i32), d.gfx.screen_h.min(DESIGN_H as i32));
+            d.gfx.stretched_over(&self.idle_sharp);
+            d.copy_printed(raw, crop, light, true);
+        }
         d.gfx.free(&mut raw);
         self.blur_wallpaper(d);
     }
@@ -1225,7 +1265,7 @@ impl Home {
     }
 
     pub fn backdrop_bytes(&self) -> usize {
-        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes()
+        self.sharp.bytes() + self.idle_sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes()
             + self.menu_backdrop.bytes() + self.folder_backdrop.bytes() + self.guide_backdrop.bytes()
             + self.panel_backdrop.bytes() + self.notice_backdrop.bytes()
     }
@@ -3278,21 +3318,21 @@ impl Home {
         let idle = self.idle_wallpaper.at(now).clamp(0.0, 1.0);
         if idle == 0.0 {
             d.gfx.free(&mut self.idle_print_scene);
-            self.draw_home_scene(d, now);
+            self.draw_home_scene(d, now, false);
             return false;
         }
         if self.idle_print_scene.tex == 0 {
             self.idle_print_scene = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
         }
         if self.idle_print_scene.tex == 0 {
-            self.draw_home_scene(d, now);
+            self.draw_home_scene(d, now, false);
             return false;
         }
 
-        // Idle is a treatment of the entire current frame. The separate
-        // Wallpaper Print Look setting still only controls the normal Home.
+        // Render the familiar scene (so glass still samples its background),
+        // but track how much RGB belongs to the foreground in the alpha channel.
         d.gfx.screen_is(Some(self.idle_print_scene));
-        self.draw_home_scene(d, now);
+        self.draw_home_scene(d, now, true);
         // Like the clock and weather, notices shown on plain Idle are part of
         // its Print Look; cover and panel notices instead use the final frame.
         if toast_in_idle {
@@ -3300,13 +3340,19 @@ impl Home {
         }
         d.gfx.screen_is(None);
         unsafe { glDisable(GL_BLEND); }
-        d.copy_whole(self.idle_print_scene, 1.0, 1.0, 0.0, 0.0);
+        let from = &self.fading_from;
+        let has_previous = from.sharp.tex != 0;
+        let old = if has_previous { [from.sharp, from.veil] } else { [self.sharp, self.veil] };
+        let ambient = Self::ambient_sharp(self.sharp, self.idle_sharp);
+        let previous = if has_previous { Self::ambient_sharp(from.sharp, from.idle_sharp) } else { ambient };
+        let fade = if has_previous { self.wallpaper_fade.at(now) } else { 1.0 };
+        d.print_ambient_layer(self.idle_print_scene, [self.sharp, self.veil], old,
+            [ambient, previous], [fade, self.home_veil_at(now), idle]);
         d.blend_over(GL_ZERO, GL_ONE);
-        d.print_ambient_layer(self.idle_print_scene, idle);
         toast_in_idle
     }
 
-    fn draw_home_scene(&mut self, d: &mut Draw, now: u32) {
+    fn draw_home_scene(&mut self, d: &mut Draw, now: u32, track_foreground: bool) {
         self.pointer_areas.clear();
         d.pictures.next_frame();
         let idle = self.idle_wallpaper.at(now);
@@ -3348,6 +3394,13 @@ impl Home {
             glClear(GL_COLOR_BUFFER_BIT);
             glDisable(GL_BLEND);
         }
+        if track_foreground {
+            unsafe {
+                // Draw the wallpaper RGB normally with zero foreground coverage.
+                glEnable(GL_BLEND);
+                glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ZERO);
+            }
+        }
         let faded_in = self.wallpaper_fade.at(now);
         if faded_in >= 1.0 {
             self.fading_from.clear(d);
@@ -3363,10 +3416,7 @@ impl Home {
             d.wallpaper_mix([self.sharp, self.veil], [self.sharp, self.veil], 1.0, veiled);
         }
 
-        unsafe {
-            glEnable(GL_BLEND);
-            glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-        }
+        d.blend_over(GL_ZERO, GL_ONE);
         if idle >= 1.0 {
             self.guide_backdrop.clear(d);
             self.draw_status(d, home_alpha, clock_alpha, asleep, idle);

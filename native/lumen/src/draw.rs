@@ -16,6 +16,7 @@ const PICTURE_BUDGET_BYTES: usize = 28 * 1024 * 1024;
 
 pub struct Programs {
     pub copy: Program,
+    idle_print: Program,
     pub blur: Program,
     pub backdrop: Program,
     pub lens: Program,
@@ -257,6 +258,7 @@ impl Draw {
         let gfx = Gfx::new(screen_w, screen_h);
         let p = Programs {
             copy: Program::new("copy", shaders::COPY_FRAGMENT),
+            idle_print: Program::new("idle paper", shaders::IDLE_PRINT_FRAGMENT),
             blur: Program::new("blur", shaders::BLUR_FRAGMENT),
             backdrop: Program::new("backdrop", shaders::BACKDROP_FRAGMENT),
             lens: Program::new("lens", shaders::LENS_FRAGMENT),
@@ -704,8 +706,19 @@ impl Draw {
         self.copy_layer(from, (scale_x, scale_y, offset_x, offset_y), mul, print, false, 1.0);
     }
 
-    pub(crate) fn print_ambient_layer(&self, from: Tex, alpha: f32) {
-        self.copy_layer(from, (1.0, 1.0, 0.0, 0.0), 1.0, true, true, alpha);
+    pub(crate) fn print_ambient_layer(&self, scene: Tex, home: [Tex; 2], old: [Tex; 2],
+        ambient: [Tex; 2], amounts: [f32; 3],
+    ) {
+        let p = &self.p.idle_print;
+        for (unit, (name, tex)) in [
+            (c"u_scene", scene), (c"u_home_wall", home[0]), (c"u_home_veil", home[1]),
+            (c"u_old_wall", old[0]), (c"u_old_veil", old[1]),
+            (c"u_idle_wall", ambient[0]), (c"u_old_idle_wall", ambient[1]),
+        ].into_iter().enumerate() {
+            p.bind(unit as u32, name, tex.tex);
+        }
+        p.set3(c"u_amounts", amounts);
+        self.gfx.quad(p, 0.0, 0.0, DESIGN_W, DESIGN_H);
     }
 
     fn copy_layer(&self, from: Tex, (scale_x, scale_y, offset_x, offset_y): (f32, f32, f32, f32), mul: f32, print: bool, keep_alpha: bool, opacity: f32) {
