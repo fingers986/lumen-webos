@@ -1,13 +1,14 @@
 name: Lumen test IPK
 run-name: Lumen Native + Overlay test IPKs
 on:
-  workflow_dispatch:
+  push:
+    tags:
+      - 'lumen-test-build-*'
 permissions:
   contents: read
 jobs:
   build:
-    # Select the test branch in the Run workflow dropdown; do not package main.
-    if: ${{ github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch }}
+    if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
