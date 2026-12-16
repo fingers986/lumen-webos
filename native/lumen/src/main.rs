@@ -166,6 +166,21 @@ fn hold_time_left(since: u32, now: u32, threshold: u32) -> Option<u32> {
     (left > 0).then_some(left)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmSurface { Home, Dock, Settings, Panel, Guide, Lab, Saver }
+
+#[derive(Clone, Copy)]
+struct RemoteConfirm {
+    surface: ConfirmSurface,
+    settings_tile: bool,
+}
+
+impl RemoteConfirm {
+    fn accepts_release(self, current: Option<ConfirmSurface>, same_settings_tile: bool) -> bool {
+        current == Some(self.surface) && (!self.settings_tile || same_settings_tile)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RemoteHold {
     since: u32,
@@ -323,7 +338,7 @@ pub struct App {
     weather_asked_at: Option<Instant>,
     wallpaper_clock: wallpaper::HomeClock,
     held_since: Option<RemoteHold>,
-    settings_tile_ok_pending: bool,
+    remote_confirm: Option<RemoteConfirm>,
     hold_context: Option<(bool, String)>,
     pointer_press: Option<PointerPress>,
     pending_home_button: Option<(home::HomePointerTarget, u32, KeySource)>,
@@ -1092,6 +1107,7 @@ impl App {
     }
 
     fn queue_panel_button(&mut self, now: u32) -> bool {
+        if self.panel.as_ref().is_some_and(|panel| panel.holding_confirmation()) { return false; }
         if self.pending_panel_button.is_some() {
             return true;
         }
@@ -1238,7 +1254,7 @@ impl App {
     }
 
     fn app_order_being_edited(&self) -> bool {
-        self.held_since.is_some() || self.pointer_press.is_some() || self.home.reordering()
+        self.held_since.is_some() || self.remote_confirm.is_some() || self.pointer_press.is_some() || self.home.reordering()
             || self.screen.as_ref().is_some_and(|screen| screen.holding_app())
     }
 
@@ -1368,7 +1384,7 @@ impl App {
         if self.pending_home_button.is_some() {
             return true;
         }
-        if !self.home.start_button_press(target, now) {
+        if self.home.holding_button(target) || !self.home.start_button_press(target, now) {
             return false;
         }
         self.pending_home_button = Some((target, now, source));
@@ -1404,16 +1420,66 @@ impl App {
         None
     }
 
-    fn cancel_settings_tile_press(&mut self, now: u32) {
-        if let Some(screen) = self.screen.as_mut() {
-            self.redraw |= screen.cancel_tile_press(now);
+    fn confirm_surface(&self) -> Option<ConfirmSurface> {
+        if self.hidden || self.quit_at.is_some() || self.saver_at.is_some() { return None; }
+        Some(if self.saver.is_some() { ConfirmSurface::Saver }
+            else if self.side == Some(side_apps::Side::Dock) { ConfirmSurface::Dock }
+            else if self.guide.is_some() { ConfirmSurface::Guide }
+            else if self.screen.is_some() { ConfirmSurface::Settings }
+            else if self.lab.is_some() { ConfirmSurface::Lab }
+            else if self.panel.as_ref().is_some_and(|panel| !panel.closing()) { ConfirmSurface::Panel }
+            else { ConfirmSurface::Home })
+    }
+
+    fn release_confirmation_feedback(&mut self, now: u32) {
+        self.redraw |= self.home.release_button_press(now);
+        if let Some(screen) = self.screen.as_mut() { self.redraw |= screen.release_confirmation(now); }
+        if let Some(panel) = self.panel.as_mut() { self.redraw |= panel.release_confirmation(now); }
+        if let Some(guide) = self.guide.as_mut() { self.redraw |= guide.release_confirmation(now); }
+        if let Some(lab) = self.lab.as_mut() { self.redraw |= lab.release_confirmation(now); }
+        if let Some(saver) = self.saver.as_mut() { self.redraw |= saver.release_confirmation(now); }
+    }
+
+    fn begin_pointer_confirmation(&mut self, target: PointerClick, now: u32) {
+        match target {
+            PointerClick::Home(target) => {
+                if let Some(id) = self.home.pointer_hold_id(target).or_else(|| self.home.pointer_live_press_id(target)).map(str::to_owned) {
+                    self.redraw |= self.home.press_tile(&id, now);
+                } else {
+                    self.home.begin_button_press(target, now);
+                }
+            }
+            PointerClick::Dock(_) => {
+                if let Some(id) = self.home.dock_focus().map(|(_, app)| app.id.clone()) {
+                    self.redraw |= self.home.press_tile(&id, now);
+                }
+            }
+            PointerClick::Settings(_) => {
+                if let Some(screen) = self.screen.as_mut() { screen.begin_confirmation(now); }
+            }
+            PointerClick::Panel(_) => {
+                if let Some(panel) = self.panel.as_mut() { panel.begin_confirmation(now); }
+            }
+            PointerClick::Guide(target) => {
+                let t = self.unix_minute();
+                if let Some(guide) = self.guide.as_mut() { guide.begin_confirmation(&self.live, Some(target), now, t); }
+            }
+            PointerClick::Lab(target) => {
+                if let Some(lab) = self.lab.as_mut() { lab.begin_confirmation(Some(target), now); }
+            }
+            PointerClick::Saver(key) => {
+                if let Some(saver) = self.saver.as_mut() { saver.begin_confirmation(key, now); }
+            }
+            PointerClick::PanelDismiss | PointerClick::Backdrop(_) => {}
         }
+        self.redraw = true;
     }
 
     fn key(&mut self, key: Key) {
         self.pointer_press = None;
         if key != Key::Ok {
-            self.cancel_settings_tile_press(ticks());
+            self.remote_confirm = None;
+            self.release_confirmation_feedback(ticks());
             if self.held_since.is_some() {
                 self.hold_fired = true;
             }
@@ -1479,8 +1545,9 @@ impl App {
         }
         self.pointer_press = None;
         let now = ticks();
-        self.cancel_settings_tile_press(now);
+        self.release_confirmation_feedback(now);
         self.touched_at = now;
+        self.remote_confirm = None;
         // Consume the wake tick and repeats while the idle view is fading.
         if self.wake_idle_dock(now) || self.home.idle_wallpaper_in_view(now) || rows == 0 {
             return;
@@ -1514,13 +1581,15 @@ impl App {
         if self.wake_idle_dock(self.touched_at) {
             return;
         }
+        if self.remote_confirm.is_some() { return; }
         let point @ (dx, dy) = self.pointer_coords(x, y);
-        // Leave or drag off a settings tile: release the visual without
+        // Leave or drag off a control: release the visual without
         // ever confirming the tile under the cursor at the end of the drag.
-        if let Some(press) = self.pointer_press.filter(|p| p.target.is_settings_tile()) {
+        if let Some(press) = self.pointer_press {
             if !press.releases_on(self.pointer_target(point, self.touched_at), point, press.button) {
                 self.pointer_press = None;
-                self.cancel_settings_tile_press(self.touched_at);
+                self.release_confirmation_feedback(self.touched_at);
+                self.redraw |= self.home.clear_tile_press();
             }
         }
         if let Some(press) = self.pointer_press.as_mut() {
@@ -1596,12 +1665,12 @@ impl App {
     }
 
     fn pointer_down(&mut self, x: i32, y: i32, button: u8) {
-        if !matches!(button, 1 | 3) || self.held_since.is_some() || self.settings_tile_ok_pending {
+        if !matches!(button, 1 | 3) || self.held_since.is_some() || self.remote_confirm.is_some() {
             return;
         }
         self.touched_at = ticks();
         self.pointer_press = None;
-        self.cancel_settings_tile_press(self.touched_at);
+        self.release_confirmation_feedback(self.touched_at);
         if self.wake_idle_dock(self.touched_at) {
             return;
         }
@@ -1615,13 +1684,7 @@ impl App {
             self.pointer_moved(x, y);
         }
         if button == 1 {
-            if let PointerClick::Home(tile) = target {
-                if let Some(id) = self.home.pointer_hold_id(tile).map(str::to_owned) {
-                    self.redraw |= self.home.press_tile(&id, at);
-                }
-            } else if target.is_settings_tile() {
-                self.redraw |= self.screen.as_mut().is_some_and(|screen| screen.begin_tile_press(at));
-            }
+            self.begin_pointer_confirmation(target, at);
         }
         self.pointer_press = Some(PointerPress::new(target, start, button, at));
     }
@@ -1655,7 +1718,7 @@ impl App {
         let now = ticks();
         if !press.releases_on(self.pointer_target(point, now), point, button) {
             self.redraw |= self.home.clear_tile_press();
-            self.cancel_settings_tile_press(now);
+            self.release_confirmation_feedback(now);
             return;
         }
         if press.target.is_settings_tile() {
@@ -1663,7 +1726,7 @@ impl App {
             if self.screen.as_ref().is_some_and(|screen| screen.tile_press_is_current()) {
                 self.screen_key(Key::Ok, KeySource::Animated);
             }
-            self.cancel_settings_tile_press(now);
+            self.release_confirmation_feedback(now);
             return;
         }
         if button == 3 {
@@ -1725,36 +1788,58 @@ impl App {
                 self.lab_key(Key::Ok);
             }
         }
+        self.release_confirmation_feedback(now);
+        self.redraw |= self.home.clear_tile_press();
     }
 
     fn ok_down(&mut self) {
-        if self.settings_tile_ok_pending { return; }
+        if self.remote_confirm.is_some() || self.held_since.is_some() { return; }
         let now = ticks();
         self.pointer_press = None;
-        self.cancel_settings_tile_press(now);
+        self.release_confirmation_feedback(now);
         self.touched_at = now;
-        if self.wake_idle_dock(now) || self.held_since.is_some() {
+        if self.wake_idle_dock(now) { return; }
+        let Some(surface) = self.confirm_surface() else { return; };
+        if surface == ConfirmSurface::Home && self.side.is_none() && self.home.can_hold() {
+            self.hold_fired = false;
+            self.hold_context = self.home.hold_context_target();
+            if let Some((_, id)) = self.hold_context.as_ref() {
+                self.redraw |= self.home.press_tile(id, now);
+            }
+            self.held_since = Some(RemoteHold::start(now, self.hold_context.is_some()));
             return;
         }
-        if !self.hidden && self.quit_at.is_none() && self.saver.is_none() && self.saver_at.is_none()
-            && self.guide.is_none() && self.side != Some(side_apps::Side::Dock)
-            && self.screen.as_mut().is_some_and(|screen| screen.begin_tile_press(now))
-        {
-            self.settings_tile_ok_pending = true;
-            self.redraw = true;
-            return;
+        let mut settings_tile = false;
+        match surface {
+            ConfirmSurface::Home => {
+                if let Some(target) = self.home.focused_button_target() {
+                    self.home.begin_button_press(target, now);
+                } else if let Some(id) = self.home.focused_live_press_id().map(str::to_owned) {
+                    self.redraw |= self.home.press_tile(&id, now);
+                }
+            }
+            ConfirmSurface::Settings => {
+                settings_tile = self.screen.as_mut().is_some_and(|screen| screen.begin_confirmation(now));
+            }
+            ConfirmSurface::Panel => {
+                if let Some(panel) = self.panel.as_mut() { panel.begin_confirmation(now); }
+            }
+            ConfirmSurface::Guide => {
+                let t = self.unix_minute();
+                if let Some(guide) = self.guide.as_mut() { guide.begin_confirmation(&self.live, None, now, t); }
+            }
+            ConfirmSurface::Lab => {
+                if let Some(lab) = self.lab.as_mut() { lab.begin_confirmation(None, now); }
+            }
+            ConfirmSurface::Dock => {
+                if let Some(id) = self.home.dock_focus().map(|(_, app)| app.id.clone()) {
+                    self.redraw |= self.home.press_tile(&id, now);
+                }
+            }
+            ConfirmSurface::Saver => {}
         }
-        let can_hold = self.screen.is_none() && self.side.is_none() && self.lab.is_none()
-            && self.panel.is_none() && self.saver.is_none() && self.guide.is_none() && self.home.can_hold();
-        if !can_hold {
-            return self.key(Key::Ok);
-        }
-        self.hold_fired = false;
-        self.hold_context = self.home.hold_context_target();
-        if let Some((_, id)) = self.hold_context.as_ref() {
-            self.redraw |= self.home.press_tile(id, now);
-        }
-        self.held_since = Some(RemoteHold::start(now, self.hold_context.is_some()));
+        self.remote_confirm = Some(RemoteConfirm { surface, settings_tile });
+        self.redraw = true;
     }
 
     fn home_hold_context_current(&self, target: &(bool, String)) -> bool {
@@ -1764,11 +1849,12 @@ impl App {
     }
 
     fn ok_up(&mut self) {
-        if std::mem::take(&mut self.settings_tile_ok_pending) {
-            if self.screen.as_ref().is_some_and(|screen| screen.tile_press_is_current()) {
+        if let Some(press) = self.remote_confirm.take() {
+            if press.accepts_release(self.confirm_surface(), self.screen.as_ref().is_some_and(|screen| screen.tile_press_is_current())) {
                 self.key_from(Key::Ok, KeySource::Dpad);
             }
-            self.cancel_settings_tile_press(ticks());
+            self.release_confirmation_feedback(ticks());
+            self.redraw |= self.home.clear_tile_press();
             return;
         }
         if self.held_since.is_none() {
@@ -1852,7 +1938,8 @@ impl App {
     }
 
     fn relaunched(&mut self, parameters: Value) {
-        self.cancel_settings_tile_press(ticks());
+        self.remote_confirm = None;
+        self.release_confirmation_feedback(ticks());
         self.redraw |= self.home.reset_tile_press();
         self.pending_home_button = None;
         self.pending_panel_button = None;
@@ -1961,7 +2048,7 @@ impl App {
             SDL_WINDOWEVENT_LEAVE => {
                 self.pointer_entry_pending = false;
                 if self.pointer_press.take().is_some() {
-                    self.cancel_settings_tile_press(ticks());
+                    self.release_confirmation_feedback(ticks());
                 }
                 if !self.hidden && self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
                     && self.saver.is_none() && self.lab.is_none() && (self.side.is_none() || self.side == Some(side_apps::Side::Dock))
@@ -1984,8 +2071,8 @@ impl App {
                 self.pointer_entry_pending = false;
                 self.pointer_press = None;
                 self.held_since = None;
-                self.settings_tile_ok_pending = false;
-                self.cancel_settings_tile_press(ticks());
+                self.remote_confirm = None;
+                self.release_confirmation_feedback(ticks());
                 self.hold_context = None;
                 self.home.clear_pointer_tilt();
                 if self.home_order_preview.is_some() {
@@ -2525,7 +2612,7 @@ fn run() -> i32 {
         weather_asked_at: None,
         wallpaper_clock: wallpaper::HomeClock::default(),
         held_since: None,
-        settings_tile_ok_pending: false,
+        remote_confirm: None,
         hold_context: None,
         pointer_press: None,
         pending_home_button: None,
@@ -2598,8 +2685,8 @@ fn run() -> i32 {
                 app.pointer_entry_pending = false;
                 app.pointer_press = None;
                 app.held_since = None;
-                app.settings_tile_ok_pending = false;
-                app.cancel_settings_tile_press(now);
+                app.remote_confirm = None;
+                app.release_confirmation_feedback(now);
                 app.hold_context = None;
                 if app.saver.is_some() {
                     // OK uses the normal saver fade-out without stepping photos.
@@ -2678,7 +2765,7 @@ fn run() -> i32 {
         let now = ticks();
         let hold_wait = app.hold_wait_ms(now);
         let pointer_hold_wait = app.pointer_hold_wait_ms(now);
-        if hold_wait.is_none() && pointer_hold_wait.is_none() {
+        if hold_wait.is_none() && pointer_hold_wait.is_none() && app.remote_confirm.is_none() && app.pointer_press.is_none() {
             app.redraw |= app.home.clear_tile_press();
         }
         let button_wait = app.finish_home_button(now);
@@ -2770,6 +2857,17 @@ fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_confirmation_cannot_cross_surface_or_retarget_a_tile() {
+        let panel = RemoteConfirm { surface: ConfirmSurface::Panel, settings_tile: false };
+        assert!(panel.accepts_release(Some(ConfirmSurface::Panel), false));
+        assert!(!panel.accepts_release(Some(ConfirmSurface::Home), false));
+        assert!(!panel.accepts_release(None, true));
+        let tile = RemoteConfirm { surface: ConfirmSurface::Settings, settings_tile: true };
+        assert!(tile.accepts_release(Some(ConfirmSurface::Settings), true));
+        assert!(!tile.accepts_release(Some(ConfirmSurface::Settings), false));
+    }
 
     #[test]
     fn creating_folders_is_opt_in_and_can_keep_more_than_three() {

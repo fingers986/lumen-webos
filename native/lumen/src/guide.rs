@@ -115,6 +115,7 @@ pub(crate) struct GuidePointerTarget {
 enum PressTarget {
     Rail(View),
     Channel(u64),
+    Programme(u64, u64, u64),
 }
 
 pub struct Guide {
@@ -242,6 +243,44 @@ impl Guide {
         }
     }
 
+    pub(crate) fn begin_confirmation(&mut self, live: &Live, pointer: Option<GuidePointerTarget>, now: u32, t: u64) {
+        if self.reduce_motion || self.press_tune.is_some() || self.pending_watch.is_some() { return; }
+        let rail = match pointer {
+            Some(GuidePointerTarget { target: PointerTarget::Rail(at), .. }) => Some(at),
+            None if self.on_rail => Some(self.rail_at),
+            _ => None,
+        };
+        let target = if let Some(at) = rail {
+            self.rail_items().get(at).map(|entry| PressTarget::Rail(entry.0))
+        } else {
+            match pointer.map(|p| p.target) {
+                Some(PointerTarget::Channel(at)) => live.channels.get(at).map(|c| PressTarget::Channel(channel_key(&c.id))),
+                Some(PointerTarget::Programme { row, start, end }) => live.channels.get(row)
+                    .map(|c| PressTarget::Programme(channel_key(&c.id), start, end)),
+                None if !self.on_rail => live.channels.get(self.at).map(|c| {
+                    let id = channel_key(&c.id);
+                    if self.view == View::Full {
+                        let base = half_hour(t);
+                        let end = self.win.clamp(base, base.max(base + livetv::SCHEDULE_HOURS * 3600 - SPAN)) + SPAN;
+                        let list = live.listings.get(&c.signal).map_or(&[][..], Vec::as_slice);
+                        if let Some(i) = pick(list, self.anchor.max(t), end) {
+                            return PressTarget::Programme(id, list[i].start, list[i].end);
+                        }
+                    }
+                    PressTarget::Channel(id)
+                }),
+                _ => None,
+            }
+        };
+        if let Some(target) = target {
+            self.button_press.begin(target, now);
+        }
+    }
+
+    pub(crate) fn release_confirmation(&mut self, now: u32) -> bool {
+        self.button_press.release(now)
+    }
+
     fn guide_button_pressed(&mut self, target: PressTarget, now: u32) {
         if !self.reduce_motion {
             self.button_press.trigger(target, now);
@@ -279,8 +318,10 @@ impl Guide {
         // Selecting a card or the video preview is not a button press.
         let button = pointer.map_or(programme.is_none(), |target| matches!(target, PointerTarget::Channel(_)));
         if button && !self.reduce_motion {
-            self.guide_button_pressed(PressTarget::Channel(channel_key(&c.id)), now);
-            return Outcome::OpenAfterPress(c.id.clone());
+            let target = PressTarget::Channel(channel_key(&c.id));
+            let held = self.button_press.held(target);
+            self.guide_button_pressed(target, now);
+            return if held { Outcome::Open(c.id.clone()) } else { Outcome::OpenAfterPress(c.id.clone()) };
         }
         Outcome::Open(c.id.clone())
     }
@@ -810,12 +851,14 @@ impl Guide {
         let focused = i == self.at && !self.on_rail;
         let lift = if focused { self.lift_of(i, now) } else if i == self.dropped { self.dropping.at(now) } else { 0.0 };
         let press = self.button_press.scale_for(PressTarget::Channel(channel_key(&c.id)), now);
-        let s = (1.0 + (LIFT_PRESS - 1.0) * lift) * press;
+        let focus_scale = 1.0 + (LIFT_PRESS - 1.0) * lift;
+        let s = focus_scale * press;
         let (ox, oy) = (if over { x } else { x + w / 2.0 }, y + ROW_H / 2.0);
         let at_x = |px: f32| ox + (px - ox) * s;
         let at_y = |py: f32| oy + (py - oy) * s;
         let plate = if over && i == self.at && self.on_rail { ROW_ON } else { ROW };
         let bounds = [at_x(x), at_y(y), w * s, ROW_H * s];
+        let hit = [ox + (x - ox) * focus_scale, oy + (y - oy) * focus_scale, w * focus_scale, ROW_H * focus_scale];
         d.plate(&plate, bounds[0], bounds[1], bounds[2], bounds[3], 1.0);
         if focused {
             d.plate(&ROW_FOCUS, at_x(x), at_y(y), w * s, ROW_H * s, 1.0);
@@ -845,7 +888,7 @@ impl Guide {
                 d.plate(&ph, at_x(x + 1160.0), at_y(y + 31.5), 474.0 * 0.6 * s, 22.0 * s, 1.0);
                 d.plate(&ph, at_x(x + 1160.0), at_y(y + 70.5), 70.0 * s, 18.0 * s, 1.0);
             }
-            return bounds;
+            return hit;
         }
         let shown_next = over && self.view == View::Next;
         let title = match (shown_next, nn.now, nn.next) {
@@ -886,7 +929,7 @@ impl Guide {
             _ => {}
         }
         if over {
-            return bounds;
+            return hit;
         }
         if let Some(next) = nn.next {
             let nx = x + 1160.0;
@@ -898,7 +941,7 @@ impl Guide {
                 text.draw_scaled(d, at_x(nx), at_y(y + 86.0), s, 0.8 * off_alpha);
             }
         }
-        bounds
+        hit
     }
 
     fn draw_full(&mut self, d: &mut Draw, now: u32, live: &Live, t: u64, clock: &dyn Fn(u64) -> String) {
@@ -999,7 +1042,7 @@ impl Guide {
             let channel_y = centered_press(y, FG_ROW_H, s);
             d.plate(if is_at { &CELL_ON } else { &CELL }, x, channel_y, 360.0 * s, FG_ROW_H * s, 1.0);
             self.pointer_channels.insert(i, c.id.clone());
-            self.pointer_hits.add(PointerTarget::Channel(i), [x, channel_y, 360.0 * s, FG_ROW_H * s], clip_y);
+            self.pointer_hits.add(PointerTarget::Channel(i), [EDGE, y, 360.0, FG_ROW_H], clip_y);
             if let Some(num) = d.text(&c.number, &white(26, "600")) {
                 num.draw_scaled(d, x + (38.0 - num.advance / 2.0) * s, channel_y + 44.0 * s, s, 1.0);
             }
@@ -1037,7 +1080,10 @@ impl Guide {
                 }
                 let lit = row_focus && focused.is_some_and(|f| std::ptr::eq(f, p));
                 let alpha = if lit { 1.0 } else if p.end <= t { 0.55 } else { 1.0 };
-                d.plate(if lit { &CELL_FOCUS } else { &CELL }, FG_LINE + left, y, width, FG_ROW_H, alpha);
+                let press = self.button_press.scale_for(PressTarget::Programme(channel_key(&c.id), p.start, p.end), now);
+                let dx = FG_LINE + centered_press(left, width, press);
+                let dy = centered_press(y, FG_ROW_H, press);
+                d.plate(if lit { &CELL_FOCUS } else { &CELL }, dx, dy, width * press, FG_ROW_H * press, alpha);
                 let target = if p.end <= t { PointerTarget::Block } else { PointerTarget::Programme { row: i, start: p.start, end: p.end } };
                 self.pointer_hits.add(target, [FG_LINE + left, y, width, FG_ROW_H], clip_y);
                 if width > 60.0 {
@@ -1046,13 +1092,13 @@ impl Guide {
                     let indent = if began_earlier { STARTED_EARLIER_W } else { 0.0 };
                     if began_earlier {
                         let chevron = d.glyph(STARTED_EARLIER, 20, 2.4);
-                        d.inked_picture(chevron, FG_LINE + left + 14.0, y + 14.0, 20.0, 20.0, [ink[0], ink[1], ink[2], alpha]);
+                        d.inked_picture(chevron, dx + 14.0 * press, dy + 14.0 * press, 20.0 * press, 20.0 * press, [ink[0], ink[1], ink[2], alpha]);
                     }
                     if let Some(text) = d.text_fit(&p.title, &style(26, "600", -0.01, ink), width - 36.0 - indent) {
-                        text.draw(d, FG_LINE + left + 18.0 + indent, y + 32.0, alpha);
+                        text.draw_scaled(d, dx + (18.0 + indent) * press, dy + 32.0 * press, press, alpha);
                     }
                     if let Some(text) = d.text(&clock(p.start), &style(18, "500", 0.0, ink)) {
-                        text.draw(d, FG_LINE + left + 18.0, y + 58.0, 0.75 * alpha);
+                        text.draw_scaled(d, dx + 18.0 * press, dy + 58.0 * press, press, 0.75 * alpha);
                     }
                 }
             }
@@ -1120,7 +1166,7 @@ impl Guide {
             let l = centered_press(16.0, w, s);
             let top = centered_press(y, RAIL_ITEM, s);
             if interactive {
-                self.pointer_hits.add(PointerTarget::Rail(k), [l, top, hit_w * s, RAIL_ITEM * s], None);
+                self.pointer_hits.add(PointerTarget::Rail(k), [16.0, y, hit_w, RAIL_ITEM], None);
             }
             let opacity = if interactive { 1.0 } else { self.rail_exit.at(now) };
             let alpha = if focused || (on && !self.on_rail) { 1.0 } else if self.on_rail { 0.85 } else { 0.6 };

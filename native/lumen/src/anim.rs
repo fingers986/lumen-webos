@@ -8,11 +8,12 @@ pub static EASE_SCROLL: Curve = [0.2, 0.7, 0.2, 1.0];
 #[derive(Clone, Copy)]
 pub(crate) struct ButtonPress<T> {
     last: Option<(T, u32)>,
+    physical: Option<(T, u32, Option<(u32, f32)>)>,
 }
 
 impl<T> Default for ButtonPress<T> {
     fn default() -> Self {
-        Self { last: None }
+        Self { last: None, physical: None }
     }
 }
 
@@ -21,18 +22,56 @@ impl<T: Copy + PartialEq> ButtonPress<T> {
     const RELEASE_MS: u32 = 132;
 
     pub(crate) fn trigger(&mut self, target: T, now: u32) {
-        self.last = Some((target, now));
+        if self.held(target) {
+            self.release(now);
+        } else {
+            self.physical = None;
+            self.last = Some((target, now));
+        }
+    }
+
+    pub(crate) fn begin(&mut self, target: T, now: u32) {
+        if !self.held(target) {
+            self.last = None;
+            self.physical = Some((target, now, None));
+        }
+    }
+
+    pub(crate) fn held(&self, target: T) -> bool {
+        self.physical.is_some_and(|(key, _, up)| key == target && up.is_none())
+    }
+
+    fn physical_depth(age: u32) -> f32 {
+        0.22 + 0.78 * eased(&EASE_OUT, (age as f32 / Self::ATTACK_MS as f32).min(1.0))
+    }
+
+    pub(crate) fn release(&mut self, now: u32) -> bool {
+        let Some((key, at, None)) = self.physical else { return false; };
+        self.physical = Some((key, at, Some((now, Self::physical_depth(now.wrapping_sub(at))))));
+        true
     }
 
     pub(crate) fn clear(&mut self) {
         self.last = None;
+        self.physical = None;
     }
 
     pub(crate) fn active(&self, now: u32) -> bool {
         self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < Self::ATTACK_MS + Self::RELEASE_MS)
+            || self.physical.is_some_and(|(_, at, release)| match release {
+                None => now.wrapping_sub(at) < Self::ATTACK_MS,
+                Some((up, _)) => now.wrapping_sub(up) < Self::RELEASE_MS,
+            })
     }
 
     pub(crate) fn sample_for(&self, target: T, now: u32) -> f32 {
+        if let Some((_, at, release)) = self.physical.filter(|(key, _, _)| *key == target) {
+            return match release {
+                None => Self::physical_depth(now.wrapping_sub(at)),
+                Some((up, depth)) => depth * (1.0 - eased(&EASE_OUT,
+                    (now.wrapping_sub(up) as f32 / Self::RELEASE_MS as f32).min(1.0))),
+            };
+        }
         let Some((_, start)) = self.last.filter(|(key, _)| *key == target) else { return 0.0 };
         let age = now.wrapping_sub(start);
         if age < Self::ATTACK_MS {
@@ -504,6 +543,22 @@ mod tests {
 #[cfg(test)]
 mod button_press_tests {
     use super::ButtonPress;
+
+    #[test]
+    fn physical_confirmation_dips_on_contact_and_stays_down_until_the_release() {
+        let mut press = ButtonPress::default();
+        press.begin("a", 100);
+        assert!(press.held("a"));
+        assert!(press.scale_for("a", 100) < 1.0);
+        assert_eq!(press.scale_for("b", 100), 1.0);
+        let down = press.scale_for("a", 1000);
+        assert!(down < 0.94);
+        assert!(!press.active(1000), "a settled hold paints no animation frames");
+        press.trigger("a", 1000);
+        assert!(!press.held("a"));
+        assert_eq!(press.scale_for("a", 1000), down);
+        assert_eq!(press.scale_for("a", 1200), 1.0);
+    }
 
     #[test]
     fn press_is_local_to_one_target_and_recovers_after_wrapping_time() {

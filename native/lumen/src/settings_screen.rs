@@ -764,6 +764,38 @@ impl SettingsScreen {
         self.tile_tap.release(now)
     }
 
+    fn selected_button(&mut self) -> Option<SettingButton> {
+        match self.page() {
+            Page::Root | Page::Group(_) | Page::Choice(_) => {
+                let focus = self.focus();
+                self.list_page()?.rows.get(focus).map(|row| row.button)
+            }
+            Page::Grid(tab) if self.zone == Zone::Button => Some(SettingButton::Reorder(tab)),
+            Page::Wallpaper if self.zone == Zone::Chips => {
+                self.wallpaper_tab().0.get(self.wp_cat).and_then(|name| category_button(name))
+            }
+            Page::Text(id) => Some(SettingButton::Keyboard(id, self.key_at.0, self.key_at.1)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn begin_confirmation(&mut self, now: u32) -> bool {
+        if self.begin_tile_press(now) { return true; }
+        {
+            if let Some(button) = self.selected_button().filter(|_| !self.reduce_motion) {
+                self.pressed_button = Some(button);
+                self.press.begin(button, now);
+            }
+        }
+        false
+    }
+
+    pub(crate) fn release_confirmation(&mut self, now: u32) -> bool {
+        let a = self.cancel_tile_press(now);
+        let b = self.press.release(now);
+        a || b
+    }
+
     fn tap_tile(&mut self, target: TilePressTarget, now: u32) {
         if self.reduce_motion { self.tile_tap.clear(); } else { self.tile_tap.trigger(target, now); }
     }

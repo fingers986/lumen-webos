@@ -454,6 +454,16 @@ impl Saver {
         let _ = std::fs::remove_file(showing_flag());
     }
 
+    pub(crate) fn begin_confirmation(&mut self, key: Key, now: u32) {
+        if !self.setup.reduce_motion && self.arrow_available(key, now) {
+            self.arrow_press.begin(key, now);
+        }
+    }
+
+    pub(crate) fn release_confirmation(&mut self, now: u32) -> bool {
+        self.arrow_press.release(now)
+    }
+
     fn flash_arrow(&mut self, key: Key, now: u32) {
         if !self.setup.reduce_motion && self.arrow_available(key, now) {
             self.arrow_press.trigger(key, now);

@@ -460,6 +460,7 @@ pub struct ControlCenter {
     menu: Option<Menu>,
     beads: Vec<Bead>,
     reduce_button_motion: bool,
+    physical_press: crate::anim::ButtonPress<(u8, usize)>,
     origin: (f32, f32),
     open_x: Spring,
     open_y: Spring,
@@ -555,6 +556,7 @@ impl ControlCenter {
             menu: None,
             beads,
             reduce_button_motion: false,
+            physical_press: Default::default(),
             origin: (pill_left(button) + BUTTON / 2.0, crate::home::CC_LANDING_Y),
             open_x: Spring::still(1.0),
             open_y: Spring::still(1.0),
@@ -787,6 +789,23 @@ impl ControlCenter {
         }
     }
 
+    pub(crate) fn begin_confirmation(&mut self, now: u32) {
+        if self.reduce_button_motion || self.closing || self.open_pending.is_some() || self.pointer_outside { return; }
+        self.physical_press.begin(self.focused_bead(), now);
+    }
+
+    pub(crate) fn release_confirmation(&mut self, now: u32) -> bool {
+        self.physical_press.release(now)
+    }
+
+    pub(crate) fn holding_confirmation(&self) -> bool {
+        self.physical_press.held(self.focused_bead())
+    }
+
+    fn physical_depth(&self, target: (u8, usize), now: u32) -> f32 {
+        self.physical_press.sample_for(target, now) * self.look.row_press_depth
+    }
+
     pub(crate) fn press_handoff_target(&mut self, target: &HandoffTarget, now: u32) -> bool {
         if self.reduce_button_motion || self.focused_handoff_target().as_ref() != Some(target) {
             return false;
@@ -806,6 +825,7 @@ impl ControlCenter {
 
     pub(crate) fn set_reduce_button_motion(&mut self, reduce: bool) {
         if reduce && !self.reduce_button_motion {
+            self.physical_press.clear();
             // Don't touch the original card-to-menu or menu-pick springs.
             for cell in [Cell::Art, Cell::ScreenOff, Cell::Settings, Cell::Backlight, Cell::Eye, Cell::Restart] {
                 self.beads[cell_index(self.grid, cell)].press.set(0.0);
@@ -1558,7 +1578,7 @@ impl ControlCenter {
                 let bead = &self.beads[at];
                 let enabled = Self::cell_enabled(cell, &values);
                 let f = if enabled { bead.lift.at(now) } else { 0.0 };
-                let p = if enabled { bead.press.at(now) } else { 0.0 };
+                let p = if enabled { bead.press.at(now).max(self.physical_depth((0, at), now)) } else { 0.0 };
                 let lift = 1.0 + (FOCUS_LIFT - 1.0) * f;
                 let (mut sx, mut sy, mut alpha) = (lift * (1.0 + p * 0.45), lift * (1.0 - p), shown);
                 if let Some(menu) = &self.menu {
@@ -1577,7 +1597,8 @@ impl ControlCenter {
                     self.pointer_bounds.add(rect);
                     if enabled && self.menu.is_none() {
                         let col = (x / step).round() as usize;
-                        self.pointer_hits.add(PointerTarget::Cell(r, col), rect, None);
+                        let (hit_w, hit_h) = (w / (1.0 + p * 0.45), h / (1.0 - p).max(0.01));
+                        self.pointer_hits.add(PointerTarget::Cell(r, col), [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], None);
                     }
                 }
                 let alpha = if enabled { alpha } else { alpha * 0.48 };
@@ -1616,7 +1637,7 @@ impl ControlCenter {
             .enumerate()
             .map(|(j, &(cx, cy, hw, hh, a))| {
                 let bead = &menu.beads[j];
-                let p = bead.press.at(now);
+                let p = bead.press.at(now).max(self.physical_depth((1, j), now));
                 let (lift, f) = menu.lift_and_focus(j, now);
                 let (x, y) = place.at(left + cx, top + cy);
                 Shape { cx: x, cy: y, hw: hw * lift * (1.0 + p * 0.45) * place.sx, hh: hh * lift * (1.0 - p) * place.sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }
@@ -1658,7 +1679,9 @@ impl ControlCenter {
                 continue;
             }
             if menu.ends_at.is_none() && a > 0.05 {
-                self.pointer_hits.add(PointerTarget::Menu(j), [s.cx - s.hw, s.cy - s.hh, 2.0 * s.hw, 2.0 * s.hh], None);
+                let p = menu.beads[j].press.at(now).max(self.physical_depth((1, j), now));
+                let (hw, hh) = (s.hw / (1.0 + p * 0.45), s.hh / (1.0 - p).max(0.01));
+                self.pointer_hits.add(PointerTarget::Menu(j), [s.cx - hw, s.cy - hh, 2.0 * hw, 2.0 * hh], None);
             }
             let k = (s.hh / (OPT_H / 2.0)).min(s.hw / (CONTROLS_W / 2.0));
             let row = Row { width: CONTROLS_W, mark: Mark::Glyph(list_glyph(cell), 34), mark_box: 34.0, name: label, sub: None, signal_tag: None, ink: if *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
@@ -1696,7 +1719,7 @@ impl ControlCenter {
         for (i, input) in shown.iter().enumerate() {
             let bead = self.input_beads.get(i).copied().unwrap_or(Bead::still(if !self.pointer_outside && i == self.input_index { 1.0 } else { 0.0 }));
             let f = bead.lift.at(now);
-            let p = bead.press.at(now);
+            let p = bead.press.at(now).max(self.physical_depth((2, i), now));
             let (rx, ry, rk) = self.row_place(i, left, top, INPUTS_W, step, now);
             let (cx, cy) = (left + INPUTS_W / 2.0, top + i as f32 * step + OPT_H / 2.0);
             let (cx, cy) = place.at(rx + (cx - rx) * rk, ry + (cy - (top + i as f32 * step)) * rk);
@@ -1707,7 +1730,8 @@ impl ControlCenter {
             if seen > 0.05 {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 self.pointer_bounds.add(rect);
-                self.pointer_hits.add(PointerTarget::Input(i), rect, None);
+                let (hit_w, hit_h) = (INPUTS_W * lift * rk * place.sx, OPT_H * lift * rk * place.sy);
+                self.pointer_hits.add(PointerTarget::Input(i), [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], None);
             }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
             let icon = Self::input_icon(d, &input.icon);
@@ -1782,6 +1806,7 @@ impl ControlCenter {
     }
 
     pub fn moving(&self, now: u32) -> bool {
+        if self.physical_press.active(now) { return true; }
         self.busy(now) || !self.drawn_at_rest
     }
 

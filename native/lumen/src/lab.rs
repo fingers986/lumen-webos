@@ -166,6 +166,20 @@ impl Lab {
         }
     }
 
+    pub(crate) fn begin_confirmation(&mut self, target: Option<PointerTarget>, now: u32) {
+        if self.reduce_motion || self.hidden || self.finish_press.is_some() { return; }
+        let target = target.unwrap_or_else(|| if self.at == 0 {
+            PointerTarget::Button(self.button)
+        } else {
+            PointerTarget::Control(self.at - 1)
+        });
+        self.feedback.begin(target, now);
+    }
+
+    pub(crate) fn release_confirmation(&mut self, now: u32) -> bool {
+        self.feedback.release(now)
+    }
+
     fn flash(&mut self, target: PointerTarget, now: u32) {
         if !self.reduce_motion {
             self.feedback.trigger(target, now);
@@ -173,9 +187,10 @@ impl Lab {
     }
 
     fn press(&mut self, button: usize, now: u32) -> Outcome {
+        let held = self.feedback.held(PointerTarget::Button(button));
         self.flash(PointerTarget::Button(button), now);
         match button {
-            0 | 2 if !self.reduce_motion => {
+            0 | 2 if !self.reduce_motion && !held => {
                 // Let the button show its feedback before its panel disappears.
                 self.finish_press = Some(if button == 0 { FinishPress::Exit } else { FinishPress::Hide });
                 Outcome::Stay

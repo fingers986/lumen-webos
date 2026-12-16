@@ -1921,8 +1921,19 @@ impl Home {
         }
     }
 
+    pub(crate) fn focused_live_press_id(&self) -> Option<&str> {
+        if !self.live_focused() { return None; }
+        self.live.get(self.live_at).map(|tile| tile.shown.id.as_str())
+    }
+
+    pub(crate) fn pointer_live_press_id(&self, target: HomePointerTarget) -> Option<&str> {
+        let PointerRegion::Live(at) = target.region else { return None; };
+        (self.pointer_region(target.region) == Some(target)).then_some(())?;
+        self.live.get(at).map(|tile| tile.shown.id.as_str())
+    }
+
     pub(crate) fn press_tile(&mut self, id: &str, now: u32) -> bool {
-        if self.reduce_motion || self.dock {
+        if self.reduce_motion {
             return false;
         }
         self.tile_press = Some(TilePress { id: id.to_owned(), began: now, pop: None, launching: false });
@@ -2556,6 +2567,22 @@ impl Home {
             _ => return None,
         };
         self.pointer_region(region)
+    }
+
+    pub(crate) fn begin_button_press(&mut self, target: HomePointerTarget, now: u32) {
+        if !self.reduce_motion && matches!(target.region, PointerRegion::Top(_) | PointerRegion::Menu(..))
+            && self.pointer_region(target.region) == Some(target)
+        {
+            self.button_press.begin(target, now);
+        }
+    }
+
+    pub(crate) fn holding_button(&self, target: HomePointerTarget) -> bool {
+        self.button_press.held(target)
+    }
+
+    pub(crate) fn release_button_press(&mut self, now: u32) -> bool {
+        self.button_press.release(now)
     }
 
     pub(crate) fn start_button_press(&mut self, target: HomePointerTarget, now: u32) -> bool {
@@ -3999,11 +4026,15 @@ impl Home {
                 continue;
             }
             let f = self.live[at].tile.focus.at(now);
-            let (x, y, w, h) = Self::live_tile_box(left, top, f);
+            let (base_x, base_y, base_w, base_h) = Self::live_tile_box(left, top, f);
+            let press = self.tile_press.as_ref().filter(|p| !self.reduce_motion && p.id == self.live[at].shown.id)
+                .map_or(1.0, |p| p.at_focus(f, now));
+            let (w, h) = (base_w * press, base_h * press);
+            let (x, y) = (base_x + (base_w - w) / 2.0, base_y + (base_h - h) / 2.0);
             let scale = w / TILE_W;
             if self.resting_zone() && self.viewport_lower() {
                 self.pointer_areas.push(PointerArea { region: PointerRegion::Live(at),
-                    rect: [x, y, w, h], radius: TILE_RADIUS * scale, tilt: None, turn: 0.0 });
+                    rect: [base_x, base_y, base_w, base_h], radius: TILE_RADIUS * base_w / TILE_W, tilt: None, turn: 0.0 });
             }
             if self.live[at].shown.id == GUIDE_TILE {
                 let glass = Glass { x, y, w, h, radius: TILE_RADIUS * scale, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha: 1.0 };
@@ -4025,7 +4056,7 @@ impl Home {
                 continue;
             }
             let icon = Self::channel_icon(d, &self.live[at].tile);
-            let resting = if f <= 0.0 { d.pictures.find(&resting_key(&self.live[at].tile.app.id, d.look.grid_shadow)) } else { None };
+            let resting = if f <= 0.0 && press == 1.0 { d.pictures.find(&resting_key(&self.live[at].tile.app.id, d.look.grid_shadow)) } else { None };
             if let Some(resting) = resting {
                 d.picture(resting, left - TILE_MARGIN, top - TILE_MARGIN, TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN, 1.0);
             } else {
