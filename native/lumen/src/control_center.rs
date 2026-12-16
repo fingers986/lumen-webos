@@ -964,7 +964,7 @@ impl ControlCenter {
 
     fn chosen(&self, cell: Cell, values: &Controls) -> String {
         match cell {
-            Cell::Sound => values.sound_output.clone().unwrap_or_default(),
+            Cell::Sound => values.sound_output.as_deref().map_or("", tvcontrols::sound_output_menu_key).into(),
             Cell::Picture => values.picture.clone().unwrap_or_default(),
             Cell::Sleep => values.sleep.clone().unwrap_or_default(),
             _ => self.clock_format.clone(),
@@ -1150,7 +1150,9 @@ impl ControlCenter {
 
     fn apply(&mut self, cell: Cell, value: &str, picture_signal: Option<PictureSignal>) -> Outcome {
         let values = tvcontrols::values();
-        if !Self::value_ready(cell, &values) || value == self.chosen(cell, &values) {
+        // Like LG Quick Settings, an explicit Sound Output pick can reapply
+        // the selected row. Opening and canceling a menu never writes.
+        if !Self::value_ready(cell, &values) || (cell != Cell::Sound && value == self.chosen(cell, &values)) {
             return Outcome::Stay;
         }
         let value = value.to_string();
@@ -1337,7 +1339,7 @@ impl ControlCenter {
 
     fn tile_row<'a>(&'a self, cell: Cell, values: &'a Controls) -> Row<'a> {
         let (sub, signal_tag, on) = match cell {
-            Cell::Sound => (values.sound_output.as_deref().map_or("—", tvcontrols::sound_output_label).into(), None, false),
+            Cell::Sound => (values.sound_output.as_deref().map_or("—", tvcontrols::sound_output_tile_label).into(), None, false),
             Cell::Picture => {
                 let (name, tag) = values.picture.as_deref().map_or(("—", None), picture_tile_parts);
                 (name.to_string(), tag, false)
@@ -1811,6 +1813,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_sound_reselects_reach_the_same_writer_but_open_and_cancel_do_not() {
+        let before = tvcontrols::values();
+        for grid in [GRID, QUICK_GRID] {
+            for pick in [false, true] {
+                // The simulator writes the chosen code immediately; preserving
+                // this readback alias proves whether the setter ran.
+                tvcontrols::patch(|v| v.sound_output = Some("external_earc".into()));
+                let mut panel = panel();
+                panel.grid = grid;
+                panel.go_to(0, 0);
+                panel.sound_request = Some(Arc::new(Mutex::new(Some(Ok(SoundOutputChoices {
+                    current: "external_earc".into(),
+                    outputs: vec!["tv_speaker".into(), "external_arc".into()],
+                })))));
+                panel.reveal_sound_menu(1000);
+                assert_eq!(panel.menu.as_ref().unwrap().index, 1);
+                assert_eq!(tvcontrols::values().sound_output.as_deref(), Some("external_earc"));
+                panel.close_menu(pick, 1500);
+                assert_eq!(tvcontrols::values().sound_output.as_deref(),
+                    Some(if pick { "external_arc" } else { "external_earc" }));
+            }
+            tvcontrols::patch(|v| v.sound_output = Some("tv_speaker_bt_surround".into()));
+            let mut panel = panel();
+            panel.grid = grid;
+            panel.apply(Cell::Sound, "tv_speaker_bluetooth", None);
+            assert_eq!(tvcontrols::values().sound_output.as_deref(), Some("tv_speaker_bluetooth"));
+        }
+        tvcontrols::patch(|v| *v = before);
+    }
+
+    #[test]
     fn submenu_uses_current_home_until_the_return_animation_finishes() {
         let mut panel = panel();
         assert!(!panel.submenu_uses_current_home());
@@ -1929,7 +1962,7 @@ mod tests {
             panel.go_to(eye_row, start_of(grid, eye_row, eye_index));
             assert_eq!(panel.caption(&values), Some((Cell::Eye, "Eye Comfort")));
             values.sound_output = Some("external_arc".into());
-            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("HDMI ARC Device"));
+            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("HDMI ARC"));
             assert!(ControlCenter::value_ready(Cell::Sound, &values));
         }
     }

@@ -622,7 +622,7 @@ fn sound_output_payload(outputs: &[String], requested: &str) -> Result<Value, St
     if !outputs.iter().any(|value| value == requested) {
         return Err("That sound output is no longer available".into());
     }
-    Ok(json!({"soundOutput":requested}))
+    Ok(json!({"category": "sound", "settings": {"soundOutput": requested}}))
 }
 
 pub(crate) fn set_sound_output(requested: String, then: impl FnOnce(Result<(), String>) + Send + 'static) {
@@ -631,10 +631,10 @@ pub(crate) fn set_sound_output(requested: String, then: impl FnOnce(Result<(), S
             Ok(payload) => payload,
             Err(why) => return then(Err(why)),
         };
-        const SET_OUTPUT: &str = "luna://com.webos.service.audio/setSoundOutput";
-        // Only called from an explicit menu selection. Never restore a
-        // previous route or change it just because controls were opened.
-        run(Some(luna_command(SET_OUTPUT, payload)), 6000, move |out| {
+        // Use the same settings path as LG Quick Settings. Calling audiod's
+        // setter directly can report ARC without starting the CEC handshake.
+        // Never write from a read, on menu open, or as an automatic fallback.
+        run(Some(luna_command(SET_SETTINGS, payload)), 6000, move |out| {
             then(out.and_then(|text| bus::answered(&text)).and_then(|reply| {
                 if reply["returnValue"].as_bool() == Some(true) { Ok(()) } else { Err("Couldn't change the sound output".into()) }
             }));
@@ -996,7 +996,7 @@ mod tests {
         ]}});
         let outputs = selectable_sound_outputs(&options, &json!({"system.arcPort": 2, "tv.model.supportOpticalJack": "On"}), false, false).unwrap();
         assert_eq!(outputs, ["tv_speaker", "external_arc"]);
-        assert_eq!(sound_output_payload(&outputs,"external_arc").unwrap(),json!({"soundOutput":"external_arc"}));
+        assert_eq!(sound_output_payload(&outputs,"external_arc").unwrap(),json!({"category":"sound","settings":{"soundOutput":"external_arc"}}));
         assert!(sound_output_payload(&outputs,"external_optical").is_err());
     }
 
@@ -1021,6 +1021,10 @@ mod tests {
         let outputs = selectable_sound_outputs(&catalogue, &configs, false, false).unwrap();
         assert_eq!(outputs, ["tv_speaker", "wow_cast", "external_optical", "tv_external_speaker",
             "external_arc", "bt_soundbar", "tv_speaker_bluetooth", "mobile_phone", "wisa_speaker"]);
+        for output in &outputs {
+            assert_eq!(sound_output_payload(&outputs, output).unwrap(),
+                json!({"category":"sound","settings":{"soundOutput":output}}));
+        }
         assert!(sound_output_payload(&outputs, "bt_audio").is_err());
         let connected = selectable_sound_outputs(&catalogue, &configs, true, true).unwrap();
         assert_eq!(connected.len(), 11);

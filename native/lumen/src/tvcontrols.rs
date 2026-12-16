@@ -206,9 +206,39 @@ pub fn sound_output_label(output: &str) -> &'static str {
     }
 }
 
+pub fn sound_output_tile_label(output: &str) -> &'static str {
+    match sound_output_menu_key(output) {
+        "tv_speaker" => "TV Speaker",
+        "wow_cast" => "WOWCAST",
+        "external_optical" => "Optical",
+        "tv_external_speaker" => "TV + Optical",
+        "external_arc" => "HDMI ARC",
+        "bt_soundbar" => "Bluetooth",
+        "tv_speaker_bluetooth" => "TV + Bluetooth",
+        "mobile_phone" => "Mobile",
+        "wisa_speaker" => "WiSA",
+        _ => sound_output_label(output),
+    }
+}
+
 #[cfg(test)]
 mod sound_output_label_tests {
-    use super::{sound_output_label, sound_output_menu_key};
+    use super::{sound_output_label, sound_output_menu_key, sound_output_tile_label};
+
+    #[test]
+    fn the_tile_uses_short_names_without_renaming_the_menu_options() {
+        for (code, short) in [
+            ("tv_speaker", "TV Speaker"), ("wow_cast", "WOWCAST"), ("external_optical", "Optical"),
+            ("tv_external_speaker", "TV + Optical"), ("external_arc", "HDMI ARC"),
+            ("bt_soundbar", "Bluetooth"), ("tv_speaker_bluetooth", "TV + Bluetooth"),
+            ("mobile_phone", "Mobile"), ("wisa_speaker", "WiSA"),
+        ] {
+            assert_eq!(sound_output_tile_label(code), short);
+        }
+        assert_eq!(sound_output_tile_label("tv_speaker_bt_surround"), "TV + Bluetooth");
+        assert_eq!(sound_output_label("tv_speaker_bt_surround"), "TV Speaker + Bluetooth Device");
+        assert_eq!(sound_output_label("external_arc"), "HDMI ARC Device");
+    }
 
     #[test]
     fn all_g3_sound_output_catalogue_entries_have_user_facing_names() {
