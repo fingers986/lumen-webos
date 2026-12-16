@@ -2518,11 +2518,12 @@ impl Home {
         p.set1(c"u_focus", focus);
         p.set1(c"u_wide", if tile.app.inside.is_some() || tile.app.id.starts_with(CHANNEL_PREFIX) { 1.0 } else { 0.0 });
         p.set4(c"u_tilt", 0.0, 0.0, 0.0, 0.0);
-        p.set1(c"u_reflect", 0.0);
+        // Shared by the Home grid, Dock, folder tiles and Live TV tiles.
+        p.set1(c"u_reflect", 1.0);
         p.set1(c"u_pointer_light", 0.0);
     }
 
-    fn resting_tile(d: &mut Draw, tile: &mut Tile, icon: Tex, shade: f32, app_reflection: bool) -> Tex {
+    fn resting_tile(d: &mut Draw, tile: &mut Tile, icon: Tex, shade: f32) -> Tex {
         let key = resting_key(&tile.app.id, shade);
         if let Some(resting) = d.pictures.find(&key) {
             return resting;
@@ -2532,9 +2533,6 @@ impl Home {
         unsafe { glDisable(GL_BLEND) }
         d.gfx.at_design_scale_into(&resting);
         Self::tile_uniforms(d, tile, icon, (TILE_MARGIN, TILE_MARGIN, TILE_W, TILE_H), TILE_RADIUS, shaded(SHADOW_REST, shade), 0.0);
-        if app_reflection {
-            d.p.tile.set1(c"u_reflect", 1.0);
-        }
         d.gfx.quad(&d.p.tile, 0.0, 0.0, w, h);
         d.keep(&key, resting);
         resting
@@ -2714,7 +2712,6 @@ impl Home {
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(carry)), if row > 0 { d.look.grid_shadow } else { 1.0 });
         let margin = shadow[0] + shadow[1] + 4.0;
         Self::tile_uniforms(d, tile, icon, (x, y, w, h), TILE_RADIUS * w / TILE_W, shadow, f);
-        d.p.tile.set1(c"u_reflect", 1.0);
         let hover_light = self.pointer_tilt.as_ref().is_some_and(|p| p.tile == at)
             || self.returning_tilts.iter().any(|p| p.tile == at && p.pointer && p.at(now).is_some());
         d.p.tile.set1(c"u_pointer_light", if hover_light { f.clamp(0.0, 1.0) } else { 0.0 });
@@ -3252,7 +3249,7 @@ impl Home {
                 let tile = &mut self.tiles[at];
                 let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
                 let shade = if row > 0 { d.look.grid_shadow } else { 1.0 };
-                Some((Self::resting_tile(d, tile, icon, shade, true), icon))
+                Some((Self::resting_tile(d, tile, icon, shade), icon))
             } else {
                 None
             });
@@ -3262,7 +3259,7 @@ impl Home {
             for (_, live) in self.live.iter_mut().enumerate().filter(|(at, l)| l.shown.id != GUIDE_TILE && live_in_view(*at, offset)) {
                 let icon = Self::channel_icon(d, &live.tile);
                 let shade = d.look.grid_shadow;
-                Self::resting_tile(d, &mut live.tile, icon, shade, false);
+                Self::resting_tile(d, &mut live.tile, icon, shade);
             }
         }
         let ends = self.dock_ends(now);
@@ -3366,7 +3363,7 @@ impl Home {
         let mut pictures = Vec::with_capacity(self.bar_count);
         for tile in self.tiles.iter_mut().take(self.bar_count) {
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
-            pictures.push((Self::resting_tile(d, tile, icon, 1.0, true), icon));
+            pictures.push((Self::resting_tile(d, tile, icon, 1.0), icon));
         }
         let ends = self.dock_ends(now);
         let (lens, gloss) = self.bar_plates(d, ends);
