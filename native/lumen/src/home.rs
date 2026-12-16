@@ -832,6 +832,7 @@ pub fn moved(focus: usize, key: Key, total: usize, bar_count: usize, cols: usize
     if total == 0 {
         return 0;
     }
+    let focus = focus.min(total - 1);
     let (row, col) = place(focus, bar_count, cols);
     let to = |row: usize, col: usize| first_of(row, bar_count, cols) + col.min(row_len(row, total, bar_count, cols) - 1);
     match key {
@@ -1815,12 +1816,10 @@ impl Home {
             Zone::Menu => self.menu_key(key),
             Zone::Folder => {
                 let count = self.folder.as_ref().map_or(0, |(_, inside)| inside.len());
-                let last = count.saturating_sub(1);
                 match key {
-                    Key::Left => self.folder_index = self.folder_index.saturating_sub(1),
-                    Key::Right => self.folder_index = (self.folder_index + 1).min(last),
-                    Key::Up if self.folder_index >= FOLDER_COLUMNS => self.folder_index -= FOLDER_COLUMNS,
-                    Key::Down if self.folder_index + FOLDER_COLUMNS <= last => self.folder_index += FOLDER_COLUMNS,
+                    Key::Left | Key::Right | Key::Up | Key::Down => {
+                        self.folder_index = moved(self.folder_index, key, count, FOLDER_COLUMNS, FOLDER_COLUMNS);
+                    }
                     Key::Back => self.zone = Zone::Rows,
                     Key::Ok => {
                         let id = self.folder.as_ref().and_then(|(_, inside)| inside.get(self.folder_index)).map(|t| t.app.id.clone());
@@ -1864,8 +1863,11 @@ impl Home {
         }
         if let Some(id) = self.moving.clone() {
             return match key {
-                Key::Left => Some(Action::Move(id, -1)),
-                Key::Right => Some(Action::Move(id, 1)),
+                Key::Left | Key::Right => {
+                    let at = self.tiles.iter().position(|tile| tile.app.id == id)?;
+                    let next = moved(at, key, self.tiles.len(), self.bar_count, self.cols);
+                    (next != at).then(|| Action::Move(id, next as isize - at as isize))
+                }
                 Key::Up => Some(Action::Move(id, -(self.cols as isize))),
                 Key::Down => Some(Action::Move(id, self.cols as isize)),
                 Key::Ok | Key::Back => {
@@ -4731,6 +4733,34 @@ mod tests {
         home.zone = Zone::Menu;
         assert!(!home.wheel(1, &look, 23));
         assert_eq!(home.shift.to_value(), 0.0);
+    }
+
+    #[test]
+    fn folder_focus_and_home_reordering_do_not_wrap_at_a_row_edge() {
+        let mut home = Home::new();
+        let tiles = || (0..5).map(|i| Tile { gradient: None, app: app(&i.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.folder = Some(("Tools".into(), tiles()));
+        home.zone = Zone::Folder;
+        home.engaged = true;
+        home.folder_index = 2;
+        home.react(Key::Right);
+        assert_eq!(home.folder_index, 2);
+        home.react(Key::Down);
+        assert_eq!(home.folder_index, 4);
+        home.folder_index = 3;
+        home.react(Key::Left);
+        assert_eq!(home.folder_index, 3);
+        home.react(Key::Up);
+        assert_eq!(home.folder_index, 0);
+
+        home.zone = Zone::Rows;
+        home.tiles = tiles();
+        home.bar_count = 3;
+        home.moving = Some("2".into());
+        assert_eq!(home.react(Key::Right), None);
+        home.moving = Some("3".into());
+        assert_eq!(home.react(Key::Left), None);
+        assert_eq!(home.react(Key::Right), Some(Action::Move("3".into(), 1)));
     }
 
     #[test]

@@ -1400,15 +1400,9 @@ impl SettingsScreen {
             }
             return self.activate_grid(tab);
         }
-        if let Some(held) = self.held.as_ref().map(|h| h.index as isize) {
-            let to = match key {
-                Key::Left => held - 1,
-                Key::Right => held + 1,
-                Key::Up => held - cols as isize,
-                Key::Down => held + cols as isize,
-                _ => held,
-            };
-            return self.move_held(tab, to);
+        if let Some(held) = self.held.as_ref() {
+            let to = crate::home::moved(held.index, key, count, cols, cols);
+            return self.move_held(tab, to as isize);
         }
         if self.zone == Zone::Button {
             if key == Key::Down && count > 0 {
@@ -1419,14 +1413,13 @@ impl SettingsScreen {
         }
         let i = self.grid_index;
         match key {
-            Key::Left if i > 0 => self.grid_index = i - 1,
-            Key::Right if i + 1 < count => self.grid_index = i + 1,
-            Key::Up if i >= cols => self.grid_index = i - cols,
-            Key::Up => {
+            Key::Up if i < cols => {
                 self.zone = Zone::Button;
                 self.button_lift.go(1.0, self.ms(160.0), &EASE_OUT, now);
             }
-            Key::Down if i + cols < count => self.grid_index = i + cols,
+            Key::Left | Key::Right | Key::Up | Key::Down => {
+                self.grid_index = crate::home::moved(i, key, count, cols, cols);
+            }
             _ => {}
         }
         Outcome::Stay
@@ -1457,7 +1450,7 @@ impl SettingsScreen {
             return Outcome::Stay;
         }
         let list = self.wp_list(self.wp_shown);
-        let (i, last) = (self.wp_index, list.len().saturating_sub(1));
+        let i = self.wp_index;
         match key {
             Key::Ok => {
                 if let Some(entry) = list.get(i) {
@@ -1465,14 +1458,13 @@ impl SettingsScreen {
                     return self.pick_wallpaper(&key);
                 }
             }
-            Key::Left if i > 0 => self.wp_index = i - 1,
-            Key::Right if i < last => self.wp_index = i + 1,
             Key::Up if i < WP_COLUMNS => {
                 self.zone = Zone::Chips;
                 self.pill_alpha.go(1.0, self.ms(160.0), &EASE_OUT, now);
             }
-            Key::Up => self.wp_index = i - WP_COLUMNS,
-            Key::Down if i + WP_COLUMNS <= last => self.wp_index = i + WP_COLUMNS,
+            Key::Left | Key::Right | Key::Up | Key::Down => {
+                self.wp_index = crate::home::moved(i, key, list.len(), WP_COLUMNS, WP_COLUMNS);
+            }
             _ => {}
         }
         Outcome::Stay
@@ -2719,6 +2711,45 @@ mod tests {
         let wallpaper = (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0);
         assert_eq!(grid_offset(40, 7, 0.0, wallpaper), 0.0);
         assert_eq!(grid_offset(40, 8, 0.0, wallpaper), 2.0 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H);
+    }
+
+    #[test]
+    fn dpad_stays_on_its_row_at_horizontal_edges_in_every_settings_grid() {
+        let ids: Vec<_> = (0..8).map(|i| i.to_string()).collect();
+        let apps = ids.iter().map(|id| App { id: id.clone(), title: id.clone(), icon: Icon::Missing, color: None }).collect();
+        let mut screen = SettingsScreen::new(json!({"appIds":ids,"sourceIds":ids,"liveChannels":ids}), apps, 0);
+        screen.live.lock().unwrap().inputs = Some(ids.iter().map(|id| tv::Input { app_id: id.clone(), label: id.clone(), icon: "tv.png".into() }).collect());
+        screen.channels = ids.iter().map(|id| ChannelTile { id: id.clone(), number: id.clone(), name: id.clone(), logo: None }).collect();
+        for tab in [Tab::Apps, Tab::Sources, Tab::Channels] {
+            screen.push(Page::Grid(tab), 0, 0);
+            for (at, key, after) in [(5, Key::Right, 5), (6, Key::Left, 6), (7, Key::Right, 7), (5, Key::Down, 7), (6, Key::Up, 0)] {
+                screen.grid_index = at;
+                screen.react(key, 0);
+                assert_eq!(screen.grid_index, after, "{tab:?} {key:?}");
+            }
+            screen.set_mode(tab, true);
+            for (at, key) in [(5, Key::Right), (6, Key::Left)] {
+                screen.grid_index = at;
+                screen.react(Key::Ok, 10);
+                assert_eq!(screen.held.as_ref().map(|h| h.index), Some(at), "{tab:?}");
+                assert!(matches!(screen.react(key, 20), Outcome::Stay));
+                assert_eq!(screen.held.as_ref().map(|h| h.index), Some(at), "{tab:?}");
+                screen.react(Key::Ok, 30);
+            }
+            screen.pop(40);
+        }
+
+        screen.pictures = (0..5).map(|id| Picture {
+            id: id.to_string(), url: String::new(), title: format!("Picture {id}"), category: "Landscapes".into(),
+        }).collect();
+        screen.push(Page::Wallpaper, 0, 50);
+        screen.zone = Zone::Content;
+        screen.wp_index = WP_COLUMNS - 1;
+        screen.react(Key::Right, 60);
+        assert_eq!(screen.wp_index, WP_COLUMNS - 1);
+        screen.wp_index = WP_COLUMNS;
+        screen.react(Key::Left, 70);
+        assert_eq!(screen.wp_index, WP_COLUMNS);
     }
 
     #[test]
