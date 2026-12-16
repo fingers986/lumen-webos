@@ -1000,7 +1000,7 @@ impl ControlCenter {
                     (output, label)
                 }).collect();
                 tvcontrols::patch(|c| c.sound_output = Some(choices.current.clone()));
-                self.show_menu(Cell::Sound, list, &choices.current, None, now);
+                self.show_menu(Cell::Sound, list, tvcontrols::sound_output_menu_key(&choices.current), None, now);
             }
             Err(why) => crate::toast(why, true),
         }

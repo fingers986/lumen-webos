@@ -164,15 +164,29 @@ pub fn picture_label(mode: &str) -> &str {
     }
 }
 
-pub fn sound_output_label(output: &str) -> &str {
+// Normalize the audio service's runtime aliases only for display and menu highlights.
+pub fn sound_output_menu_key(output: &str) -> &str {
     match output {
+        "tv_speaker_bt_surround" => "tv_speaker_bluetooth",
+        "bt_audio" => "bt_soundbar",
+        "external_earc" | "external_arc_bno" | "external_arc_sound_mode_sync" => "external_arc",
+        "tv_speaker_external_arc_harmony" => "tv_speaker_external_arc",
+        "tv_speaker_optical" => "tv_external_speaker",
+        "external_headphone" => "headphone",
+        "tv_external_headphone" => "tv_speaker_headphone",
+        other => other,
+    }
+}
+
+pub fn sound_output_label(output: &str) -> &'static str {
+    match sound_output_menu_key(output) {
         "tv_speaker" => "TV Speaker",
         "tv_speakerbar" => "TV Speaker + Soundbar",
-        "external_arc" | "external_earc" | "external_arc_sound_mode_sync" => "HDMI ARC Device",
+        "external_arc" => "HDMI ARC Device",
         "external_optical" => "Optical Out Device",
-        "bt_soundbar" | "bt_audio" => "Bluetooth Device",
+        "bt_soundbar" => "Bluetooth Device",
         "tv_speaker_bluetooth" => "TV Speaker + Bluetooth Device",
-        "tv_external_speaker" | "tv_speaker_optical" => "TV Speaker + Optical Out Device",
+        "tv_external_speaker" => "TV Speaker + Optical Out Device",
         "tv_speaker_external_arc" => "TV Speaker + HDMI ARC Device",
         "tv_speaker_optical_arc" => "TV Speaker + Optical / HDMI ARC",
         "wow_cast" => "LG WOWCAST Device",
@@ -181,13 +195,55 @@ pub fn sound_output_label(output: &str) -> &str {
         "mobile_phone" => "Mobile Device",
         "usb_speaker" => "USB Speaker",
         "lineout" => "Line Out",
-        "headphone" | "external_headphone" => "Wired Headphones",
-        "tv_speaker_headphone" | "tv_external_headphone" => "TV Speaker + Wired Headphones",
+        "headphone" => "Wired Headphones",
+        "tv_speaker_headphone" => "TV Speaker + Wired Headphones",
         "tv_speakerbar_headphone" => "Soundbar + Wired Headphones",
         "builtin_soundbar" => "Built-in Soundbar",
         "external_speaker" | "soundbar" => "External Speaker",
         "flex_connector" => "Flex Connector",
-        other => other,
+        "external_arc_sound_alive" => "TV Sound Mode Share",
+        _ => "Unknown Output",
+    }
+}
+
+#[cfg(test)]
+mod sound_output_label_tests {
+    use super::{sound_output_label, sound_output_menu_key};
+
+    #[test]
+    fn all_g3_sound_output_catalogue_entries_have_user_facing_names() {
+        for code in [
+            "tv_speaker", "tv_speakerbar", "external_optical", "external_arc", "bt_soundbar",
+            "wisa_speaker", "mobile_phone", "lineout", "builtin_soundbar", "headphone", "bt_audio",
+            "tv_external_speaker", "tv_speaker_headphone", "tv_speaker_bluetooth",
+            "tv_speakerbar_headphone", "tv_speaker_external_arc", "usb_speaker",
+            "tv_speaker_optical_arc", "wow_cast", "tv_speaker_wow_cast", "flex_connector",
+        ] {
+            let label = sound_output_label(code);
+            assert_ne!(label, "Unknown Output", "{code}");
+            assert!(!label.contains('_'), "{label}");
+        }
+        assert_eq!(sound_output_label("future_backend_code"), "Unknown Output");
+    }
+
+    #[test]
+    fn runtime_routes_share_the_same_names_and_menu_highlights_as_their_options() {
+        for (route, option) in [
+            ("tv_speaker_bt_surround", "tv_speaker_bluetooth"),
+            ("bt_audio", "bt_soundbar"),
+            ("external_earc", "external_arc"),
+            ("external_arc_bno", "external_arc"),
+            ("external_arc_sound_mode_sync", "external_arc"),
+            ("tv_speaker_external_arc_harmony", "tv_speaker_external_arc"),
+            ("tv_speaker_optical", "tv_external_speaker"),
+            ("external_headphone", "headphone"),
+            ("tv_external_headphone", "tv_speaker_headphone"),
+        ] {
+            assert_eq!(sound_output_menu_key(route), option);
+            assert_eq!(sound_output_label(route), sound_output_label(option));
+        }
+        assert_eq!(sound_output_label("external_arc_sound_alive"), "TV Sound Mode Share");
+        assert_eq!(sound_output_label("tv_speaker_bt_surround"), "TV Speaker + Bluetooth Device");
     }
 }
 
