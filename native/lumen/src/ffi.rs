@@ -290,7 +290,6 @@ extern "C" {
     pub fn SDL_GetBasePath() -> *mut c_char;
     pub fn SDL_GetCurrentDisplayMode(display: c_int, mode: *mut SDL_DisplayMode) -> c_int;
     pub fn SDL_GetError() -> *const c_char;
-    pub fn SDL_GetKeyboardFocus() -> *mut SDL_Window;
     pub fn SDL_GetMouseFocus() -> *mut SDL_Window;
     pub fn SDL_GetMouseState(x: *mut c_int, y: *mut c_int) -> u32;
     pub fn SDL_GetPerformanceCounter() -> u64;

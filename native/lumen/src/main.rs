@@ -333,12 +333,6 @@ pub struct App {
     boot_written: bool,
 }
 
-// A bare Home relaunch of the focused, painted launcher is navigation, not a window handoff.
-fn relaunch_needs_fullscreen(parameters: &Value, shown_once: bool, hidden: bool, keyboard_focus: bool) -> bool {
-    let bare_home = parameters.is_null() || parameters.as_object().is_some_and(|p| p.is_empty());
-    !(bare_home && shown_once && !hidden && keyboard_focus)
-}
-
 fn ticks() -> u32 {
     unsafe { SDL_GetTicks() }
 }
@@ -1571,16 +1565,11 @@ impl App {
         if self.side.is_some() {
             return self.side_relaunched(&parameters);
         }
-        let focused = unsafe { SDL_GetKeyboardFocus() } == self.window;
-        if relaunch_needs_fullscreen(&parameters, self.shown_once, self.hidden, focused) {
-            #[cfg(feature = "webos")]
-            let came_forward = unsafe { lumen_shell_state(SHELL_FULL_SCREEN) };
-            #[cfg(not(feature = "webos"))]
-            let came_forward = SHELL_FULL_SCREEN;
-            note!("relaunch {}: asked for full screen, {}", parameters, came_forward);
-        } else {
-            note!("relaunch: Home handled in the focused Lumen window");
-        }
+        #[cfg(feature = "webos")]
+        let came_forward = unsafe { lumen_shell_state(SHELL_FULL_SCREEN) };
+        #[cfg(not(feature = "webos"))]
+        let came_forward = SHELL_FULL_SCREEN;
+        note!("relaunch {}: asked for full screen, {}", parameters, came_forward);
         self.refresh_launch_points();
         if let Some((col, exit)) = dock::arrival(&parameters) {
             return self.arrive_from_dock(col, exit);
@@ -2454,19 +2443,6 @@ mod tests {
         assert_eq!(shortcut_input_id(&[other.clone()], Some(&available)), None);
         assert_eq!(shortcut_input_id(&[], Some(&available)), None);
         assert_eq!(shortcut_input_id(&[hdmi, other], Some(&available)), None);
-    }
-
-    #[test]
-    fn home_relaunch_skips_fullscreen_only_for_a_focused_painted_window() {
-        let plain = json!({});
-        assert!(!relaunch_needs_fullscreen(&plain, true, false, true));
-        assert!(!relaunch_needs_fullscreen(&Value::Null, true, false, true));
-        for (painted, hidden, focused) in [(false, false, true), (true, true, true), (true, false, false), (false, true, false)] {
-            assert!(relaunch_needs_fullscreen(&plain, painted, hidden, focused));
-        }
-        for parameters in [json!({"view":"controls"}), json!({"view":"ambient"}), dock::hand_off(0, home::DockExit::Down)] {
-            assert!(relaunch_needs_fullscreen(&parameters, true, false, true));
-        }
     }
 
     #[test]
