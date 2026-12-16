@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CACHE: &str = "/tmp/lumen-controls-v2.json";
+const CACHE: &str = "/tmp/lumen-controls-v3.json";
 const LIMIT: u64 = 2048;
 const MAX_AGE_MS: u64 = 12_000;
 const RETRY: Duration = Duration::from_secs(8);
@@ -14,7 +14,6 @@ const SETTLE: Duration = Duration::from_millis(140);
 const FOREGROUND: &str = "luna://com.webos.applicationManager/getForegroundAppInfo";
 const SETTINGS: &str = "luna://com.webos.settingsservice/getSystemSettings";
 const PICTURE: (&str, &[&str]) = ("picture", &["pictureMode", "backlight", "eyeComfortMode"]);
-const AUDIO: (&str, &[&str]) = ("sound", &["soundMode"]);
 const TIME: (&str, &[&str]) = ("time", &["sleepTimer"]);
 
 fn stamp() -> Option<u64> {
@@ -51,9 +50,8 @@ impl Scope {
     }
 }
 
-fn fields(picture: &Value, audio: &Value, time: &Value, available: bool) -> Option<Controls> {
+fn fields(picture: &Value, time: &Value, output: &str) -> Option<Controls> {
     let p = &picture["settings"];
-    let s = &audio["settings"];
     let backlight = p["backlight"].as_i64().or_else(|| p["backlight"].as_str()?.parse().ok())?;
     let eye_comfort = match (&p["eyeComfortMode"]).as_str() {
         Some("on" | "true") => true,
@@ -67,15 +65,13 @@ fn fields(picture: &Value, audio: &Value, time: &Value, available: bool) -> Opti
         backlight: Some(i32::try_from(backlight).ok().filter(|level| (0..=100).contains(level))?),
         eye_comfort: Some(eye_comfort),
         sleep: Some(crate::tvcontrols::sleep_readback(&sleep)?),
-        sound_mode_available: Some(available),
-        sound: if available { Some(word(&s["soundMode"])?.into()) } else { None },
+        sound_output: Some(output.into()),
     })
 }
 
 fn encode(scope: &Scope, c: &Controls, now: u64) -> Value {
     json!({"at": now, "scope": scope.key(), "state": {
         "backlight": c.backlight, "eyeComfortMode": c.eye_comfort, "sleepTimer": c.sleep,
-        "soundMode": c.sound, "soundModeAvailable": c.sound_mode_available,
     }})
 }
 
@@ -90,9 +86,8 @@ fn compatible(snapshot: &Value, scope: &Scope, now: u64) -> Option<Controls> {
     let v = &snapshot["state"];
     fields(
         &json!({"settings": {"pictureMode": scope.picture, "backlight": v["backlight"], "eyeComfortMode": v["eyeComfortMode"]}}),
-        &json!({"settings": {"soundMode": v["soundMode"]}}),
         &json!({"settings": {"sleepTimer": v["sleepTimer"]}}),
-        !root::routed_to_arc(&scope.output) && v["soundModeAvailable"].as_bool()?,
+        &scope.output,
     )
 }
 
@@ -161,24 +156,14 @@ impl Replies {
 }
 
 fn sample(full: bool, then: impl FnOnce(Vec<Value>) + Send + 'static) {
-    let replies = Replies::new(if full { 6 } else { 3 }, then);
+    let replies = Replies::new(if full { 4 } else { 3 }, then);
     let timeout = if full { 750 } else { 170 };
     bus::call(FOREGROUND, json!({}), timeout, Replies::sink(&replies, 0));
     ask(if full { PICTURE } else { ("picture", &["pictureMode"]) }, timeout, Replies::sink(&replies, 1));
     let route_reply = Replies::sink(&replies, 2);
-    let access_reply = full.then(|| Replies::sink(&replies, 4));
-    root::live_sound_output(true, move |result| {
-        if let Some(reply) = access_reply {
-            match &result {
-                Ok(output) => root::sound_mode_access_for_output(output, true, move |access| reply(access.map(Value::Bool))),
-                Err(why) => reply(Err(why.clone())),
-            }
-        }
-        route_reply(result.map(Value::String));
-    });
+    root::live_sound_output(true, move |result| route_reply(result.map(Value::String)));
     if full {
         ask(TIME, timeout, Replies::sink(&replies, 3));
-        ask(AUDIO, timeout, Replies::sink(&replies, 5));
     }
 }
 
@@ -239,7 +224,7 @@ pub fn start() {
     drop(producer);
     crate::tvcontrols::watch_sound_output();
     bus::subscribe(FOREGROUND, json!({"subscribe": true}), invalidate);
-    for (category, keys) in [PICTURE, AUDIO, TIME] {
+    for (category, keys) in [PICTURE, TIME] {
         bus::subscribe(SETTINGS, json!({"category": category, "keys": keys, "subscribe": true}), invalidate);
     }
 }
@@ -262,7 +247,7 @@ pub fn wait_ms() -> Option<u32> {
     sample(true, move |r| {
         let captured = (|| {
             let scope = read_scope(&r)?;
-            let c = fields(&r[1], &r[5], &r[3], r[4].as_bool()?)?;
+            let c = fields(&r[1], &r[3], &scope.output)?;
             Some((scope, c))
         })();
         match captured {
@@ -305,7 +290,7 @@ mod tests {
     fn only_fresh_same_context_snapshots_seed_a_panel() {
         let mut active = scope();
         let values = Controls { picture: Some("cinema".into()), backlight: Some(67), eye_comfort: Some(false),
-            sleep: Some("off".into()), sound_mode_available: Some(false), sound: None };
+            sleep: Some("off".into()), sound_output: Some(active.output.clone()) };
         let kept = encode(&active, &values, 1000);
         assert_eq!(compatible(&kept, &active, 1001), Some(values));
         assert!(compatible(&kept, &active, 30_000).is_none());
@@ -321,24 +306,11 @@ mod tests {
     }
 
     #[test]
-    fn arc_scope_cannot_restore_an_active_saved_sound_mode() {
-        let mut active = scope();
-        active.output = "external_arc".into();
-        let values = Controls { picture: Some("cinema".into()), backlight: Some(67), eye_comfort: Some(false),
-            sleep: Some("off".into()), sound_mode_available: Some(true), sound: Some("standard".into()) };
-        let kept = encode(&active, &values, 1000);
-        let got = compatible(&kept, &active, 1001).unwrap();
-        assert_eq!(got.sound_mode_available, Some(false));
-        assert!(got.sound.is_none());
-    }
-
-    #[test]
     fn missing_tv_values_and_missing_context_never_become_defaults() {
         let p = json!({"settings": {"pictureMode": "normal", "backlight": "72", "eyeComfortMode": "on"}});
         let time = json!({"settings": {"sleepTimer": "0"}});
-        assert!(fields(&p, &Value::Null, &time, true).is_none());
-        assert!(fields(&p, &Value::Null, &time, false).is_some());
-        assert!(fields(&p, &Value::Null, &Value::Null, false).is_none());
+        assert_eq!(fields(&p, &time, "external_arc").unwrap().sound_output.as_deref(), Some("external_arc"));
+        assert!(fields(&p, &Value::Null, "external_arc").is_none());
         assert!(Scope::current(&json!({"appId":"app"}), &p, &json!({"settings":{"soundOutput":"arc"}})).is_none());
     }
 }

@@ -2278,7 +2278,7 @@ fn run() -> i32 {
         let idle_saver_wait = app.idle_wait_ms();
         let idle_dock_wait = app.home_dock_wait_ms(ticks());
         let app_list_wait = app.launch_points_wait_ms(ticks());
-        let sound_mode_wait = if app.hidden { None } else { app.panel.as_mut().and_then(|panel| panel.sound_mode_wait_ms(ticks())) };
+        let sound_output_wait = if app.hidden { None } else { app.panel.as_mut().and_then(|panel| panel.sound_output_wait_ms(ticks())) };
         app.preview_tick(ticks());
         let cache_wait = control_cache::wait_ms();
         let panel_open_wait = if app.hidden {
@@ -2287,7 +2287,7 @@ fn run() -> i32 {
             app.panel.as_mut().and_then(|panel| panel.open_wait_ms(ticks()))
         };
         let hold_wait = hold_wait.into_iter().chain(pointer_hold_wait).chain(app.guide_wait_ms()).chain(idle_saver_wait)
-            .chain(idle_dock_wait).chain(app_list_wait).chain(app.preview.wait_ms(ticks())).chain(sound_mode_wait).chain(side_wait).chain(cache_wait).chain(panel_open_wait).min();
+            .chain(idle_dock_wait).chain(app_list_wait).chain(app.preview.wait_ms(ticks())).chain(sound_output_wait).chain(side_wait).chain(cache_wait).chain(panel_open_wait).min();
         if !app.boot_written && first_frame_shown && app.began.elapsed().as_millis() >= BOOT_WINDOW_MS {
             app.write_boot_line();
         }

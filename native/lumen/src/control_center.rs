@@ -5,7 +5,7 @@ use crate::draw::{decoded, Draw, Glass, Shape, Style};
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{pill_left, Key};
 use crate::inputs::{self, Input};
-use crate::root::{self, PictureChoices, PictureSignal, PICTURE_MODES, SOUND_MODES};
+use crate::root::{self, PictureChoices, PictureSignal, SoundOutputChoices, PICTURE_MODES};
 use crate::text::Shadow;
 use crate::tvcontrols::{self, Controls};
 use serde_json::{json, Value};
@@ -70,7 +70,7 @@ const CONTROLS_W: f32 = 4.0 * UNIT + 3.0 * GAP;
 const INPUTS_W: f32 = 3.0 * UNIT + 2.0 * GAP;
 const CAPTION_H: f32 = 30.0;
 const CONTROL_READ_WAIT_MS: u32 = 450;
-const SOUND_MODE_CHECK_MS: u32 = 2_000;
+const SOUND_OUTPUT_CHECK_MS: u32 = 2_000;
 const OPT_H: f32 = 72.0;
 const OPT_GAP: f32 = 12.0;
 const FOCUS_LIFT: f32 = 1.1;
@@ -233,7 +233,8 @@ fn clock_label(format: &str) -> &'static str {
 
 fn options(cell: Cell) -> Vec<(String, String)> {
     match cell {
-        Cell::Sound => SOUND_MODES.iter().map(|m| (m.to_string(), tvcontrols::sound_label(m).to_string())).collect(),
+        Cell::Sound => ["tv_speaker", "external_arc", "external_optical", "bt_soundbar"].iter()
+            .map(|output| (output.to_string(), tvcontrols::sound_output_label(output).into())).collect(),
         Cell::Picture => PICTURE_MODES.iter().map(|m| (m.to_string(), tvcontrols::picture_label(m).to_string())).collect(),
         Cell::Sleep => SLEEP_CHOICES.iter().map(|m| (m.to_string(), tvcontrols::sleep_label(m))).collect(),
         _ => ["auto", "12h", "24h"].iter().map(|f| (f.to_string(), clock_label(f).to_string())).collect(),
@@ -261,7 +262,6 @@ fn tile_label_candidate(label: &str, fits: impl FnOnce(&str) -> bool) -> &str {
         "Personalized" => "Personal",
         "FILMMAKER" => "Filmmaker",
         "HDR Effect" => "HDR FX",
-        "AI Sound Pro" => "AI Pro",
         _ => return label,
     };
     if fits(label) { label } else { short }
@@ -285,6 +285,7 @@ fn option_y(at: usize, scale: f32) -> f32 {
 }
 
 type PictureRequest = Arc<Mutex<Option<Result<PictureChoices, String>>>>;
+type SoundRequest = Arc<Mutex<Option<Result<SoundOutputChoices, String>>>>;
 
 enum Mark {
     Glyph(&'static str, i32),
@@ -435,10 +436,11 @@ pub struct ControlCenter {
     pointer_outside: bool,
     pointer_seen: bool,
     pointer_bounds: crate::pointer::Bounds,
-    sound_mode_check_at: Option<u32>,
+    sound_output_check_at: Option<u32>,
     controls_generation: Option<u64>,
     open_pending: Option<(u32, f32)>,
     picture_request: Option<PictureRequest>,
+    sound_request: Option<SoundRequest>,
     kind: Kind,
     grid: Grid,
     corner: (f32, f32),
@@ -522,10 +524,11 @@ impl ControlCenter {
             pointer_outside: false,
             pointer_seen: false,
             pointer_bounds: crate::pointer::Bounds::default(),
-            sound_mode_check_at: None,
+            sound_output_check_at: None,
             controls_generation: None,
             open_pending: None,
             picture_request: None,
+            sound_request: None,
             kind,
             grid: GRID,
             corner: (RIGHT_EDGE, PANEL_TOP),
@@ -578,7 +581,7 @@ impl ControlCenter {
         if quick {
             self.quick_backdrop = Some(QuickBackdrop::default());
         }
-        self.sound_mode_check_at = Some(now.wrapping_add(SOUND_MODE_CHECK_MS));
+        self.sound_output_check_at = Some(now.wrapping_add(SOUND_OUTPUT_CHECK_MS));
         if let Some(generation) = self.controls_generation {
             tvcontrols::watch_picture(generation);
         }
@@ -608,31 +611,31 @@ impl ControlCenter {
         !self.closing && shortcut == Some(opening_button)
     }
 
-    pub(crate) fn sound_mode_wait_ms(&mut self, now: u32) -> Option<u32> {
+    pub(crate) fn sound_output_wait_ms(&mut self, now: u32) -> Option<u32> {
         if self.closing {
             return None;
         }
-        let due = self.sound_mode_check_at?;
+        let due = self.sound_output_check_at?;
         let left = due.wrapping_sub(now) as i32;
         if left > 0 {
             return Some(left as u32);
         }
-        tvcontrols::read_sound_mode_access();
+        tvcontrols::read_sound_output();
         // Keep an in-panel fallback for firmware that does not send a
         // picture notification when the incoming HDR signal changes.
         tvcontrols::refresh_visible_picture();
-        self.sound_mode_check_at = Some(now.wrapping_add(SOUND_MODE_CHECK_MS));
-        Some(SOUND_MODE_CHECK_MS)
+        self.sound_output_check_at = Some(now.wrapping_add(SOUND_OUTPUT_CHECK_MS));
+        Some(SOUND_OUTPUT_CHECK_MS)
     }
 
     fn cell_enabled(cell: Cell, values: &Controls) -> bool {
-        cell != Cell::Sound || values.sound_mode_available == Some(true)
+        cell != Cell::Sound || values.sound_output.is_some()
     }
 
     fn value_ready(cell: Cell, values: &Controls) -> bool {
         match cell {
             Cell::Picture => values.picture.is_some(),
-            Cell::Sound => values.sound_mode_available == Some(true) && values.sound.is_some(),
+            Cell::Sound => values.sound_output.is_some(),
             Cell::Backlight => values.backlight.is_some(),
             Cell::Eye => values.eye_comfort.is_some(),
             Cell::Sleep => values.sleep.is_some(),
@@ -687,6 +690,7 @@ impl ControlCenter {
         let moved = self.focused_bead() != before;
         if moved {
             self.picture_request = None;
+            self.sound_request = None;
         }
         if moved || was_outside {
             self.lift_focused(before, now);
@@ -825,14 +829,14 @@ impl ControlCenter {
     }
 
     fn controls_key(&mut self, key: Key, now: u32, values: &Controls) -> Outcome {
-        if self.picture_request.is_some() {
-            match key {
-                Key::Ok => return Outcome::Stay,
-                Key::Back => {
-                    self.picture_request = None;
-                    return Outcome::Stay;
-                }
-                _ => self.picture_request = None,
+        if self.picture_request.is_some() || self.sound_request.is_some() {
+            if key == Key::Ok {
+                return Outcome::Stay;
+            }
+            self.picture_request = None;
+            self.sound_request = None;
+            if key == Key::Back {
+                return Outcome::Stay;
             }
         }
         if self.menu.as_ref().is_some_and(|m| m.ends_at.is_some()) {
@@ -907,6 +911,10 @@ impl ControlCenter {
         if !Self::value_ready(cell, &values) {
             return Outcome::Stay;
         }
+        if cell == Cell::Sound && cfg!(feature = "webos") {
+            self.request_sound_menu();
+            return Outcome::Stay;
+        }
         match cell {
             Cell::Eye => {
                 let Some(before) = values.eye_comfort else { return Outcome::Stay };
@@ -950,10 +958,45 @@ impl ControlCenter {
 
     fn chosen(&self, cell: Cell, values: &Controls) -> String {
         match cell {
-            Cell::Sound => values.sound.clone().unwrap_or_default(),
+            Cell::Sound => values.sound_output.clone().unwrap_or_default(),
             Cell::Picture => values.picture.clone().unwrap_or_default(),
             Cell::Sleep => values.sleep.clone().unwrap_or_default(),
             _ => self.clock_format.clone(),
+        }
+    }
+
+    fn request_sound_menu(&mut self) {
+        if self.sound_request.is_some() {
+            return;
+        }
+        let result = Arc::new(Mutex::new(None));
+        self.sound_request = Some(Arc::clone(&result));
+        root::sound_output_choices(move |reply| {
+            if let Ok(mut result) = result.lock() {
+                *result = Some(reply);
+            }
+            crate::wake();
+        });
+    }
+
+    fn reveal_sound_menu(&mut self, now: u32) {
+        let result = self.sound_request.as_ref().and_then(|slot| slot.lock().ok().and_then(|mut reply| reply.take()));
+        let Some(result) = result else { return };
+        self.sound_request = None;
+        if self.closing || self.menu.is_some() || cell_at(self.grid, self.row, self.x).0 != Cell::Sound
+            || tvcontrols::values().sound_output.is_none() {
+            return;
+        }
+        match result {
+            Ok(choices) => {
+                let list = choices.outputs.into_iter().map(|output| {
+                    let label = tvcontrols::sound_output_label(&output).to_string();
+                    (output, label)
+                }).collect();
+                tvcontrols::patch(|c| c.sound_output = Some(choices.current.clone()));
+                self.show_menu(Cell::Sound, list, &choices.current, None, now);
+            }
+            Err(why) => crate::toast(why, true),
         }
     }
 
@@ -1004,7 +1047,7 @@ impl ControlCenter {
         if n == 0 {
             return;
         }
-        let option_scale = if picture_signal.is_some() {
+        let option_scale = if picture_signal.is_some() || cell == Cell::Sound {
             // A TV may expose more modes than the old fixed list. Keep all
             // offered rows (and their hit areas) inside the panel.
             let available = DESIGN_H - self.corner.1 - 28.0;
@@ -1108,13 +1151,11 @@ impl ControlCenter {
         let generation = tvcontrols::generation();
         match cell {
             Cell::Sound => {
-                let before = values.sound;
-                tvcontrols::patch(|c| c.sound = Some(value.clone()));
-                tvcontrols::set_sound_mode(&value, move |done| {
-                    if done.is_err() && tvcontrols::patch_for(generation, |c| {
-                        if c.sound_mode_available == Some(true) { c.sound = before }
-                    }) && tvcontrols::values().sound_mode_available == Some(true) {
-                        toast_later("This TV didn't accept that sound mode");
+                // Do not show the requested output until the audio service
+                // confirms what the TV is actually using.
+                tvcontrols::set_sound_output(&value, move |done| {
+                    if let Err(why) = done {
+                        crate::toast(why, true);
                     }
                 });
                 Outcome::Stay
@@ -1192,6 +1233,7 @@ impl ControlCenter {
             tvcontrols::stop_watching_picture(generation);
         }
         self.picture_request = None;
+        self.sound_request = None;
         if self.open_pending.take().is_some() {
             self.shown.set(0.0);
             self.drawn_at_rest = true;
@@ -1289,8 +1331,7 @@ impl ControlCenter {
 
     fn tile_row<'a>(&'a self, cell: Cell, values: &'a Controls) -> Row<'a> {
         let (sub, signal_tag, on) = match cell {
-            Cell::Sound if values.sound_mode_available == Some(false) => ("Unavailable".into(), None, false),
-            Cell::Sound => (values.sound.as_deref().filter(|_| values.sound_mode_available == Some(true)).map_or("—", tvcontrols::sound_label).into(), None, false),
+            Cell::Sound => (values.sound_output.as_deref().map_or("—", tvcontrols::sound_output_label).into(), None, false),
             Cell::Picture => {
                 let (name, tag) = values.picture.as_deref().map_or(("—", None), picture_tile_parts);
                 (name.to_string(), tag, false)
@@ -1590,6 +1631,7 @@ impl ControlCenter {
         }
         self.settle(now);
         self.reveal_picture_menu(now);
+        self.reveal_sound_menu(now);
         match self.kind {
             Kind::Controls => self.draw_controls(d, now),
             Kind::Inputs(_) => self.draw_inputs(d, now),
@@ -1712,22 +1754,44 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_sound_mode_cannot_open_or_apply_a_choice_in_either_controls_panel() {
+    fn unconfirmed_sound_output_cannot_open_or_apply_a_choice_in_either_controls_panel() {
         let look = Look::defaults();
         let previous = tvcontrols::values();
-        tvcontrols::patch(|values| values.sound_mode_available = Some(false));
+        tvcontrols::patch(|values| values.sound_output = None);
         for grid in [GRID, QUICK_GRID] {
             let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
             panel.grid = grid;
             panel.pointer_hits.add(PointerTarget::Cell(0, 0), [0.0, 0.0, 100.0, 90.0], None);
-            assert_eq!(panel.tile_row(Cell::Sound, &tvcontrols::values()).sub.as_deref(), Some("Unavailable"));
+            assert_eq!(panel.tile_row(Cell::Sound, &tvcontrols::values()).sub.as_deref(), Some("—"));
             assert!(panel.pointer_hit(45.0, 45.0).is_none());
             assert_eq!(panel.react(Key::Ok, 0), Outcome::Stay);
             assert!(panel.menu.is_none());
-            assert_eq!(panel.apply(Cell::Sound, "music", None), Outcome::Stay);
-            assert_eq!(tvcontrols::values().sound, previous.sound);
+            assert_eq!(panel.apply(Cell::Sound, "external_arc", None), Outcome::Stay);
+            assert!(tvcontrols::values().sound_output.is_none());
         }
         tvcontrols::patch(|values| *values = previous);
+    }
+
+    #[test]
+    fn sound_popup_uses_the_tvs_outputs_in_home_and_overlay() {
+        let before = tvcontrols::values();
+        tvcontrols::patch(|v| v.sound_output = Some("external_arc".into()));
+        for grid in [GRID, QUICK_GRID] {
+            let mut p = panel();
+            p.grid = grid;
+            p.go_to(0, 0);
+            p.sound_request = Some(Arc::new(Mutex::new(Some(Ok(SoundOutputChoices {
+                current: "external_arc".into(),
+                outputs: vec!["tv_speaker_bluetooth".into(), "external_arc".into(), "external_optical".into()],
+            })))));
+            p.reveal_sound_menu(1000);
+            let menu = p.menu.as_ref().unwrap();
+            assert_eq!(menu.options.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+                ["tv_speaker_bluetooth", "external_arc", "external_optical"]);
+            assert_eq!(menu.options[0].1, "TV Speaker + Bluetooth Device");
+            assert_eq!(menu.index, 1);
+        }
+        tvcontrols::patch(|values| *values = before);
     }
 
     #[test]
@@ -1775,8 +1839,8 @@ mod tests {
 
     #[test]
     fn dpad_skips_locked_sound_on_both_grids_and_starts_on_picture() {
-        let locked = Controls { sound_mode_available: Some(false), ..Controls::default() };
-        let unlocked = Controls { sound_mode_available: Some(true), ..Controls::default() };
+        let locked = Controls::default();
+        let unlocked = Controls { sound_output: Some("external_arc".into()), ..Controls::default() };
         for grid in [GRID, QUICK_GRID] {
             let mut p = panel();
             p.grid = grid;
@@ -1804,7 +1868,7 @@ mod tests {
 
     #[test]
     fn sound_menu_closes_before_focus_moves_to_picture_on_an_output_change() {
-        let locked = Controls { sound_mode_available: Some(false), ..Controls::default() };
+        let locked = Controls::default();
         for grid in [GRID, QUICK_GRID] {
             let mut p = panel();
             p.grid = grid;
@@ -1835,13 +1899,9 @@ mod tests {
             let eye_index = grid[eye_row].iter().position(|&(c, _)| c == Cell::Eye).unwrap();
             panel.go_to(eye_row, start_of(grid, eye_row, eye_index));
             assert_eq!(panel.caption(&values), Some((Cell::Eye, "Eye Comfort")));
-            values.sound_mode_available = Some(false);
-            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("Unavailable"));
-            values.sound_mode_available = Some(true);
-            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("—"));
-            assert!(!ControlCenter::value_ready(Cell::Sound, &values));
-            values.sound = Some("standard".into());
-            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("Standard"));
+            values.sound_output = Some("external_arc".into());
+            assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("HDMI ARC Device"));
+            assert!(ControlCenter::value_ready(Cell::Sound, &values));
         }
     }
 

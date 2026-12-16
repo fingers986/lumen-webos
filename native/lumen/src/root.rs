@@ -18,7 +18,6 @@ const SET_SETTINGS: &str = "luna://com.webos.settingsservice/setSystemSettings";
 const SCREEN_OFF: &str = "luna://com.webos.service.tvpower/power/turnOffScreen";
 pub const PICTURE_MODES: [&str; 7] = ["vivid", "normal", "eco", "cinema", "sports", "game", "filmMaker"];
 pub const SLEEP_MINUTES: [&str; 9] = ["off", "10", "20", "30", "60", "90", "120", "180", "240"];
-pub const SOUND_MODES: [&str; 7] = ["standard", "news", "movie", "music", "sports", "game", "aiSound"];
 const NATIVE_DIR: &str = "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native";
 const TV_SCRIPTS: [&str; 8] = ["watch.sh", "stadia.sh", "resume.sh", "home-setup.sh", "privacy.sh", "gear.sh", "home.sh", "mahta-keys.py"];
 const BOOT_DIR: &str = "/var/lib/webosbrew/init.d";
@@ -163,25 +162,9 @@ fn lg_quick_settings_command() -> String {
     format!("{command} </dev/null")
 }
 
-fn sound_mode_access_command() -> String {
-    luna_command("luna://com.webos.settingsservice/getSystemSettingDesc", json!({"category": "sound", "keys": ["soundMode"]}))
-}
-
-fn sound_mode_access_in_reply(text: &str) -> Result<bool, String> {
-    let reply = crate::bus::answered(text)?;
-    let ui = reply["results"].as_array()
-        .and_then(|results| results.iter().find(|item| item["key"] == "soundMode"))
-        .map(|item| &item["ui"]).ok_or("the TV did not return Sound Mode access")?;
-    if ui["visible"].as_bool() == Some(false) {
-        return Ok(false);
-    }
-    ui["active"].as_bool().ok_or_else(|| "the TV did not report whether Sound Mode is active".to_string())
-}
-
 fn setting_category(key: &str) -> Option<&'static str> {
     match key {
         "pictureMode" | "backlight" | "eyeComfortMode" => Some("picture"),
-        "soundMode" => Some("sound"),
         "sleepTimer" => Some("time"),
         _ => None,
     }
@@ -190,7 +173,6 @@ fn setting_category(key: &str) -> Option<&'static str> {
 fn setting_value_allowed(key: &str, value: &str) -> bool {
     match key {
         "pictureMode" => PICTURE_MODES.contains(&value),
-        "soundMode" => SOUND_MODES.contains(&value),
         "sleepTimer" => SLEEP_MINUTES.contains(&value),
         "backlight" => value.parse::<u8>().is_ok_and(|level| level <= 100 && level.to_string() == value),
         "eyeComfortMode" => value == "on" || value == "off",
@@ -505,11 +487,6 @@ fn live_sound_output_in_reply(reply: &Value) -> Result<String, String> {
         .ok_or_else(|| "The TV did not report the routed sound output".into())
 }
 
-pub(crate) fn routed_to_arc(output: &str) -> bool {
-    // LG reports both ARC and eARC as external_arc on the G3.
-    matches!(output, "external_arc" | "external_earc")
-}
-
 pub(crate) fn live_sound_output(fast: bool, then: impl FnOnce(Result<String, String>) + Send + 'static) {
     bus::call(SOUND_OUTPUT, json!({}), if fast { 170 } else { 300 }, move |reply| {
         match reply.and_then(|reply| live_sound_output_in_reply(&reply)) {
@@ -519,44 +496,6 @@ pub(crate) fn live_sound_output(fast: bool, then: impl FnOnce(Result<String, Str
             }),
         }
     });
-}
-
-pub(crate) fn sound_mode_access_for_output(output: &str, fast: bool, then: impl FnOnce(Result<bool, String>) + Send + 'static) {
-    // The descriptor can still say active=true and report a saved TV Sound
-    // Mode at boot while the sound is already being sent to the receiver.
-    if routed_to_arc(output) {
-        return then(Ok(false));
-    }
-    const URI: &str = "luna://com.webos.settingsservice/getSystemSettingDesc";
-    bus::call(URI, json!({"category": "sound", "keys": ["soundMode"]}), if fast { 500 } else { 750 }, move |reply| {
-        match reply.and_then(|reply| sound_mode_access_in_reply(&reply.to_string())) {
-            Ok(access) => then(Ok(access)),
-            Err(_) => run(Some(sound_mode_access_command()), if fast { 750 } else { 1500 }, move |out| {
-                then(out.and_then(|text| sound_mode_access_in_reply(&text)));
-            }),
-        }
-    });
-}
-
-pub(crate) struct SoundModeState {
-    pub(crate) output: String,
-    pub(crate) available: bool,
-}
-
-pub(crate) fn sound_mode_state(then: impl FnOnce(Result<SoundModeState, String>) + Send + 'static) {
-    live_sound_output(false, move |output| match output {
-        Ok(output) => {
-            let observed = output.clone();
-            sound_mode_access_for_output(&output, false, move |access| {
-                then(access.map(|available| SoundModeState { output: observed, available }));
-            });
-        }
-        Err(why) => then(Err(why)),
-    });
-}
-
-pub fn sound_mode_access(then: impl FnOnce(Result<bool, String>) + Send + 'static) {
-    sound_mode_state(move |state| then(state.map(|s| s.available)));
 }
 
 pub(crate) fn observe_sound_output(changed: fn()) {
@@ -575,17 +514,60 @@ pub(crate) fn observe_sound_output(changed: fn()) {
         }
     });
     let mut last_route = None::<String>;
-    bus::subscribe("luna://com.webos.service.audio/master/getVolume", json!({"subscribe": true}), move |reply| {
-        if let Ok(reply) = reply {
-            let output = output_name(&reply["volumeStatus"]["soundOutput"])
-                .or_else(|| output_name(&reply["soundOutput"]));
-            if let Some(output) = output {
-                if last_route.as_deref() != Some(output) {
-                    last_route = Some(output.into());
-                    changed();
-                }
+    bus::subscribe(SOUND_OUTPUT, json!({"subscribe": true}), move |reply| {
+        if let Ok(route) = reply.and_then(|reply| live_sound_output_in_reply(&reply)) {
+            if last_route.as_ref() != Some(&route) {
+                last_route = Some(route);
+                changed();
             }
         }
+    });
+}
+
+pub(crate) struct SoundOutputChoices {
+    pub current: String,
+    pub outputs: Vec<String>,
+}
+
+fn selectable_sound_outputs(reply: &Value) -> Option<Vec<String>> {
+    // Both LG catalogues use the same ordered arrayExt row format.
+    available_picture_modes(reply)
+}
+
+fn sound_output_options(then: impl FnOnce(Result<Vec<String>, String>) + Send + 'static) {
+    picture_read(GET_VALUES, json!({"category":"sound","key":"soundOutput"}), move |reply| {
+        then(reply.and_then(|r| selectable_sound_outputs(&r).ok_or_else(|| "No sound outputs available".into())));
+    });
+}
+
+pub(crate) fn sound_output_choices(then: impl FnOnce(Result<SoundOutputChoices, String>) + Send + 'static) {
+    sound_output_options(move |outputs| match outputs {
+        Ok(outputs) => live_sound_output(false, move |current| then(current.map(|current| SoundOutputChoices { current, outputs }))),
+        Err(why) => then(Err(why)),
+    });
+}
+
+fn sound_output_payload(outputs: &[String], requested: &str) -> Result<Value, String> {
+    if !outputs.iter().any(|value| value == requested) {
+        return Err("That sound output is no longer available".into());
+    }
+    Ok(json!({"soundOutput":requested}))
+}
+
+pub(crate) fn set_sound_output(requested: String, then: impl FnOnce(Result<(), String>) + Send + 'static) {
+    sound_output_options(move |outputs| {
+        let payload = match outputs.and_then(|outputs| sound_output_payload(&outputs, &requested)) {
+            Ok(payload) => payload,
+            Err(why) => return then(Err(why)),
+        };
+        const SET_OUTPUT: &str = "luna://com.webos.service.audio/setSoundOutput";
+        // Only called from an explicit menu selection. Never restore a
+        // previous route or change it just because controls were opened.
+        run(Some(luna_command(SET_OUTPUT, payload)), 6000, move |out| {
+            then(out.and_then(|text| bus::answered(&text)).and_then(|reply| {
+                if reply["returnValue"].as_bool() == Some(true) { Ok(()) } else { Err("Couldn't change the sound output".into()) }
+            }));
+        });
     });
 }
 
@@ -924,33 +906,23 @@ mod tests {
     }
 
     #[test]
-    fn actual_arc_route_takes_precedence_over_saved_output_and_ui_descriptor() {
-        let reply = json!({"returnValue":true,"lastSoundOutput":"tv_speaker",
-            "soundOutput":"external_arc","settingsSoundOutputs":["tv_speaker"]});
-        let output = live_sound_output_in_reply(&reply).unwrap();
-        assert_eq!(output, "external_arc");
-        let (send, recv) = std::sync::mpsc::channel();
-        sound_mode_access_for_output(&output, false, move |r| send.send(r).unwrap());
-        assert_eq!(recv.try_recv().unwrap(), Ok(false));
-        assert!(routed_to_arc("external_earc"));
-        assert!(!routed_to_arc("tv_speaker"));
-        assert!(!routed_to_arc("optical"));
-        assert!(live_sound_output_in_reply(&json!({"returnValue":true,
-            "lastSoundOutput":"external_arc", "settingsSoundOutputs":["external_arc"]})).is_err());
-        assert!(live_sound_output_in_reply(&json!({"returnValue":false,"soundOutput":"external_arc"})).is_err());
-    }
-
-    #[test]
-    fn sound_mode_uses_lgs_control_state_not_the_individual_mode_flags() {
-        let response = |visible: bool, active: bool| json!({"returnValue": true, "results": [
-            {"key":"soundMode", "ui":{"visible":visible, "active":active},
-             "values":{"arrayExt":[{"active":true, "visible":true, "value":"standard"}]}}
-        ]}).to_string();
-        assert_eq!(sound_mode_access_in_reply(&response(true, false)), Ok(false));
-        assert_eq!(sound_mode_access_in_reply(&response(true, true)), Ok(true));
-        assert_eq!(sound_mode_access_in_reply(&response(false, true)), Ok(false));
-        assert!(sound_mode_access_in_reply(r#"{"returnValue":true,"results":[{"key":"soundMode","ui":{}}]}"#).is_err());
-        assert!(sound_mode_access_in_reply(r#"{"returnValue":false}"#).is_err());
+    fn sound_output_uses_actual_route_and_only_accepts_a_selectable_tv_option() {
+        let live = json!({"returnValue":true, "soundOutput":"external_arc","lastSoundOutput":"tv_speaker",
+            "settingsSoundOutputs":["tv_speaker"]});
+        assert_eq!(live_sound_output_in_reply(&live).unwrap(), "external_arc");
+        assert!(live_sound_output_in_reply(&json!({"returnValue":true, "lastSoundOutput":"external_arc"})).is_err());
+        let options = json!({"values":{"arrayExt":[
+            {"value":"tv_speaker","active":true,"visible":true},
+            {"value":"external_arc","active":true,"visible":true},
+            {"value":"external_optical","active":false,"visible":true},
+            {"value":"headphone","active":true,"visible":false},
+            {"value":"external_arc","active":true,"visible":true},
+            {"value":"bad';mode","active":true,"visible":true}
+        ]}});
+        let outputs = selectable_sound_outputs(&options).unwrap();
+        assert_eq!(outputs, ["tv_speaker", "external_arc"]);
+        assert_eq!(sound_output_payload(&outputs,"external_arc").unwrap(),json!({"soundOutput":"external_arc"}));
+        assert!(sound_output_payload(&outputs,"external_optical").is_err());
     }
 
     #[test]
@@ -959,7 +931,6 @@ mod tests {
             set_setting_command("pictureMode", "vivid").as_deref(),
             Some(r#"luna-send -n 1 'luna://com.webos.settingsservice/setSystemSettings' '{"category":"picture","settings":{"pictureMode":"vivid"}}'"#)
         );
-        assert!(set_setting_command("soundMode", "aiSound").is_some());
         assert!(set_setting_command("backlight", "0").is_some() && set_setting_command("backlight", "100").is_some());
         assert_eq!(
             set_setting_command("sleepTimer", "30").as_deref(),
