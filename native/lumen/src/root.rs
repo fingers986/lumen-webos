@@ -529,14 +529,83 @@ pub(crate) struct SoundOutputChoices {
     pub outputs: Vec<String>,
 }
 
-fn selectable_sound_outputs(reply: &Value) -> Option<Vec<String>> {
-    // Both LG catalogues use the same ordered arrayExt row format.
-    available_picture_modes(reply)
+const SOUND_OUTPUT_CONFIG_NAMES: &[&str] = &[
+    "system.supportBluetoothFeatures",
+    "profile.list",
+    "system.arcPort",
+    "tv.model.supportWiSA",
+    "tv.model.supportHeadPhone",
+    "tv.model.supportAudioLineOut",
+    "tv.model.supportOpticalJack",
+    "com.webos.service.wowplay.supportWowCast",
+    "com.webos.service.wowplay.supportDolbyAtmosFlexConnect",
+];
+
+fn sound_feature(value: &Value) -> bool {
+    value.as_bool() == Some(true)
+        || matches!(value.as_str(), Some("On" | "on" | "true"))
+        || value.as_u64().is_some_and(|value| value > 0)
+}
+
+fn selectable_sound_outputs(catalogue: &Value, configs: &Value, arc_with_tv: bool, wow_with_tv: bool) -> Option<Vec<String>> {
+    // Match LG Sound Out's device groups, not the settings catalogue of
+    // backend routes. The catalogue may mark unsupported hardware as active.
+    let listed = available_picture_modes(catalogue)?;
+    let has = |key: &str| sound_feature(&configs[key]);
+    let includes = |key: &str, value: &str| configs[key].as_array()
+        .is_some_and(|items| items.iter().any(|entry| entry.as_str() == Some(value)));
+    let optical = has("tv.model.supportOpticalJack");
+    let headphones = has("tv.model.supportHeadPhone");
+    let arc = has("system.arcPort");
+    let wow = has("com.webos.service.wowplay.supportWowCast");
+    let bt = "system.supportBluetoothFeatures";
+    let rows = [
+        ("tv_speaker", true),
+        ("bt_soundbar", includes(bt, "btsound")),
+        ("wow_cast", wow),
+        ("wisa_speaker", has("tv.model.supportWiSA")),
+        ("mobile_phone", true),
+        ("external_optical", optical),
+        ("external_arc", arc),
+        ("lineout", headphones && has("tv.model.supportAudioLineOut")),
+        ("headphone", headphones),
+        ("usb_speaker", includes("profile.list", "usbSoundOutput")),
+        ("tv_speaker_bluetooth", includes(bt, "bluetoothPlusTvSpeaker")),
+        ("flex_connector", has("com.webos.service.wowplay.supportDolbyAtmosFlexConnect")),
+        ("tv_speaker_wow_cast", wow && wow_with_tv),
+        ("tv_external_speaker", optical),
+        ("tv_speaker_external_arc", arc && arc_with_tv),
+        ("tv_speaker_headphone", headphones),
+    ];
+    let outputs: Vec<_> = rows.into_iter()
+        .filter(|(code, supported)| *supported && listed.iter().any(|value| value == code))
+        .map(|(code, _)| code.to_owned()).collect();
+    (!outputs.is_empty()).then_some(outputs)
 }
 
 fn sound_output_options(then: impl FnOnce(Result<Vec<String>, String>) + Send + 'static) {
     picture_read(GET_VALUES, json!({"category":"sound","key":"soundOutput"}), move |reply| {
-        then(reply.and_then(|r| selectable_sound_outputs(&r).ok_or_else(|| "No sound outputs available".into())));
+        let catalogue = match reply {
+            Ok(reply) => reply,
+            Err(why) => return then(Err(why)),
+        };
+        picture_read("luna://com.webos.service.config/getConfigs", json!({"configNames": SOUND_OUTPUT_CONFIG_NAMES}), move |reply| {
+            let configs = match reply {
+                Ok(reply) if reply["configs"].is_object() => reply["configs"].clone(),
+                _ => return then(Err("Could not read the TV's sound output capabilities".into())),
+            };
+            picture_read(GET_SETTINGS, json!({"category": "sound", "keys": ["hearingAid"]}), move |reply| {
+                let hearing_aid = reply.ok().is_some_and(|r| r["settings"]["hearingAid"].as_str() == Some("external_arc"));
+                picture_read("luna://com.webos.service.arccontroller/getARCState", json!({}), move |reply| {
+                    let arc_with_tv = hearing_aid || reply.ok().is_some_and(|r| sound_feature(&r["lgHarmonyDevice"]));
+                    picture_read("luna://com.webos.service.wowplay/getLatestConnectionInfo", json!({}), move |reply| {
+                        let wow_with_tv = reply.ok().is_some_and(|r| sound_feature(&r["device"]["orchestraDevice"]));
+                        then(selectable_sound_outputs(&catalogue, &configs, arc_with_tv, wow_with_tv)
+                            .ok_or_else(|| "No sound outputs available".into()));
+                    });
+                });
+            });
+        });
     });
 }
 
@@ -923,10 +992,38 @@ mod tests {
             {"value":"external_arc","active":true,"visible":true},
             {"value":"bad';mode","active":true,"visible":true}
         ]}});
-        let outputs = selectable_sound_outputs(&options).unwrap();
+        let outputs = selectable_sound_outputs(&options, &json!({"system.arcPort": 2, "tv.model.supportOpticalJack": "On"}), false, false).unwrap();
         assert_eq!(outputs, ["tv_speaker", "external_arc"]);
         assert_eq!(sound_output_payload(&outputs,"external_arc").unwrap(),json!({"soundOutput":"external_arc"}));
         assert!(sound_output_payload(&outputs,"external_optical").is_err());
+    }
+
+    #[test]
+    fn sound_output_menu_matches_g3_capabilities_and_hides_backend_aliases() {
+        let codes = ["tv_speaker","tv_speakerbar","external_optical","external_arc","bt_soundbar",
+            "wisa_speaker","mobile_phone","lineout","headphone","bt_audio","tv_external_speaker",
+            "tv_speaker_headphone","tv_speaker_bluetooth","tv_speakerbar_headphone",
+            "tv_speaker_external_arc","usb_speaker","wow_cast","tv_speaker_wow_cast","flex_connector"];
+        let catalogue = json!({"values":{"arrayExt": codes.map(|value| json!({"value": value, "active": true, "visible": true}))}});
+        let configs = json!({
+            "system.supportBluetoothFeatures":["btsound","bluetoothPlusTvSpeaker"],
+            "profile.list":["audioRenderer","hdmi"],
+            "system.arcPort":2,
+            "tv.model.supportWiSA":true,
+            "tv.model.supportHeadPhone":false,
+            "tv.model.supportAudioLineOut":false,
+            "tv.model.supportOpticalJack":"On",
+            "com.webos.service.wowplay.supportWowCast":true,
+            "com.webos.service.wowplay.supportDolbyAtmosFlexConnect":false
+        });
+        let outputs = selectable_sound_outputs(&catalogue, &configs, false, false).unwrap();
+        assert_eq!(outputs, ["tv_speaker", "bt_soundbar", "wow_cast", "wisa_speaker", "mobile_phone",
+            "external_optical", "external_arc", "tv_speaker_bluetooth", "tv_external_speaker"]);
+        assert!(sound_output_payload(&outputs, "bt_audio").is_err());
+        let connected = selectable_sound_outputs(&catalogue, &configs, true, true).unwrap();
+        assert_eq!(connected.len(), 11);
+        assert!(connected.iter().any(|output| output == "tv_speaker_external_arc"));
+        assert!(connected.iter().any(|output| output == "tv_speaker_wow_cast"));
     }
 
     #[test]
