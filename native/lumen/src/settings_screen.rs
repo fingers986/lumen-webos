@@ -2149,6 +2149,7 @@ impl SettingsScreen {
         p.set3(c"u_shadow", shadow);
         p.set1(c"u_focus", focus);
         p.set1(c"u_wide", if wide { 1.0 } else { 0.0 });
+        p.set2(c"u_icon_fit", 0.0, 0.0);
         p.set1(c"u_turn", 0.0);
         p.set4(c"u_tilt", 0.0, 0.0, 0.0, 0.0);
     }

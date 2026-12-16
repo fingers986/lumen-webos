@@ -2691,6 +2691,7 @@ impl Home {
         let p = &d.p.tile;
         p.bind(0, c"u_icon", icon.tex);
         p.set1(c"u_tile_opacity", 1.0);
+        p.set2(c"u_icon_fit", 0.0, 0.0);
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", radius);
         let [r, g, b, a] = tile_backdrop(tile.bg, focus);
@@ -2833,6 +2834,14 @@ impl Home {
     fn live_tile_box(left: f32, top: f32, lift: f32) -> (f32, f32, f32, f32) {
         let scale = 1.0 + (LIFT_SECONDARY - 1.0) * lift;
         centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0), (TILE_W * scale, TILE_H * scale))
+    }
+
+    fn folder_icon_box(icon: Tex, w: f32, h: f32) -> (f32, f32) {
+        // Fit the original proportions from the current painted tile,
+        // including the folder reveal, focus and press scale.
+        let side = 0.82 * w.min(h);
+        let largest = icon.w.max(icon.h).max(1) as f32;
+        (side * icon.w.max(1) as f32 / largest, side * icon.h.max(1) as f32 / largest)
     }
 
     fn folder_tile_box((x, y): (f32, f32), (sx, sy): (f32, f32), scale: f32, map: impl Fn(f32, f32) -> (f32, f32)) -> (f32, f32, f32, f32) {
@@ -3333,7 +3342,10 @@ impl Home {
         let map = |x: f32, y: f32| (now_box.cx + (x - panel.cx) * sx, now_box.cy + (y - panel.cy) * sy);
         let radius = (34.0 + 10.0 * shown.clamp(0.0, 1.0)).min(now_box.h / 2.0);
         let glass = Glass { x: now_box.cx - now_box.w / 2.0, y: now_box.cy - now_box.h / 2.0, w: now_box.w, h: now_box.h, radius, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
-        let scene = self.folder_backdrop.sample(d, glass_crop_for(d, [glass.x, glass.y, glass.w, glass.h], 1.0));
+        // Folder tiles may themselves be translucent. Soften the actual
+        // grid under the panel enough that its logos cannot masquerade as
+        // large artwork leaking out of the folder's smaller tiles.
+        let scene = self.folder_backdrop.sample_context(d, glass_crop_for(d, [glass.x, glass.y, glass.w, glass.h], 1.0));
         self.draw_local_glass(d, &glass, scene, now);
         let ink = m.ink(now);
         let ink_scale = (sx + sy) / 2.0;
@@ -3390,6 +3402,8 @@ impl Home {
             let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_GRID[k] - SHADOW_REST[k]) * f);
             let margin = shadow[0] + shadow[1] + 4.0;
             Self::tile_uniforms(d, tile, icon, (bx, by, w, h), 24.0 * scale * ink_scale, shadow, f);
+            let (iw, ih) = Self::folder_icon_box(icon, w, h);
+            d.p.tile.set2(c"u_icon_fit", iw, ih);
             d.p.tile.set1(c"u_turn", 0.0);
             d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
             if !self.hide_names {
@@ -3888,6 +3902,17 @@ mod tests {
         assert_eq!(home.glass_wallpaper_fade_at(start), Some((old_blur, 0.0)));
         assert_eq!(home.glass_wallpaper_fade_at(half), Some((old_blur, home.wallpaper_fade.at(half))));
         assert_eq!(home.glass_wallpaper_fade_at(start + WALLPAPER_FADE_MS as u32), None);
+    }
+
+    #[test]
+    fn a_child_icon_fits_its_drawn_tile_with_clearance_and_keeps_aspect() {
+        for &(w, h) in &[(200.0, 120.0), (228.0, 136.8), (90.0, 70.0), (50.0, 80.0)] {
+            for &(tw, th) in &[(130, 130), (280, 120), (90, 200)] {
+                let (iw, ih) = Home::folder_icon_box(Tex { w: tw, h: th, ..Tex::default() }, w, h);
+                assert!(iw <= w * 0.82 + 0.001 && ih <= h * 0.82 + 0.001);
+                assert!((iw / ih - tw as f32 / th as f32).abs() < 0.0001);
+            }
+        }
     }
 
     #[test]

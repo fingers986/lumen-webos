@@ -312,6 +312,7 @@ uniform vec3 u_shadow;
 uniform float u_focus;
 uniform float u_tile_opacity;
 uniform float u_wide;
+uniform vec2 u_icon_fit;
 uniform float u_turn;
 uniform vec4 u_tilt;
 uniform float u_reflect;
@@ -353,7 +354,8 @@ void main() {
   if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow * u_tile_opacity); return; }
   vec4 face = vec4(u_bg.rgb * u_bg.a, u_bg.a);
   if (u_gradient_top.a > 0.5) {
-    float v = clamp(p.y / u_box.w + 0.5, 0.0, 1.0);
+    float height = u_icon_fit.y > 0.0 ? u_icon_fit.y : u_box.w;
+    float v = clamp(p.y / height + 0.5, 0.0, 1.0);
     face = vec4(mix(u_gradient_top.rgb, u_gradient_bottom, v), 1.0);
   }
   if (u_wide > 0.5) {
@@ -362,6 +364,11 @@ void main() {
     // coordinates, but its mini-tile atlas has a transparent background.
     face = u_wide > 1.5 ? vec4(icon.rgb * icon.a, icon.a) + face * (1.0 - icon.a)
                         : vec4(icon.rgb, 1.0);
+  } else if (u_icon_fit.x > 0.0) {
+    if (all(lessThan(abs(p), u_icon_fit * 0.5))) {
+      vec4 icon = texture2D(u_icon, p / u_icon_fit + 0.5);
+      face = vec4(icon.rgb * icon.a, icon.a) + face * (1.0 - icon.a);
+    }
   } else if (abs(p.x) < hs.y) {
     vec4 icon = texture2D(u_icon, p / u_box.w + 0.5);
     face = vec4(icon.rgb * icon.a, icon.a) + face * (1.0 - icon.a);
