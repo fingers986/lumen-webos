@@ -1,6 +1,6 @@
 use crate::anim::{Anim, ButtonPress, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
-use crate::draw::{decoded, Decoded, Draw, Style};
+use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{Key, KeySource};
@@ -544,15 +544,6 @@ fn padded_glyph(icon: &Decoded, size: usize, share: f32, brighten: f32) -> Decod
     Decoded { rgba, w: size as i32, h: size as i32 }
 }
 
-fn clip(d: &Draw, x: f32, y: f32, w: f32, h: f32) {
-    unsafe { glEnable(GL_SCISSOR_TEST) }
-    d.gfx.scissor(x, y, w, h);
-}
-
-fn unclip() {
-    unsafe { glDisable(GL_SCISSOR_TEST) }
-}
-
 fn row_window(count: usize, focus: usize, top: usize, edge_room: usize) -> usize {
     let top = top.min(count.saturating_sub(LIST_ROWS_IN_VIEW));
     let first = top + edge_room;
@@ -594,11 +585,6 @@ fn wallpaper_visible_indices(offset: f32, len: usize) -> std::ops::Range<usize> 
 
 fn description_line_height(lines: usize) -> f32 {
     DESCRIPTION_LINE.min((DESCRIPTION_BOTTOM - DESCRIPTION_TOP) / lines.max(1) as f32)
-}
-
-fn faded_share(top: f32, bottom: f32, view_bottom: f32) -> f32 {
-    let mask = |y: f32| ((view_bottom - y) / FADE).clamp(0.0, 1.0);
-    (0..8).map(|i| mask(top + (bottom - top) * (i as f32 + 0.5) / 8.0)).sum::<f32>() / 8.0
 }
 
 impl SettingsScreen {
@@ -1902,18 +1888,17 @@ impl SettingsScreen {
     // A frozen lift marks the outgoing list: it paints but never participates in hit testing.
     fn draw_rows(&mut self, d: &mut Draw, list: &ListPage, focus: usize, offset: f32, (dx, alpha): (f32, f32), frozen_lift: Option<f32>, only_pressed: bool, now: u32) {
         let n = list.rows.len();
-        let more = n > LIST_ROWS_IN_VIEW && offset < (n - LIST_ROWS_IN_VIEW) as f32 * ROW_STEP - 0.5;
         let first = ((offset / ROW_STEP).floor() as usize).saturating_sub(1);
         let last = (((offset + VIEW_H) / ROW_STEP).ceil() as usize + 1).min(n);
-        clip(d, LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H);
-        let ticks = list.rows.iter().any(|r| r.ticked.is_some());
         let view_bottom = VIEW_TOP + VIEW_H;
+        let fades = clipped_row_fades([VIEW_TOP, view_bottom], VIEW_TOP + TRACK_TOP - offset, ROW_STEP, ROW_H, n, FADE);
+        d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H), fades);
+        let ticks = list.rows.iter().any(|r| r.ticked.is_some());
         let order: Vec<usize> = (first..last).filter(|i| *i != focus).chain((first..last).filter(|i| *i == focus)).collect();
         for i in order.into_iter().filter(|i| !only_pressed || *i == focus) {
             let row = &list.rows[i];
             let y = VIEW_TOP + TRACK_TOP + i as f32 * ROW_STEP - offset;
-            let fade = if more { faded_share(y, y + ROW_H, view_bottom) } else { 1.0 };
-            let a = alpha * fade;
+            let a = alpha;
             if a <= 0.0 {
                 continue;
             }
@@ -1964,7 +1949,7 @@ impl SettingsScreen {
             let label = self.fit(d, &row.label, row_style, right - value_room - left);
             Self::write_scaled(d, &label, row_style, at(left), base, scale, a * if focused { 1.0 } else { 0.94 });
         }
-        unclip();
+        d.clip(None);
     }
 
     fn draw_text_page(&mut self, d: &mut Draw, id: &'static str, dx: f32, alpha: f32, now: u32) {
@@ -2162,7 +2147,12 @@ impl SettingsScreen {
         }
         let offset = self.grid_scroll.at(now);
         let focused = (self.zone == Zone::Content).then_some(self.grid_index);
-        clip(d, 0.0, CONTENT_TOP - LIFT_ROOM, DESIGN_W, GRID_VIEW_H + 2.0 * GRID_PAD + LIFT_ROOM);
+        let view_top = CONTENT_TOP - LIFT_ROOM;
+        let view_bottom = CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD;
+        let rows = items.len().div_ceil(GRID_COLUMNS);
+        let fades = clipped_row_fades([view_top, view_bottom], CONTENT_TOP + GRID_PAD - offset,
+            GRID_STEP, GRID_STEP - GRID_GAP, rows, FADE);
+        d.clip_scroll((0.0, view_top, DESIGN_W, view_bottom - view_top), fades);
         let lifted = self.held.as_ref().map(|h| h.index);
         let order: Vec<usize> = (0..items.len()).filter(|i| Some(*i) != focused && Some(*i) != lifted).chain(focused).chain(lifted.filter(|l| Some(*l) != focused)).collect();
         for i in order {
@@ -2212,7 +2202,7 @@ impl SettingsScreen {
                 }
             }
         }
-        unclip();
+        d.clip(None);
     }
 
     fn draw_button(&mut self, d: &mut Draw, tab: Tab, label: &str, dx: f32, alpha: f32, now: u32) {
@@ -2301,7 +2291,9 @@ impl SettingsScreen {
         let offset = self.grid_scroll.at(now);
         let focused = (self.zone == Zone::Content).then_some(self.wp_index);
         let visible = wallpaper_visible_indices(offset, list.len());
-        clip(d, 0.0, top - 20.0, DESIGN_W, WP_VIEW_H + 20.0);
+        let edges = [top - 20.0, top + WP_VIEW_H];
+        let fades = clipped_row_fades(edges, top - offset, WP_ROW_STEP, WP_ROW_END, list.len().div_ceil(WP_COLUMNS), FADE);
+        d.clip_scroll((0.0, edges[0], DESIGN_W, edges[1] - edges[0]), fades);
         let order: Vec<usize> = visible.clone().filter(|i| Some(*i) != focused).chain(focused.filter(|f| visible.contains(f))).collect();
         for i in order {
             let entry = &list[i];
@@ -2350,7 +2342,7 @@ impl SettingsScreen {
             let title = self.fit(d, &entry.title, style, WP_THUMB_W);
             self.write(d, &title, style, x, baseline(y + WP_THUMB_H + WP_TITLE_GAP, 22.0 * 1.2, 22.0), alpha);
         }
-        unclip();
+        d.clip(None);
     }
 }
 
@@ -2754,6 +2746,19 @@ mod tests {
         screen.held = Some(Held { index: 1, original: Vec::new() });
         assert!(!screen.wheel(1, 3));
         assert_eq!(screen.held.as_ref().unwrap().index, 1);
+    }
+
+    #[test]
+    fn grids_fade_partial_rows_without_dimming_three_settled_wallpaper_rows() {
+        let settings = [CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD];
+        assert_eq!(clipped_row_fades(settings, CONTENT_TOP + GRID_PAD - 90.0,
+            GRID_STEP, GRID_STEP - GRID_GAP, 10, FADE), [FADE, FADE]);
+
+        let wallpaper = [WP_GRID_TOP - 20.0, WP_GRID_TOP + WP_VIEW_H];
+        assert_eq!(clipped_row_fades(wallpaper, WP_GRID_TOP,
+            WP_ROW_STEP, WP_ROW_END, 10, FADE), [0.0, 0.0]);
+        assert_eq!(clipped_row_fades(wallpaper, WP_GRID_TOP - 80.0,
+            WP_ROW_STEP, WP_ROW_END, 10, FADE), [FADE, FADE]);
     }
 
     #[test]

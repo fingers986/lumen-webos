@@ -2,7 +2,7 @@ use crate::anim::{Anim, ButtonPress, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_V
 use crate::tile_motion::{Axis, TileMotion};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
-use crate::draw::{decoded, Decoded, Draw, Glass, GlassScene, Plate, Shape, Style};
+use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Glass, GlassScene, Plate, Shape, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::livetv::{self, Programme};
@@ -3184,7 +3184,13 @@ impl Home {
         let (clip_top, clip_bottom) = (map(left, grid_top - 12.0).1, now_box.cy + now_box.h / 2.0);
         let clipped = rows > visible;
         if clipped {
-            d.clip(Some((0.0, clip_top, DESIGN_W, (clip_bottom - clip_top).max(0.0))));
+            // The opened folder is its own scrollable popup; the Home
+            // rows behind it do not get a fade.
+            let first = map(left, grid_top - scroll * FOLDER_ROW_STEP).1;
+            let row_height = if self.hide_names { FOLDER_TILE_H } else { FOLDER_TILE_H + 39.0 };
+            let fades = clipped_row_fades([clip_top, clip_bottom], first, FOLDER_ROW_STEP * sy,
+                row_height * sy, rows, 40.0 * sy);
+            d.clip_scroll((0.0, clip_top, DESIGN_W, (clip_bottom - clip_top).max(0.0)), fades);
         }
         let focus_ms = self.ms(d.look.focus_ms);
         let selected = (self.zone == Zone::Folder || self.zone == Zone::Menu).then_some(self.folder_index);

@@ -1,7 +1,7 @@
 use crate::anim::{Anim, ButtonPress, EASE_OUT, EASE_SCROLL};
 use crate::card::{Card, GRID_CARD, GUIDE_CARD};
 use crate::clock::clock_text;
-use crate::draw::{Draw, Plate, Style};
+use crate::draw::{clipped_row_fades, Draw, Plate, Style};
 use crate::ffi::*;
 use crate::gfx::{DESIGN_H, DESIGN_W};
 use crate::home::Key;
@@ -789,7 +789,9 @@ impl Guide {
         let (in_view, _) = self.list_window();
         let top = self.scroll.at(now);
         let rows = rows_in_view(top, in_view, live.channels.len());
-        d.clip(Some((view_x, view_y, view_w, view_h)));
+        let first_y = view_y + 12.0 - top * ROW_STEP;
+        let fades = clipped_row_fades([view_y, view_y + view_h], first_y, ROW_STEP, ROW_H, live.channels.len(), 40.0);
+        d.clip_scroll((view_x, view_y, view_w, view_h), fades);
         let order: Vec<usize> = rows.clone().filter(|&i| i != self.at).chain(rows.filter(|&i| i == self.at)).collect();
         for i in order {
             let y = view_y + 12.0 + (i as f32 - top) * ROW_STEP;
@@ -984,7 +986,10 @@ impl Guide {
         let x_of = |at: u64| ((at.clamp(win, win_end) - win) as f32 * GRID_W / SPAN as f32).round();
         let top = self.scroll.at(now);
         let clip_y = Some([FG_TOP, FG_TOP + 570.0]);
-        d.clip(Some((EDGE - 30.0, FG_TOP, DESIGN_W - 2.0 * EDGE + 60.0, 570.0)));
+        let full_view = (EDGE - 30.0, FG_TOP, DESIGN_W - 2.0 * EDGE + 60.0, 570.0);
+        let fades = clipped_row_fades([FG_TOP, FG_TOP + full_view.3], FG_TOP + 10.0 - top * FG_STEP,
+            FG_STEP, FG_ROW_H, live.channels.len(), 40.0);
+        d.clip_scroll(full_view, fades);
         for i in rows_in_view(top, FG_IN_VIEW, live.channels.len()) {
             let c = &live.channels[i];
             let y = FG_TOP + 10.0 + (i as f32 - top) * FG_STEP;
@@ -1052,6 +1057,8 @@ impl Guide {
                 }
             }
         }
+        // The current-time ruler is pinned, not part of the scrolling rows.
+        d.clip(Some(full_view));
         if (win..win_end).contains(&t) {
             let x = FG_LINE + x_of(t);
             d.plate(&Plate { h: 2.0, radius: 0.0, ..NOW_LINE }, x, FG_TOP, 2.0, 570.0, 1.0);

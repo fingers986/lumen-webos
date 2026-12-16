@@ -166,6 +166,26 @@ fn notice_capture_rect(shapes: &[Shape], bend: f32, magnify: f32, merge: f32) ->
     (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
+/// Enable a fade only when an edge cuts across a row, not when the
+/// scissor sits in the gap between two rows (or before/after the list).
+pub(crate) fn clipped_row_fades(
+    bounds: [f32; 2], first: f32, step: f32, height: f32, count: usize, depth: f32,
+) -> [f32; 2] {
+    if count == 0 {
+        return [0.0; 2];
+    }
+    bounds.map(|edge| {
+        let from_first = edge - first;
+        let row = (from_first / step).floor();
+        let inside = from_first - row * step;
+        if row >= 0.0 && row < count as f32 && inside > 0.0 && inside < height {
+            depth
+        } else {
+            0.0
+        }
+    })
+}
+
 pub struct Draw {
     pub gfx: Gfx,
     pub p: Programs,
@@ -244,14 +264,14 @@ impl Draw {
             bar_middle: Program::new("bar middle", shaders::BAR_MIDDLE_FRAGMENT),
             bar_rim: Program::new("bar rim", shaders::BAR_RIM_FRAGMENT),
             shine: Program::new("shine", shaders::SHINE_FRAGMENT),
-            tile: Program::new("tile", shaders::TILE_FRAGMENT),
-            picture: Program::new("picture", shaders::PICTURE_FRAGMENT),
-            glass_picture: Program::new("glass picture", shaders::GLASS_PICTURE_FRAGMENT),
-            glass: Program::new("glass", shaders::GLASS_FRAGMENT),
+            tile: Program::fadable("tile", shaders::TILE_FRAGMENT),
+            picture: Program::fadable("picture", shaders::PICTURE_FRAGMENT),
+            glass_picture: Program::fadable("glass picture", shaders::GLASS_PICTURE_FRAGMENT),
+            glass: Program::fadable("glass", shaders::GLASS_FRAGMENT),
             liquid: Program::new("liquid", shaders::LIQUID_FRAGMENT),
-            ink: Program::new("ink", shaders::INK_FRAGMENT),
+            ink: Program::fadable("ink", shaders::INK_FRAGMENT),
             dim: Program::new("dim", shaders::DIM_FRAGMENT),
-            fill: Program::new("fill", shaders::FILL_FRAGMENT),
+            fill: Program::fadable("fill", shaders::FILL_FRAGMENT),
             spin: Program::new("spin", shaders::SPIN_FRAGMENT),
         };
         let compiled = began.elapsed().as_millis();
@@ -320,9 +340,19 @@ impl Draw {
     }
 
     pub fn clip(&self, area: Option<(f32, f32, f32, f32)>) {
+        self.gfx.set_vertical_fade([0.0; 4]);
         let Some((x, y, w, h)) = area else { return unsafe { glDisable(GL_SCISSOR_TEST) } };
         unsafe { glEnable(GL_SCISSOR_TEST) }
         self.gfx.scissor(x, y, w, h);
+    }
+
+    /// Retain the scissor for geometry and hit testing. Fade only the UI
+    /// drawn inside it, over the real scene (including a transparent overlay).
+    pub(crate) fn clip_scroll(&self, area: (f32, f32, f32, f32), fades: [f32; 2]) {
+        self.clip(Some(area));
+        if fades != [0.0; 2] {
+            self.gfx.set_vertical_fade([area.1, area.1 + area.3, fades[0], fades[1]]);
+        }
     }
 
     pub fn plate(&mut self, p: &Plate, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
@@ -855,5 +885,24 @@ mod panel_blur_tests {
         let (x, y) = panel_blur_steps(false, 0.1, 240, 180, uv);
         assert_eq!(x * DESIGN_W / uv[0].abs(), 3.5);
         assert_eq!(y * DESIGN_H / uv[1].abs(), 3.5);
+    }
+}
+
+
+#[cfg(test)]
+mod scroll_fade_tests {
+    use super::clipped_row_fades;
+
+    #[test]
+    fn only_cut_rows_fade_and_full_rows_at_the_scroll_stops_remain_clear() {
+        // Three 70px rows and 30px gaps fill a 275px viewport, with more below.
+        let ends = [0.0, 275.0];
+        let check = |scroll: f32| clipped_row_fades(ends, -scroll, 100.0, 70.0, 10, 40.0);
+        assert_eq!(check(0.0), [0.0, 0.0]);
+        assert_eq!(check(12.0), [40.0, 0.0]);
+        assert_eq!(check(35.0), [40.0, 40.0]);
+        assert_eq!(check(80.0), [0.0, 40.0]);
+        assert_eq!(check(695.0), [0.0, 0.0]);
+        assert_eq!(clipped_row_fades(ends, 0.0, 100.0, 70.0, 0, 40.0), [0.0, 0.0]);
     }
 }

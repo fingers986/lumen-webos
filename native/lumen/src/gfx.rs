@@ -18,6 +18,8 @@ pub struct Tex {
 pub struct Program {
     id: GLuint,
     known: RefCell<Vec<(*const c_char, GLint)>>,
+    // Only screen-space UI programs opt into the scroll mask.
+    vertical_fade: Option<Cell<[f32; 4]>>,
 }
 
 pub struct Gfx {
@@ -26,6 +28,8 @@ pub struct Gfx {
     flip: Cell<f32>,
     drawing_target: GLuint,
     layer: Cell<Option<Tex>>,
+    in_scene: Cell<bool>,
+    vertical_fade: Cell<[f32; 4]>,
 }
 
 impl Tex {
@@ -147,16 +151,48 @@ fn keep_binary(id: GLuint, file: &str) {
 
 impl Program {
     pub fn new(name: &str, fragment: &str) -> Program {
+        Self::build(name, fragment, false)
+    }
+
+    pub fn fadable(name: &str, fragment: &str) -> Program {
+        Self::build(name, fragment, true)
+    }
+
+    fn build(name: &str, fragment: &str, fadable: bool) -> Program {
+        const MASK: &str = r#"
+uniform vec4 u_vertical_fade;
+void main() {
+  draw_colour();
+  float a = 1.0;
+  if (u_vertical_fade.z > 0.0) {
+    a *= smoothstep(u_vertical_fade.x, u_vertical_fade.x + u_vertical_fade.z, v_px.y);
+  }
+  if (u_vertical_fade.w > 0.0) {
+    a *= 1.0 - smoothstep(u_vertical_fade.y - u_vertical_fade.w, u_vertical_fade.y, v_px.y);
+  }
+  gl_FragColor = sprite_colour * a;
+}
+"#;
+        let body;
+        let (fragment, footer) = if fadable {
+            // Run the original shader as a subroutine so early returns are masked too.
+            body = format!("vec4 sprite_colour;\n{}", fragment.replacen("void main()", "void draw_colour()", 1).replace("gl_FragColor", "sprite_colour"));
+            (&*body, MASK)
+        } else {
+            (fragment, "")
+        };
+        let make = |id| Program { id, known: RefCell::new(Vec::new()), vertical_fade: fadable.then(|| Cell::new([0.0; 4])) };
         let renderer = unsafe { glGetString(GL_RENDERER) };
         let renderer = if renderer.is_null() { String::new() } else { unsafe { CStr::from_ptr(renderer.cast()) }.to_string_lossy().into_owned() };
-        let file = shader_key(&renderer, &[VERTEX, FRAGMENT_HEAD, fragment]);
+        let file = if fadable { shader_key(&renderer, &[VERTEX, FRAGMENT_HEAD, fragment, footer]) }
+            else { shader_key(&renderer, &[VERTEX, FRAGMENT_HEAD, fragment]) };
         if let Some(id) = from_kept(&file) {
-            return Program { id, known: RefCell::new(Vec::new()) };
+            return make(id);
         }
         unsafe {
             let id = glCreateProgram();
             glAttachShader(id, compile(GL_VERTEX_SHADER, name, &[VERTEX]));
-            glAttachShader(id, compile(GL_FRAGMENT_SHADER, name, &[FRAGMENT_HEAD, fragment]));
+            glAttachShader(id, compile(GL_FRAGMENT_SHADER, name, &[FRAGMENT_HEAD, fragment, footer]));
             glBindAttribLocation(id, 0, c"a_pos".as_ptr());
             glLinkProgram(id);
             let mut ok = 0;
@@ -166,7 +202,7 @@ impl Program {
             } else {
                 keep_binary(id, &file);
             }
-            Program { id, known: RefCell::new(Vec::new()) }
+            make(id)
         }
     }
 
@@ -230,7 +266,7 @@ impl Gfx {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
         }
-        Gfx { screen_w, screen_h, flip: Cell::new(-1.0), drawing_target, layer: Cell::new(None) }
+        Gfx { screen_w, screen_h, flip: Cell::new(-1.0), drawing_target, layer: Cell::new(None), in_scene: Cell::new(true), vertical_fade: Cell::new([0.0; 4]) }
     }
 
     pub fn upload_rgba(&self, pixels: &[u8], w: i32, h: i32) -> Tex {
@@ -289,13 +325,16 @@ impl Gfx {
 
     pub fn into_screen(&self) {
         if let Some(layer) = self.layer.get() {
-            return self.at_design_scale_into(&layer);
+            self.at_design_scale_into(&layer);
+            self.in_scene.set(true);
+            return;
         }
         unsafe {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, self.screen_w, self.screen_h);
         }
         self.flip.set(-1.0);
+        self.in_scene.set(true);
     }
 
     fn into_texture(&self, picture: &Tex, w: i32, h: i32) {
@@ -308,6 +347,7 @@ impl Gfx {
             glViewport(0, 0, w, h);
         }
         self.flip.set(1.0);
+        self.in_scene.set(false);
     }
 
     pub fn stretched_over(&self, picture: &Tex) {
@@ -326,8 +366,18 @@ impl Gfx {
         unsafe { glScissor((x * sx) as i32, (self.screen_h as f32 - (y + h) * sy) as i32, (w * sx).ceil() as i32, (h * sy).ceil() as i32) }
     }
 
+    pub(crate) fn set_vertical_fade(&self, fade: [f32; 4]) {
+        self.vertical_fade.set(fade);
+    }
+
     pub fn quad(&self, program: &Program, x: f32, y: f32, w: f32, h: f32) {
         program.activate();
+        if let Some(last) = program.vertical_fade.as_ref() {
+            let fade = if self.in_scene.get() { self.vertical_fade.get() } else { [0.0; 4] };
+            if last.replace(fade) != fade {
+                program.set4(c"u_vertical_fade", fade[0], fade[1], fade[2], fade[3]);
+            }
+        }
         program.set4(c"u_quad", x, y, w, h);
         program.set1(c"u_flip", self.flip.get());
         unsafe { glDrawArrays(GL_TRIANGLE_STRIP, 0, 4) }
