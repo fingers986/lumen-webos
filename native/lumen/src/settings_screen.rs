@@ -41,6 +41,7 @@ const DESCRIPTION_LINE: f32 = 26.0 * 1.45;
 const DESCRIPTION_TOP: f32 = CARD_TOP + CARD + 40.0;
 const DESCRIPTION_BOTTOM: f32 = VIEW_TOP + VIEW_H;
 const LIFT_PRESS: f32 = 1.03;
+const UNFOCUSED_ROW_PLATE_ALPHA: f32 = 0.65;
 const LIFT_PILL: f32 = 1.08;
 const FOCUS_SHADOW: (f32, f32, f32) = (14.0, 28.0, 0.30);
 const SHAPE_MARGIN: f32 = 50.0;
@@ -1842,7 +1843,10 @@ impl SettingsScreen {
             let scale = 1.0 + (LIFT_PRESS - 1.0) * lift;
             let x = ROW_X + dx;
             let plate = Self::row_plate(d, focused);
-            Self::plate(d, plate, x, y, ROW_W, ROW_H, scale, a);
+            // Dim the container only. Labels, values and selection glyphs keep
+            // their existing opacity, including scroll clipping and page fades.
+            let plate_alpha = a * if focused { 1.0 } else { UNFOCUSED_ROW_PLATE_ALPHA };
+            Self::plate(d, plate, x, y, ROW_W, ROW_H, scale, plate_alpha);
             let (cx, cy) = (x + ROW_W / 2.0, y + ROW_H / 2.0);
             if frozen_lift.is_none() {
                 let left = (cx - ROW_W * scale / 2.0).max(LIST_LEFT);
