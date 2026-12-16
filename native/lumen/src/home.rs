@@ -399,7 +399,7 @@ impl TilePress {
             return tile_release_scale(from, now.wrapping_sub(released));
         }
         let t = now.wrapping_sub(self.began) as f32 * (620.0f32).sqrt() / 1000.0;
-        TILE_DIP + (1.0 - TILE_DIP) * (1.0 + t) * (-t).exp()
+        TILE_DIP + (0.984 - TILE_DIP) * (1.0 + t) * (-t).exp()
     }
 
     fn at_focus(&self, focus: f32, now: u32) -> f32 {

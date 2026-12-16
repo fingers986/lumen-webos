@@ -71,18 +71,58 @@ pub(crate) fn tile_reorder_angle(age: u32) -> f32 {
 
 pub(crate) struct TileTap<T> {
     last: Option<(T, u32)>,
+    held: Option<(T, u32)>,
+    released: Option<(T, u32, f32)>,
 }
 
 impl<T: Copy + PartialEq> TileTap<T> {
     const IN_MS: u32 = 62;
-    pub(crate) const fn new() -> Self { Self { last: None } }
-    pub(crate) fn clear(&mut self) { self.last = None; }
-    pub(crate) fn trigger(&mut self, target: T, now: u32) { self.last = Some((target, now)); }
-    pub(crate) fn active(&self, now: u32) -> bool {
-        self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < Self::IN_MS + TILE_RELEASE_MS)
+    pub(crate) const fn new() -> Self { Self { last: None, held: None, released: None } }
+    pub(crate) fn clear(&mut self) { *self = Self::new(); }
+    pub(crate) fn held_target(&self) -> Option<T> { self.held.map(|(target, _)| target) }
+
+    pub(crate) fn begin(&mut self, target: T, now: u32) {
+        if self.held_target() == Some(target) { return; }
+        self.clear();
+        self.held = Some((target, now));
     }
+
+    fn held_scale(age: u32) -> f32 {
+        // The very first paint already shows a shallow dip; only the rest of
+        // the travel eases in while the physical input remains down.
+        let t = (age as f32 / Self::IN_MS as f32).min(1.0);
+        0.984 + (TILE_DIP - 0.984) * eased(&EASE_OUT, t)
+    }
+
+    pub(crate) fn release(&mut self, now: u32) -> bool {
+        let Some((target, since)) = self.held.take() else { return false; };
+        self.released = Some((target, now, Self::held_scale(now.wrapping_sub(since))));
+        true
+    }
+
+    pub(crate) fn trigger(&mut self, target: T, now: u32) {
+        if self.held_target() == Some(target) {
+            self.release(now);
+        } else {
+            self.clear();
+            self.last = Some((target, now));
+        }
+    }
+
+    pub(crate) fn active(&self, now: u32) -> bool {
+        self.held.is_some_and(|(_, at)| now.wrapping_sub(at) < Self::IN_MS)
+            || self.released.is_some_and(|(_, at, _)| now.wrapping_sub(at) < TILE_RELEASE_MS)
+            || self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < Self::IN_MS + TILE_RELEASE_MS)
+    }
+
     pub(crate) fn scale_for(&self, target: T, now: u32) -> f32 {
-        let Some((_, at)) = self.last.filter(|&(key, _)| key == target) else { return 1.0 };
+        if let Some((_, at)) = self.held.filter(|&(key, _)| key == target) {
+            return Self::held_scale(now.wrapping_sub(at));
+        }
+        if let Some((_, at, scale)) = self.released.filter(|&(key, _, _)| key == target) {
+            return tile_release_scale(scale, now.wrapping_sub(at));
+        }
+        let Some((_, at)) = self.last.filter(|&(key, _)| key == target) else { return 1.0; };
         let age = now.wrapping_sub(at);
         if age < Self::IN_MS {
             return 1.0 + (TILE_DIP - 1.0) * eased(&EASE_OUT, age as f32 / Self::IN_MS as f32);

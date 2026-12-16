@@ -739,8 +739,33 @@ impl SettingsScreen {
         }
     }
 
+    fn selected_tile_press_target(&self) -> Option<TilePressTarget> {
+        if self.zone != Zone::Content { return None; }
+        match self.page() {
+            Page::Grid(tab) => self.grid_list(tab).0.get(self.grid_index)
+                .map(|item| TilePressTarget::Grid(tab, tile_key(&item.key))),
+            Page::Wallpaper => self.wp_list(self.wp_shown).get(self.wp_index)
+                .map(|entry| TilePressTarget::Wallpaper(tile_key(&entry.key))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn begin_tile_press(&mut self, now: u32) -> bool {
+        let Some(target) = self.selected_tile_press_target() else { return false; };
+        self.tile_tap.begin(target, now);
+        true
+    }
+
+    pub(crate) fn tile_press_is_current(&self) -> bool {
+        self.tile_tap.held_target().is_some_and(|held| self.selected_tile_press_target() == Some(held))
+    }
+
+    pub(crate) fn cancel_tile_press(&mut self, now: u32) -> bool {
+        self.tile_tap.release(now)
+    }
+
     fn tap_tile(&mut self, target: TilePressTarget, now: u32) {
-        if !self.reduce_motion { self.tile_tap.trigger(target, now); }
+        if self.reduce_motion { self.tile_tap.clear(); } else { self.tile_tap.trigger(target, now); }
     }
 
     fn tile_press_scale(&self, target: TilePressTarget, now: u32) -> f32 {
@@ -2363,7 +2388,8 @@ impl SettingsScreen {
             let turn = self.grid_tile_turn(&item.key, now);
             let (bx, by, w, h) = grid_tile_box(x, y, f, scale);
             if alpha > 0.05 {
-                self.pointer_hits.add(PointerTarget::Grid(i), [bx, by, w, h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
+                let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
+                self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
             }
             if f <= 0.0 && turn == 0.0 && scale == 1.0 {
                 d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN, tile_alpha);
@@ -2496,7 +2522,8 @@ impl SettingsScreen {
             let scale = (1.0 + 0.1 * f) * press;
             let (tx, ty, w, h) = wallpaper_tile_box(x, y, f, press);
             if alpha > 0.05 {
-                self.pointer_hits.add(PointerTarget::Wallpaper(i), [tx, ty, w, h], Some([top - 20.0, top + WP_VIEW_H]));
+                let (hit_x, hit_y, hit_w, hit_h) = wallpaper_tile_box(x, y, f, 1.0);
+                self.pointer_hits.add(PointerTarget::Wallpaper(i), [hit_x, hit_y, hit_w, hit_h], Some([top - 20.0, top + WP_VIEW_H]));
             }
             if f > 0.0 {
                 let shadow = Self::shape(d, "set:thumb-shadow", WP_THUMB_W, WP_THUMB_H, 22.0, SHAPE_MARGIN, ShapeLook { fill: [0.0, 0.0, 0.0, 0.0], rim: 0.0, shadow: Some((26.0, 40.0, 0.42)) });
@@ -2928,6 +2955,38 @@ mod tests {
             assert!(screen.tile_press_scale(target, now + 42) < 1.0);
         }
         assert_eq!(screen.tile_press_scale(TilePressTarget::Wallpaper(tile_key("immich:setup")), 1500), 1.0);
+    }
+
+    #[test]
+    fn physical_wallpaper_press_dips_before_confirmation_and_rebounds_from_the_held_pose() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.push(Page::Wallpaper, 0, 0);
+        screen.zone = Zone::Content;
+        let target = screen.selected_tile_press_target().unwrap();
+        let config = screen.config.clone();
+        assert!(screen.begin_tile_press(100));
+        assert!(screen.tile_press_is_current());
+        assert!(screen.tile_press_scale(target, 100) < 1.0);
+        assert_eq!(screen.tile_press_scale(target, 600), crate::anim::TILE_DIP);
+        assert_eq!(screen.config, config, "pressing down never confirms the tile");
+        assert!(matches!(screen.react_from(Key::Ok, KeySource::Dpad, 610), Outcome::Setting(..)));
+        assert_eq!(screen.tile_press_scale(target, 610), crate::anim::TILE_DIP);
+        assert!(!screen.tile_press_is_current());
+        assert_eq!(screen.tile_press_scale(target, 1000), 1.0);
+    }
+
+    #[test]
+    fn physical_grid_press_cannot_retarget_after_focus_changes() {
+        let apps = ["a", "b"].into_iter().map(|id| App {
+            id: id.into(), title: id.into(), icon: Icon::Missing, color: None,
+        }).collect();
+        let mut screen = SettingsScreen::new(json!({"appIds":["a","b"]}), apps, 0);
+        screen.push(Page::Grid(Tab::Apps), 0, 0);
+        assert!(screen.begin_tile_press(100));
+        screen.grid_index = 1;
+        assert!(!screen.tile_press_is_current());
+        assert!(screen.cancel_tile_press(190));
+        assert_eq!(screen.config["appIds"], json!(["a","b"]));
     }
 
     #[test]

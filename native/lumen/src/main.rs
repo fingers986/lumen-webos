@@ -129,6 +129,12 @@ enum PointerClick {
     Lab(lab::PointerTarget),
 }
 
+impl PointerClick {
+    fn is_settings_tile(self) -> bool {
+        matches!(self, Self::Settings(settings_screen::PointerTarget::Grid(_) | settings_screen::PointerTarget::Wallpaper(_)))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PointerPress {
     target: PointerClick,
@@ -317,6 +323,7 @@ pub struct App {
     weather_asked_at: Option<Instant>,
     wallpaper_clock: wallpaper::HomeClock,
     held_since: Option<RemoteHold>,
+    settings_tile_ok_pending: bool,
     hold_context: Option<(bool, String)>,
     pointer_press: Option<PointerPress>,
     pending_home_button: Option<(home::HomePointerTarget, u32, KeySource)>,
@@ -1397,9 +1404,16 @@ impl App {
         None
     }
 
+    fn cancel_settings_tile_press(&mut self, now: u32) {
+        if let Some(screen) = self.screen.as_mut() {
+            self.redraw |= screen.cancel_tile_press(now);
+        }
+    }
+
     fn key(&mut self, key: Key) {
         self.pointer_press = None;
         if key != Key::Ok {
+            self.cancel_settings_tile_press(ticks());
             if self.held_since.is_some() {
                 self.hold_fired = true;
             }
@@ -1465,6 +1479,7 @@ impl App {
         }
         self.pointer_press = None;
         let now = ticks();
+        self.cancel_settings_tile_press(now);
         self.touched_at = now;
         // Consume the wake tick and repeats while the idle view is fading.
         if self.wake_idle_dock(now) || self.home.idle_wallpaper_in_view(now) || rows == 0 {
@@ -1499,7 +1514,15 @@ impl App {
         if self.wake_idle_dock(self.touched_at) {
             return;
         }
-        let (dx, dy) = self.pointer_coords(x, y);
+        let point @ (dx, dy) = self.pointer_coords(x, y);
+        // Leave or drag off a settings tile: release the visual without
+        // ever confirming the tile under the cursor at the end of the drag.
+        if let Some(press) = self.pointer_press.filter(|p| p.target.is_settings_tile()) {
+            if !press.releases_on(self.pointer_target(point, self.touched_at), point, press.button) {
+                self.pointer_press = None;
+                self.cancel_settings_tile_press(self.touched_at);
+            }
+        }
         if let Some(press) = self.pointer_press.as_mut() {
             if press.near((dx, dy)) {
                 press.current = (dx, dy);
@@ -1518,6 +1541,9 @@ impl App {
         if let Some(screen) = self.screen.as_mut() {
             self.redraw |= self.home.clear_pointer_tilt();
             self.redraw |= screen.point(dx, dy, ticks());
+            if !screen.tile_press_is_current() {
+                self.redraw |= screen.cancel_tile_press(ticks());
+            }
             return;
         }
         if let Some(panel) = self.panel.as_mut() {
@@ -1570,11 +1596,12 @@ impl App {
     }
 
     fn pointer_down(&mut self, x: i32, y: i32, button: u8) {
-        if !matches!(button, 1 | 3) || self.held_since.is_some() {
+        if !matches!(button, 1 | 3) || self.held_since.is_some() || self.settings_tile_ok_pending {
             return;
         }
         self.touched_at = ticks();
         self.pointer_press = None;
+        self.cancel_settings_tile_press(self.touched_at);
         if self.wake_idle_dock(self.touched_at) {
             return;
         }
@@ -1592,6 +1619,8 @@ impl App {
                 if let Some(id) = self.home.pointer_hold_id(tile).map(str::to_owned) {
                     self.redraw |= self.home.press_tile(&id, at);
                 }
+            } else if target.is_settings_tile() {
+                self.redraw |= self.screen.as_mut().is_some_and(|screen| screen.begin_tile_press(at));
             }
         }
         self.pointer_press = Some(PointerPress::new(target, start, button, at));
@@ -1626,6 +1655,15 @@ impl App {
         let now = ticks();
         if !press.releases_on(self.pointer_target(point, now), point, button) {
             self.redraw |= self.home.clear_tile_press();
+            self.cancel_settings_tile_press(now);
+            return;
+        }
+        if press.target.is_settings_tile() {
+            self.pointer_moved(x, y);
+            if self.screen.as_ref().is_some_and(|screen| screen.tile_press_is_current()) {
+                self.screen_key(Key::Ok, KeySource::Animated);
+            }
+            self.cancel_settings_tile_press(now);
             return;
         }
         if button == 3 {
@@ -1690,8 +1728,20 @@ impl App {
     }
 
     fn ok_down(&mut self) {
+        if self.settings_tile_ok_pending { return; }
+        let now = ticks();
         self.pointer_press = None;
-        if self.wake_idle_dock(ticks()) || self.held_since.is_some() {
+        self.cancel_settings_tile_press(now);
+        self.touched_at = now;
+        if self.wake_idle_dock(now) || self.held_since.is_some() {
+            return;
+        }
+        if !self.hidden && self.quit_at.is_none() && self.saver.is_none() && self.saver_at.is_none()
+            && self.guide.is_none() && self.side != Some(side_apps::Side::Dock)
+            && self.screen.as_mut().is_some_and(|screen| screen.begin_tile_press(now))
+        {
+            self.settings_tile_ok_pending = true;
+            self.redraw = true;
             return;
         }
         let can_hold = self.screen.is_none() && self.side.is_none() && self.lab.is_none()
@@ -1700,7 +1750,6 @@ impl App {
             return self.key(Key::Ok);
         }
         self.hold_fired = false;
-        let now = ticks();
         self.hold_context = self.home.hold_context_target();
         if let Some((_, id)) = self.hold_context.as_ref() {
             self.redraw |= self.home.press_tile(id, now);
@@ -1715,6 +1764,13 @@ impl App {
     }
 
     fn ok_up(&mut self) {
+        if std::mem::take(&mut self.settings_tile_ok_pending) {
+            if self.screen.as_ref().is_some_and(|screen| screen.tile_press_is_current()) {
+                self.key_from(Key::Ok, KeySource::Dpad);
+            }
+            self.cancel_settings_tile_press(ticks());
+            return;
+        }
         if self.held_since.is_none() {
             return;
         }
@@ -1796,6 +1852,7 @@ impl App {
     }
 
     fn relaunched(&mut self, parameters: Value) {
+        self.cancel_settings_tile_press(ticks());
         self.redraw |= self.home.reset_tile_press();
         self.pending_home_button = None;
         self.pending_panel_button = None;
@@ -1903,7 +1960,9 @@ impl App {
             },
             SDL_WINDOWEVENT_LEAVE => {
                 self.pointer_entry_pending = false;
-                self.pointer_press = None;
+                if self.pointer_press.take().is_some() {
+                    self.cancel_settings_tile_press(ticks());
+                }
                 if !self.hidden && self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
                     && self.saver.is_none() && self.lab.is_none() && (self.side.is_none() || self.side == Some(side_apps::Side::Dock))
                 {
@@ -1925,6 +1984,8 @@ impl App {
                 self.pointer_entry_pending = false;
                 self.pointer_press = None;
                 self.held_since = None;
+                self.settings_tile_ok_pending = false;
+                self.cancel_settings_tile_press(ticks());
                 self.hold_context = None;
                 self.home.clear_pointer_tilt();
                 if self.home_order_preview.is_some() {
@@ -2464,6 +2525,7 @@ fn run() -> i32 {
         weather_asked_at: None,
         wallpaper_clock: wallpaper::HomeClock::default(),
         held_since: None,
+        settings_tile_ok_pending: false,
         hold_context: None,
         pointer_press: None,
         pending_home_button: None,
@@ -2536,6 +2598,8 @@ fn run() -> i32 {
                 app.pointer_entry_pending = false;
                 app.pointer_press = None;
                 app.held_since = None;
+                app.settings_tile_ok_pending = false;
+                app.cancel_settings_tile_press(now);
                 app.hold_context = None;
                 if app.saver.is_some() {
                     // OK uses the normal saver fade-out without stepping photos.
