@@ -114,6 +114,8 @@ pub struct Decoded {
 
 const SPIN_MS: u32 = 900;
 
+pub(crate) type GlassScene = (Tex, [f32; 4]);
+
 pub struct Draw {
     pub gfx: Gfx,
     pub p: Programs,
@@ -126,7 +128,7 @@ pub struct Draw {
     pub glass_backdrop: Tex,
     glass_wallpaper_fade: Option<(Tex, f32)>,
     glass_home_veil: Option<(Tex, Tex, f32)>,
-    glass_home_scene: Option<(Tex, [f32; 4])>,
+    glass_home_scene: Option<GlassScene>,
     pub veil_backdrop: Tex,
     measures: HashMap<String, (f32, f32, f32)>,
     fits: HashMap<String, String>,
@@ -163,6 +165,17 @@ fn rgba_of(loaded: *mut SDL_Surface) -> Option<Decoded> {
         }
         SDL_FreeSurface(surface);
         Some(Decoded { rgba, w: w as i32, h: h as i32 })
+    }
+}
+
+fn panel_blur_steps(liquid: bool, liquid_blur: f32, w: i32, h: i32) -> (f32, f32) {
+    if liquid {
+        // Match the Liquid wallpaper kernel's reach in half-resolution pixels.
+        (liquid_blur / w as f32, liquid_blur / h as f32)
+    } else {
+        // The ordinary glass keeps its existing, stronger screen-space blur.
+        const STEP_PX: f32 = 3.5;
+        (STEP_PX / (DESIGN_W * 0.5), STEP_PX / DESIGN_H)
     }
 }
 
@@ -371,7 +384,7 @@ impl Draw {
         self.gfx.quad(p, x, y, w, h);
     }
 
-    pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, scene: Option<(Tex, [f32; 4])>, dark: bool, paint: impl FnOnce(&mut Self)) {
+    pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, scene: Option<GlassScene>, dark: bool, paint: impl FnOnce(&mut Self)) {
         let before = std::mem::replace(&mut self.glass_wallpaper_fade, fade);
         let before_veil = std::mem::replace(&mut self.glass_home_veil, veil);
         let before_scene = std::mem::replace(&mut self.glass_home_scene, scene);
@@ -398,17 +411,20 @@ impl Draw {
     }
 
     pub fn glass_over(&self, g: &Glass, sampled: Tex, uv: [f32; 4]) {
-        self.p.glass.activate();
-        self.draw_glass(g, 0.5, 1.0, sampled, uv, None, None);
+        self.glass_bent_over(g, 0.5, 1.0, (sampled, uv));
+    }
+
+    pub(crate) fn glass_bent_over(&self, g: &Glass, depth: f32, bend: f32, (sampled, uv): GlassScene) {
+        self.draw_glass(g, depth, bend, sampled, uv, None, None);
     }
 
     fn draw_glass(&self, g: &Glass, depth: f32, bend: f32, backdrop: Tex, [sx, sy, dx, dy]: [f32; 4], previous: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>) {
         let p = &self.p.glass;
-        p.set2(c"u_depth", depth, bend);
         if let Some((old, _)) = previous {
             p.bind(1, c"u_prev_glass", old.tex);
         }
         p.bind(0, c"u_glass", backdrop.tex);
+        p.set2(c"u_depth", depth, bend);
         p.set1(c"u_wall_fade", previous.map_or(1.0, |(_, fade)| fade));
         // Assign every sampler a distinct unit even when its branch is off.
         let (grid, old_grid, amount) = veil.unwrap_or((backdrop, backdrop, 0.0));
@@ -595,6 +611,10 @@ impl Draw {
             return None;
         }
         let (w, h) = ((scene.w / 2).max(1), (scene.h / 2).max(1));
+        let (x_step, y_step) = panel_blur_steps(self.liquid, self.look.liquid_blur, w, h);
+        if x_step == 0.0 && y_step == 0.0 {
+            return Some(scene);
+        }
         for target in filter.iter_mut() {
             if target.tex == 0 || (target.w, target.h) != (w, h) {
                 self.gfx.free(target);
@@ -606,10 +626,9 @@ impl Draw {
         }
         // The source is half the screen wide and full height. Both
         // passes preserve its UV orientation and leave the main target intact.
-        const STEP_PX: f32 = 3.5;
         unsafe { glDisable(GL_BLEND) };
-        self.draw_blur_pass(scene, &filter[0], (STEP_PX / (DESIGN_W * 0.5), 0.0), 1.0);
-        self.draw_blur_pass(filter[0], &filter[1], (0.0, STEP_PX / DESIGN_H), 1.0);
+        self.draw_blur_pass(scene, &filter[0], (x_step, 0.0), 1.0);
+        self.draw_blur_pass(filter[0], &filter[1], (0.0, y_step), 1.0);
         self.gfx.into_screen();
         unsafe { glEnable(GL_BLEND) };
         Some(filter[1])
@@ -673,4 +692,25 @@ fn plate_picture(p: &Plate, margin: f32) -> Decoded {
         }
     }
     Decoded { rgba, w: w as i32, h: h as i32 }
+}
+
+
+#[cfg(test)]
+mod panel_blur_tests {
+    use super::*;
+
+    #[test]
+    fn captured_liquid_glass_uses_the_wallpaper_blur_setting_instead_of_frosted_blur() {
+        let look = Look::defaults();
+        let (w, h) = (480, 540);
+        let liquid = panel_blur_steps(true, look.liquid_blur, w, h);
+        let ordinary = panel_blur_steps(false, look.liquid_blur, w, h);
+        // A right-half capture samples at the same pixel spacing as the full
+        // wallpaper's half-resolution texture.
+        assert_eq!(liquid, (0.1 / w as f32, 0.1 / h as f32));
+        assert!(liquid.0 < ordinary.0 / 10.0 && liquid.1 < ordinary.1 / 10.0);
+        assert_eq!(ordinary, (3.5 / (DESIGN_W * 0.5), 3.5 / DESIGN_H));
+        assert_eq!(panel_blur_steps(true, 0.0, w, h), (0.0, 0.0));
+        assert_eq!(panel_blur_steps(false, 0.0, w, h), ordinary);
+    }
 }

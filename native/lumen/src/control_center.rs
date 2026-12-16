@@ -1,7 +1,7 @@
 use crate::anim::{Anim, Spring, EASE};
 use crate::liquid::Bead;
 use crate::look::Look;
-use crate::draw::{decoded, Draw, Glass, Shape, Style};
+use crate::draw::{decoded, Draw, Glass, GlassScene, Shape, Style};
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{pill_left, Key};
 use crate::inputs::{self, Input};
@@ -1422,7 +1422,7 @@ impl ControlCenter {
         self.close_label_ink.unwrap_or_else(|| self.ink.at(now).clamp(0.0, 1.0))
     }
 
-    fn draw_controls(&mut self, d: &mut Draw, now: u32) {
+    fn draw_controls(&mut self, d: &mut Draw, now: u32, submenu_scene: Option<GlassScene>) {
         let values = tvcontrols::values();
         if self.menu.as_ref().is_some_and(|m| !Self::cell_enabled(m.cell, &values)) {
             self.close_menu(false, now);
@@ -1482,10 +1482,10 @@ impl ControlCenter {
                 text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, shown * label_ink * opacity);
             }
         }
-        self.draw_list(d, left, top, &place, shown, &values, now);
+        self.draw_list(d, left, top, &place, shown, &values, now, submenu_scene);
     }
 
-    fn draw_list(&mut self, d: &mut Draw, left: f32, top: f32, place: &Place, shown: f32, values: &Controls, now: u32) {
+    fn draw_list(&mut self, d: &mut Draw, left: f32, top: f32, place: &Place, shown: f32, values: &Controls, now: u32, submenu_scene: Option<GlassScene>) {
         let Some(menu) = self.menu.as_ref() else { return };
         let cell = menu.cell;
         let list = &menu.options;
@@ -1522,7 +1522,13 @@ impl ControlCenter {
                 if s.alpha > 0.05 {
                     self.pointer_bounds.add([s.cx - s.hw, s.cy - s.hh, 2.0 * s.hw, 2.0 * s.hh]);
                 }
-                d.glass_bent(&Glass { x: s.cx - s.hw, y: s.cy - s.hh, w: 2.0 * s.hw, h: 2.0 * s.hh, radius: s.hh, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha: s.alpha }, d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
+                let glass = Self::cell_glass(s.cx, s.cy, 2.0 * s.hw, 2.0 * s.hh, f, s.alpha);
+                let (depth, bend) = (d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
+                if let Some(scene) = submenu_scene {
+                    d.glass_bent_over(&glass, depth, bend, scene);
+                } else {
+                    d.glass_bent(&glass, depth, bend);
+                }
             }
         }
         let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
@@ -1626,6 +1632,10 @@ impl ControlCenter {
     }
 
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
+        self.draw_with_submenu_scene(d, now, None);
+    }
+
+    pub(crate) fn draw_with_submenu_scene(&mut self, d: &mut Draw, now: u32, submenu_scene: Option<GlassScene>) {
         self.pointer_hits.clear();
         self.pointer_bounds = crate::pointer::Bounds::default();
         if self.open_pending.is_some() {
@@ -1639,7 +1649,7 @@ impl ControlCenter {
         self.reveal_picture_menu(now);
         self.reveal_sound_menu(now);
         match self.kind {
-            Kind::Controls => self.draw_controls(d, now),
+            Kind::Controls => self.draw_controls(d, now, submenu_scene),
             Kind::Inputs(_) => self.draw_inputs(d, now),
         }
         self.drawn_at_rest = !self.busy(now);

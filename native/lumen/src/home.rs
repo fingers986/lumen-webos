@@ -2,7 +2,7 @@ use crate::anim::{Anim, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL};
 use crate::tile_motion::{Axis, TileMotion};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
-use crate::draw::{decoded, Decoded, Draw, Glass, Plate, Shape, Style};
+use crate::draw::{decoded, Decoded, Draw, Glass, GlassScene, Plate, Shape, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::livetv::{self, Programme};
@@ -1139,23 +1139,29 @@ impl Home {
         !self.dock && self.lab.is_none() && (self.viewport_lower() || self.drop.at(now) > 0.0)
     }
 
-    fn panel_uses_composed_home(&self, now: u32, controls: bool, submenu: bool) -> bool {
-        controls && !self.dock && self.lab.is_none() && (submenu || self.panel_shows_app_grid(now))
+    fn panel_scene_roles(&self, now: u32, controls: bool, submenu: bool) -> (bool, bool) {
+        if !controls || self.dock || self.lab.is_some() {
+            return (false, false);
+        }
+        (self.panel_shows_app_grid(now), submenu)
     }
 
-    pub(crate) fn panel_grid_scene(&mut self, d: &Draw, now: u32, controls: bool, submenu: bool) -> Option<(Tex, [f32; 4])> {
-        if !self.panel_uses_composed_home(now, controls, submenu) {
+    pub(crate) fn panel_glass_scenes(&mut self, d: &Draw, now: u32, controls: bool, submenu: bool) -> (Option<GlassScene>, Option<GlassScene>) {
+        let (parent, list) = self.panel_scene_roles(now, controls, submenu);
+        if !parent && !list {
             self.release_panel_grid_scene(d);
-            return None;
+            return (None, None);
         }
         // The right half covers the control rows, their opening path and menu
         // glass with room for lens distortion. Copy from the Home framebuffer
         // before the panel draws itself. This does not reach other webOS apps.
-        let uv = d.gfx.capture_screen(&mut self.panel_grid_backdrop, [DESIGN_W * 0.5, 0.0, DESIGN_W * 0.5, DESIGN_H])?;
-        // The ordinary glasses sample a preblurred wallpaper. Apply the
-        // same ordering to the current Home: soften the live copy, then refract it.
-        let filtered = d.soften_panel_scene(self.panel_grid_backdrop, &mut self.panel_grid_filter)?;
-        Some((filtered, uv))
+        let Some(uv) = d.gfx.capture_screen(&mut self.panel_grid_backdrop, [DESIGN_W * 0.5, 0.0, DESIGN_W * 0.5, DESIGN_H]) else {
+            return (None, None);
+        };
+        let scene = d.soften_panel_scene(self.panel_grid_backdrop, &mut self.panel_grid_filter).map(|filtered| (filtered, uv));
+        // On the upper Home, only the submenu opts into this source. Reuse
+        // one capture on the grid, where the parent already needs it too.
+        (scene.filter(|_| parent), scene.filter(|_| list))
     }
 
     fn release_panel_grid_scene(&mut self, d: &Draw) {
@@ -3894,15 +3900,18 @@ mod tests {
     }
 
     #[test]
-    fn composed_home_is_used_for_submenus_on_the_dock_but_not_overlay() {
+    fn opening_and_closing_a_submenu_never_switches_the_parent_glass_source() {
         let mut home = hover_home(false, 0);
-        assert!(!home.panel_uses_composed_home(0, true, false));
-        assert!(home.panel_uses_composed_home(0, true, true));
-        assert!(!home.panel_uses_composed_home(0, false, true));
+        assert_eq!(home.panel_scene_roles(0, true, false), (false, false));
+        assert_eq!(home.panel_scene_roles(0, true, true), (false, true));
+        assert_eq!(home.panel_scene_roles(0, true, false), (false, false));
+        assert_eq!(home.panel_scene_roles(0, false, true), (false, false));
         home.drop.set(1.0);
-        assert!(home.panel_uses_composed_home(0, true, false));
+        assert_eq!(home.panel_scene_roles(0, true, false), (true, false));
+        assert_eq!(home.panel_scene_roles(0, true, true), (true, true));
+        assert_eq!(home.panel_scene_roles(0, true, false), (true, false));
         home.dock = true;
-        assert!(!home.panel_uses_composed_home(0, true, true));
+        assert_eq!(home.panel_scene_roles(0, true, true), (false, false));
     }
 
     #[test]

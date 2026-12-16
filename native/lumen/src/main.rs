@@ -1792,15 +1792,15 @@ impl App {
         }
         let controls = self.panel.as_ref().is_some_and(|p| p.is_controls());
         let submenu = self.panel.as_ref().is_some_and(control_center::ControlCenter::submenu_uses_current_home);
-        let scene = self.home.panel_grid_scene(&self.draw, now, controls, submenu);
+        let (parent_scene, submenu_scene) = self.home.panel_glass_scenes(&self.draw, now, controls, submenu);
         if let Some(panel) = self.panel.as_mut() {
             let fade = self.home.glass_wallpaper_fade_at(now);
             let veil = self.home.glass_home_veil_at(now);
-            self.draw.with_home_glass(fade, veil, scene, controls, |d| panel.draw(d, now));
+            self.draw.with_home_glass(fade, veil, parent_scene, controls, |d| panel.draw_with_submenu_scene(d, now, submenu_scene));
         }
         if self.panel.as_ref().is_some_and(|p| p.closed(now)) {
             self.panel = None;
-            self.home.panel_grid_scene(&self.draw, now, false, false);
+            self.home.panel_glass_scenes(&self.draw, now, false, false);
         }
     }
 
