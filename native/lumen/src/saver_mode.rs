@@ -58,6 +58,8 @@ impl App {
             }
         });
         self.start_saver(self.fetch_wallpapers);
+        #[cfg(feature = "webos")]
+        crate::pointer::saver_cursor::hide();
     }
 
     pub(crate) fn open_saver_for_shot(&mut self) {
@@ -120,6 +122,8 @@ impl App {
         let spot = saver::clock_spot(&mut self.draw, self.home.weather.as_ref(), self.settings.saver_forecast, self.home.unix_now, self.home.twenty_four_hour);
         let ms = self.home.go_to_sleep(spot, ticks());
         self.saver_at = Some(ticks() + ms);
+        #[cfg(feature = "webos")]
+        crate::pointer::saver_cursor::hide();
     }
 
     pub(crate) fn tick_saver(&mut self, now: u32) -> Option<u32> {

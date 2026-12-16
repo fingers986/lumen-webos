@@ -62,6 +62,12 @@ use util::status_kb;
 pub const APP_ID: &str = "com.samrenfrew.lumen.native";
 const OPEN_APPS_READ_MS: [u64; 2] = [1500, 5000];
 const WEBOS_BACK_SCANCODE: c_int = 482;
+// From LG's SDL_webOS.h and xkbcommon-webos-keysyms.h, respectively.
+const WEBOS_CURSOR_SHOW_SCANCODE: c_int = 484;
+const WEBOS_CURSOR_HIDE_SCANCODE: c_int = 485;
+const WEBOS_CURSOR_SHOW_KEYSYM: i32 = 0x0120_0201;
+const WEBOS_CURSOR_HIDE_KEYSYM: i32 = 0x0120_0202;
+const SDL_SCANCODE_MASK: i32 = 1 << 30;
 const SHELL_FULL_SCREEN: c_int = 3;
 const LAUNCH: &str = "luna://com.webos.applicationManager/launch";
 const LAUNCH_POINTS: &str = "luna://com.webos.applicationManager/listLaunchPoints";
@@ -196,13 +202,37 @@ fn wheel_rows(y: i32, direction: u32) -> i32 {
     if direction == SDL_MOUSEWHEEL_FLIPPED { y } else { y.saturating_neg() }
 }
 
+fn is_cursor_visibility_event(event: &SDL_Event) -> bool {
+    // The compositor can send these as keys after hiding the pointer itself.
+    // They are neither remote presses nor a reason to change Lumen's focus.
+    unsafe {
+        if !matches!(event.kind, SDL_KEYDOWN | SDL_KEYUP) {
+            return false;
+        }
+        let sym = event.key.keysym.sym;
+        let scancode = event.key.keysym.scancode;
+        matches!(scancode, WEBOS_CURSOR_SHOW_SCANCODE | WEBOS_CURSOR_HIDE_SCANCODE)
+            || matches!(sym, WEBOS_CURSOR_SHOW_KEYSYM | WEBOS_CURSOR_HIDE_KEYSYM)
+            || ((sym & SDL_SCANCODE_MASK) != 0
+                && matches!(sym & !SDL_SCANCODE_MASK, WEBOS_CURSOR_SHOW_SCANCODE | WEBOS_CURSOR_HIDE_SCANCODE))
+    }
+}
+
+fn has_pointer_motion(event: &SDL_Event) -> bool {
+    unsafe { event.kind == SDL_MOUSEMOTION && (event.motion.xrel != 0 || event.motion.yrel != 0) }
+}
+
 fn is_saver_dismiss_input(event: &SDL_Event, saver_open: bool) -> bool {
     unsafe {
         match event.kind {
             // When a saver is already open, let its existing photo controls handle Left/Right.
-            SDL_KEYDOWN => !saver_open || !matches!(event.key.keysym.sym, SDLK_LEFT | SDLK_RIGHT),
+            SDL_KEYDOWN => {
+                let keysym = event.key.keysym;
+                !is_cursor_visibility_event(event) && (keysym.sym != 0 || keysym.scancode != 0)
+                    && (!saver_open || !matches!(keysym.sym, SDLK_LEFT | SDLK_RIGHT))
+            }
             SDL_MOUSEBUTTONDOWN => true,
-            SDL_MOUSEMOTION => event.motion.xrel != 0 || event.motion.yrel != 0,
+            SDL_MOUSEMOTION => has_pointer_motion(event),
             SDL_MOUSEWHEEL => event.wheel.x != 0 || event.wheel.y != 0,
             // Ignore focus notifications, synthetic zero movement and release of
             // the button that may have opened the screensaver.
@@ -2191,6 +2221,14 @@ fn run() -> i32 {
         let mut e = SDL_Event { padding: [0; 7] };
         let mut waited = unsafe { if wait_ms > 0 { SDL_WaitEventTimeout(&mut e, wait_ms as c_int) } else { SDL_PollEvent(&mut e) } };
         while waited != 0 {
+            if is_cursor_visibility_event(&e) {
+                waited = unsafe { SDL_PollEvent(&mut e) };
+                continue;
+            }
+            #[cfg(feature = "webos")]
+            if has_pointer_motion(&e) {
+                pointer::saver_cursor::restore_after_motion();
+            }
             if !app.hidden && (app.saver.is_some() || app.saver_at.is_some()) && is_saver_dismiss_input(&e, app.saver.is_some()) {
                 // Dismissal is consumed here; never scroll or click through.
                 let now = ticks();
@@ -2413,10 +2451,16 @@ mod tests {
     #[test]
     fn saver_dismisses_on_remote_press_pointer_movement_or_scroll() {
         let mut event = SDL_Event { padding: [0; 7] };
-        for kind in [SDL_KEYDOWN, SDL_MOUSEBUTTONDOWN] {
-            event.kind = kind;
-            assert!(is_saver_dismiss_input(&event, true));
-        }
+        event.kind = SDL_KEYDOWN;
+        assert!(!is_saver_dismiss_input(&event, true));
+        event.key.keysym.sym = SDLK_RETURN;
+        assert!(is_saver_dismiss_input(&event, true));
+        event.key.keysym.sym = 0;
+        event.key.keysym.scancode = WEBOS_BACK_SCANCODE;
+        assert!(is_saver_dismiss_input(&event, true));
+        event.key.keysym.scancode = 0;
+        event.kind = SDL_MOUSEBUTTONDOWN;
+        assert!(is_saver_dismiss_input(&event, true));
         for kind in [SDL_KEYUP, SDL_MOUSEBUTTONUP, SDL_WINDOWEVENT, SDL_MOUSEMOTION, SDL_MOUSEWHEEL] {
             event.kind = kind;
             assert!(!is_saver_dismiss_input(&event, true));
@@ -2432,6 +2476,28 @@ mod tests {
         wheel.wheel.x = 0;
         wheel.wheel.y = -1;
         assert!(is_saver_dismiss_input(&wheel, true));
+    }
+
+    #[test]
+    fn automatic_cursor_visibility_keys_never_dismiss_the_saver() {
+        for kind in [SDL_KEYDOWN, SDL_KEYUP] {
+            for (sym, scancode) in [
+                (0, WEBOS_CURSOR_SHOW_SCANCODE),
+                (0, WEBOS_CURSOR_HIDE_SCANCODE),
+                (0x0120_0201, 0),
+                (0x0120_0202, 0),
+                (SDL_SCANCODE_MASK | WEBOS_CURSOR_SHOW_SCANCODE, 0),
+                (SDL_SCANCODE_MASK | WEBOS_CURSOR_HIDE_SCANCODE, 0),
+            ] {
+                let mut event = SDL_Event { padding: [0; 7] };
+                event.kind = kind;
+                event.key.keysym.sym = sym;
+                event.key.keysym.scancode = scancode;
+                assert!(is_cursor_visibility_event(&event));
+                assert!(!is_saver_dismiss_input(&event, true));
+                assert!(!is_saver_dismiss_input(&event, false));
+            }
+        }
     }
 
     #[test]
