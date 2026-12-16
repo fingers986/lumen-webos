@@ -531,6 +531,10 @@ impl App {
     }
 
     fn show_apps(&mut self) {
+        self.show_apps_ordering(false);
+    }
+
+    fn show_apps_ordering(&mut self, animate_order: bool) {
         if self.on_its_own() && self.side != Some(side_apps::Side::Dock) {
             return;
         }
@@ -576,7 +580,7 @@ impl App {
         }
         self.home.weather_line = self.settings.show_weather;
         self.home.forecast = self.settings.home_forecast;
-        self.home.set_apps(&mut self.draw, shown, self.settings.first_row, ticks());
+        self.home.set_apps(&mut self.draw, shown, self.settings.first_row, ticks(), animate_order);
         if self.home_order_preview.is_some() && !self.home.reordering() {
             self.home_order_preview = None;
             return self.show_apps();
@@ -768,7 +772,7 @@ impl App {
         let currently_shown = self.home_order_preview.as_ref().map_or(original.as_slice(), |draft| &draft.proposed);
         let Some(proposed) = preview_app_order(currently_shown, &visible, &id, by) else { return };
         self.home_order_preview = Some(HomeOrderPreview { moving: id, original, proposed });
-        self.show_apps();
+        self.show_apps_ordering(true);
     }
 
     fn finish_home_preview(&mut self, commit: bool) {
@@ -779,7 +783,7 @@ impl App {
             });
         } else {
             // No mutation of settings, on disk or through the Homebrew API.
-            self.show_apps();
+            self.show_apps_ordering(true);
         }
     }
 

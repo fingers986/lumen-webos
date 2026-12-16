@@ -10,7 +10,7 @@ use crate::settings::Forecast;
 use crate::text::Shadow;
 use crate::weather::{self, Weather};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub const COLS: usize = 6;
@@ -803,6 +803,34 @@ fn glass_crop_for(d: &Draw, rect: [f32; 4], bend: f32) -> [f32; 4] {
     glass_crop(rect, d.bend() * bend * d.look.side_bend.max(1.0) * crate::draw::GLASS_RIM_MAX_MULTIPLIER, d.magnify())
 }
 
+// A reorder changes the logical slots immediately. This layer retains each
+// tile's last painted origin and lets it catch up to its new slot.
+#[derive(Clone, Copy)]
+struct OrderSlide {
+    x: Anim,
+    y: Anim,
+    label: Anim,
+    dot_y: Anim,
+}
+
+impl OrderSlide {
+    fn to_slot(from: [f32; 4], slot: [f32; 4], ms: f32, now: u32) -> Self {
+        let mut x = Anim::still(from[0] - slot[0]);
+        let mut y = Anim::still(from[1] - slot[1]);
+        let mut label = Anim::still(from[2]);
+        let mut dot_y = Anim::still(from[3] - slot[3]);
+        x.go(0.0, ms, &EASE_SCROLL, now);
+        y.go(0.0, ms, &EASE_SCROLL, now);
+        label.go(slot[2], ms, &EASE_SCROLL, now);
+        dot_y.go(0.0, ms, &EASE_SCROLL, now);
+        Self { x, y, label, dot_y }
+    }
+
+    fn active(&self, now: u32) -> bool {
+        self.x.busy(now) || self.y.busy(now) || self.label.busy(now) || self.dot_y.busy(now)
+    }
+}
+
 pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, (Option<[f32; 3]>, Option<VerticalGradient>)>,
@@ -822,6 +850,7 @@ pub struct Home {
     button_press: ButtonPress<HomePointerTarget>,
     moving: Option<String>,
     reorder_visual: Option<ReorderVisual>,
+    order_slides: HashMap<String, OrderSlide>,
     menu: Menu,
     pub(crate) folder_targets: Vec<String>,
     tile_press: Option<TilePress>,
@@ -1200,6 +1229,7 @@ impl Home {
             button_press: ButtonPress::default(),
             moving: None,
             reorder_visual: None,
+            order_slides: HashMap::new(),
             menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, first: 0, opened_at: None, slide: None },
             folder_targets: Vec::new(),
             tile_press: None,
@@ -1438,12 +1468,21 @@ impl Home {
         }
     }
 
-    pub fn set_apps(&mut self, d: &mut Draw, apps: Vec<Shown>, first_row: usize, now: u32) {
+    pub fn set_apps(&mut self, d: &mut Draw, apps: Vec<Shown>, first_row: usize, now: u32, animate_order: bool) {
         let cols = first_row.max(1);
         let bar_count = cols.min(apps.len());
         if apps.iter().eq(self.tiles.iter().map(|tile| &tile.app)) && self.bar_count == bar_count && self.cols == cols {
             return;
         }
+        if animate_order && cols == self.cols && bar_count == self.bar_count && !self.dock {
+            let (was_lower, was_shift) = (self.viewport_lower(), self.shift.target());
+            let duration = if self.reduce_motion { 0.0 } else { d.look.scroll_ms };
+            if self.reposition_tiles(&apps, duration, now) {
+                self.animate_to_state(d, was_lower, was_shift, now);
+                return;
+            }
+        }
+        self.order_slides.clear();
         let focused_id = self.moving.clone().or_else(|| self.tiles.get(self.focus).map(|tile| tile.app.id.clone()));
         let old_place = if self.tiles.is_empty() { (0, 0) } else { self.place_of(self.focus) };
         d.let_go(|key| key.starts_with("tile:") || key.starts_with("icon:"));
@@ -1473,6 +1512,48 @@ impl Home {
             }
         }
         self.settle(now);
+    }
+
+    fn reposition_tiles(&mut self, ordered: &[Shown], duration: f32, now: u32) -> bool {
+        let positions: HashMap<&str, usize> = ordered.iter().enumerate().map(|(i, app)| (app.id.as_str(), i)).collect();
+        if ordered.len() != self.tiles.len() || positions.len() != self.tiles.len() ||
+            self.tiles.iter().map(|tile| tile.app.id.as_str()).collect::<HashSet<_>>().len() != self.tiles.len() ||
+            self.tiles.iter().any(|tile| positions.get(tile.app.id.as_str()).is_none_or(|&i| ordered[i] != tile.app))
+        {
+            return false;
+        }
+        let active = self.tiles.get(self.focus).and_then(|tile| positions.get(tile.app.id.as_str()).copied());
+        let previous: HashMap<String, [f32; 4]> = if duration > 0.0 {
+            self.tiles.iter().enumerate().map(|(i, tile)| (tile.app.id.clone(), self.order_layout(i, now, true))).collect()
+        } else { HashMap::new() };
+        self.tiles.sort_by_key(|tile| positions[tile.app.id.as_str()]);
+        self.focus = active.unwrap_or(0);
+        self.order_slides.clear();
+        self.pointer_areas.clear();
+        self.clear_pointer_tilt();
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let Some(&from) = previous.get(&tile.app.id) else { continue };
+            let to = self.order_layout(i, now, false);
+            if from != to {
+                self.order_slides.insert(tile.app.id.clone(), OrderSlide::to_slot(from, to, duration, now));
+            }
+        }
+        true
+    }
+
+    fn order_layout(&self, at: usize, now: u32, drawn: bool) -> [f32; 4] {
+        let (row, col) = self.place_of(at);
+        let lift = self.row_offset(row, now);
+        let (x, y) = (tile_left(col) + self.pull_x(row, now), row_top(row) + lift);
+        let label = if row == 0 { 0.0 } else { 1.0 };
+        let dot_y = open_dot_row_y(row) + lift;
+        if let Some(slide) = drawn.then(|| self.order_slides.get(&self.tiles[at].app.id)).flatten() {
+            [x + slide.x.at(now), y + slide.y.at(now), slide.label.at(now), dot_y + slide.dot_y.at(now)]
+        } else { [x, y, label, dot_y] }
+    }
+
+    fn order_motion(&self, now: u32) -> bool {
+        self.order_slides.values().any(|slide| slide.active(now))
     }
 
     fn folder_tiles(tile: &Tile) -> Vec<Tile> {
@@ -1908,6 +1989,7 @@ impl Home {
         self.reset_tile_press();
         let was_reordering = self.moving.take().is_some();
         self.reorder_visual = None;
+        self.order_slides.clear();
         let had_pointer_menu = self.menu.pointer_app.take().is_some();
         if self.zone == Zone::Menu && (was_reordering || had_pointer_menu) {
             self.zone = Zone::Rows;
@@ -2703,6 +2785,7 @@ impl Home {
             || (self.zone == Zone::Menu && (self.menu.slide.as_ref().is_some_and(|m| m.active(now))
                 || (!self.reduce_motion && self.menu.opened_at.is_some_and(|at| now.wrapping_sub(at) < 180))))
             || self.folder_motion.busy(now)
+            || self.order_motion(now)
             || (!self.reduce_motion && self.reorder_visual.as_ref().is_some_and(|v| v.active(now)))
             || self.toast.is_some()
     }
@@ -2874,6 +2957,16 @@ impl Home {
                 self.tile_focus(at, now)
             }
         };
+        // During a drop/reflow, let the extended glass follow physically
+        // arriving tiles instead of jumping as soon as their indices change.
+        if self.order_motion(now) {
+            let weight_at = |end: usize| (0..self.tiles.len()).map(|at| {
+                let [x, _, grid, _] = self.order_layout(at, now, true);
+                let dx = (x - tile_left(end)).abs() / (TILE_W + TILE_GAP);
+                self.tile_focus(at, now).clamp(0.0, 1.0) * (1.0 - grid) * (1.0 - dx).max(0.0)
+            }).fold(0.0_f32, f32::max);
+            return DockEnds::from_lifts(weight_at(0), if self.bar_count == COLS { weight_at(COLS - 1) } else { 0.0 });
+        }
         // A partially populated row does not touch the physical right end.
         DockEnds::from_lifts(lift(0), lift(COLS - 1))
     }
@@ -2980,10 +3073,8 @@ impl Home {
     }
 
     fn tile_box(&self, at: usize, now: u32) -> (f32, f32, f32, f32, f32) {
-        let (row, col) = self.place_of(at);
         let f = self.tile_focus(at, now);
-        let left = tile_left(col) + self.pull_x(row, now);
-        let top = row_top(row) + self.row_offset(row, now);
+        let [left, top, _, _] = self.order_layout(at, now, true);
         let scale = 1.0 + (LIFT_APP - 1.0) * f;
         let frame = centred_tile_box((left + TILE_W / 2.0, top + TILE_H / 2.0), (TILE_W * scale, TILE_H * scale));
         let (x, y, w, h) = self.tiles[at].motion.shape(frame, now);
@@ -3005,7 +3096,7 @@ impl Home {
     }
 
     fn draw_tile(&mut self, d: &Draw, at: usize, resting: Tex, icon: Tex, now: u32) {
-        let (row, col) = self.place_of(at);
+        let row = self.place_of(at).0;
         let (x, y, w, h, f) = self.tile_box(at, now);
         let (carry, angle) = self.reorder_pose(&self.tiles[at].app.id, now);
         let tilt = if carry < 1.0 && matches!(self.zone, Zone::Rows | Zone::Top) {
@@ -3030,9 +3121,8 @@ impl Home {
             .map_or(1.0, |press| press.at_focus(f, now));
         let (x, y, w, h) = centred_tile_box((x + w / 2.0, y + h / 2.0), (w * scale, h * scale));
         if scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
-            let top = row_top(row) + self.row_offset(row, now);
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
-            return d.picture(resting, tile_left(col) + self.pull_x(row, now) - TILE_MARGIN, top - TILE_MARGIN, rw, rh, 1.0);
+            return d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, rw, rh, 1.0);
         }
         let lifted = if row > 0 { SHADOW_GRID } else { SHADOW_BAR };
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(carry)), if row > 0 { d.look.grid_shadow } else { 1.0 });
@@ -3125,8 +3215,8 @@ impl Home {
             if shown <= 0.0 {
                 continue;
             }
-            let col = self.place_of(at).1;
-            let (cx, cy) = (tile_centre(col) + self.pull_x(row, now), open_dot_row_y(row) + self.row_offset(row, now));
+            let [x, _, _, cy] = self.order_layout(at, now, true);
+            let cx = x + TILE_W / 2.0;
             d.fill(cx - OPEN_DOT / 2.0 - 3.0, cy - OPEN_DOT / 2.0 - 3.0, OPEN_DOT + 6.0, OPEN_DOT + 6.0, OPEN_DOT / 2.0 + 3.0, [0.0, 0.0, 0.0, 0.2 * shown]);
             d.fill(cx - OPEN_DOT / 2.0, cy - OPEN_DOT / 2.0, OPEN_DOT, OPEN_DOT, OPEN_DOT / 2.0, [1.0, 1.0, 1.0, 0.92 * shown]);
         }
@@ -3145,7 +3235,7 @@ impl Home {
     }
 
     fn draw_grid_labels(&mut self, d: &mut Draw, row: usize, now: u32) {
-        if row == 0 || self.hide_names {
+        if self.hide_names || (row == 0 && !self.order_motion(now)) {
             return;
         }
         for at in 0..self.tiles.len() {
@@ -3156,12 +3246,12 @@ impl Home {
             if f <= 0.0 {
                 continue;
             }
-            let (row, col) = self.place_of(at);
-            let top = row_top(row) + self.row_offset(row, now);
+            let [left, top, label, _] = self.order_layout(at, now, true);
+            if label <= 0.0 { continue; }
             let baseline = top + GRID_LABEL_BELOW - GRID_LABEL_RISE * f;
             let app = &self.tiles[at].app;
-            let cx = tile_centre(col) + self.pull_x(row, now);
-            Self::app_label(d, &app.title, &TILE_LABEL, (cx, baseline), 1.0, f, self.app_badges.contains(&app.id));
+            let cx = left + TILE_W / 2.0;
+            Self::app_label(d, &app.title, &TILE_LABEL, (cx, baseline), 1.0, f * label, self.app_badges.contains(&app.id));
         }
     }
 
@@ -3674,10 +3764,12 @@ impl Home {
         let clock_alpha = self.status_alpha.at(now);
         let home_alpha = clock_alpha * (1.0 - (asleep * 2.0).min(1.0));
 
+        self.order_slides.retain(|_, slide| slide.active(now));
+        let transferring = !self.order_slides.is_empty();
         let mut pictures: Vec<Option<(Tex, Tex)>> = Vec::with_capacity(self.tiles.len());
         for at in 0..self.tiles.len() {
             let row = self.place_of(at).0;
-            let top = row_top(row) + self.row_offset(row, now);
+            let top = self.order_layout(at, now, true)[1];
             // The next row's shadow must not peek in if its tile is outside the grid view.
             let seen = idle < 1.0 && top < DESIGN_H && top + TILE_H + 80.0 >= 0.0;
             pictures.push(if seen {
@@ -3745,7 +3837,7 @@ impl Home {
         self.draw_live(d, now);
         let rows = self.row_count();
         for row in (0..rows).rev() {
-            if row > 0 && row_top(row) + self.row_offset(row, now) >= DESIGN_H {
+            if !transferring && row > 0 && row_top(row) + self.row_offset(row, now) >= DESIGN_H {
                 continue;
             }
             if row == 0 && self.sharp.tex != 0 {
@@ -3758,6 +3850,7 @@ impl Home {
             let in_row = |at: &usize| place(*at, bar_count, cols).0 == row;
             let last = if lifted.is_some_and(|at| self.place_of(at).0 == row) { lifted } else { (row == focus_row).then_some(self.focus) };
             for at in (0..self.tiles.len()).filter(in_row).filter(|&at| Some(at) != last).chain(last) {
+                if transferring && lifted == Some(at) { continue; }
                 if let Some(Some((resting, icon))) = pictures.get(at) {
                     self.draw_tile(d, at, *resting, *icon, now);
                 }
@@ -3768,6 +3861,13 @@ impl Home {
             }
         }
 
+        if let Some(at) = lifted.filter(|_| transferring) {
+            if let Some(Some((resting, icon))) = pictures.get(at) {
+                // The carried tile crosses above its neighbours even when
+                // its destination belongs to a different row.
+                self.draw_tile(d, at, *resting, *icon, now);
+            }
+        }
         if !in_lab {
             self.draw_status(d, home_alpha, clock_alpha + (1.0 - clock_alpha) * asleep, asleep, idle);
         }
@@ -4220,6 +4320,54 @@ mod tests {
         assert_eq!(usual_gap(&mut [20, 21, 19, 20, 41, 20, 20]), Some(20.0));
         assert_eq!(usual_gap(&mut [16, 17, 17]), None);
         assert_eq!(usual_gap(&mut [200, 210, 190, 220, 205]), None);
+    }
+
+    #[test]
+    fn order_changes_move_tiles_by_identity_without_jumping_or_losing_focus() {
+        let mut home = Home::new();
+        home.tiles = ["a", "b", "c", "d", "e", "f"].into_iter().map(|id| Tile {
+            app: app(id), bg: None, gradient: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0),
+        }).collect();
+        home.cols = 3;
+        home.bar_count = 3;
+        home.focus = 0;
+        home.engaged = true;
+        home.settle(0);
+        let [ax, ay, _, _] = home.order_layout(0, 100, true);
+        let [dx, dy, _, _] = home.order_layout(3, 100, true);
+        let [cx, cy, _, _] = home.order_layout(2, 100, true);
+        let reordered = ["b", "c", "d", "a", "e", "f"].map(app);
+        assert!(home.reposition_tiles(&reordered, 260.0, 100));
+        assert_eq!(home.focus, 3);
+        assert_eq!(home.tile_focus(3, 100), 1.0);
+        assert_eq!(home.order_layout(3, 100, true)[..2], [ax, ay]);
+        assert_eq!(home.order_layout(2, 100, true)[..2], [dx, dy]);
+        let [x, y, label, _] = home.order_layout(3, 170, true);
+        assert_eq!(x, ax, "same column, so the picked-up tile moves straight down");
+        assert!(ay < y && y < dy && label > 0.0 && label < 1.0);
+        let [x, y, _, _] = home.order_layout(2, 170, true);
+        assert!(dx < x && x < cx && cy < y && y < dy, "a neighbour crossing rows moves continuously on both axes");
+        let on_screen = home.order_layout(3, 170, true);
+        let original = ["a", "b", "c", "d", "e", "f"].map(app);
+        assert!(home.reposition_tiles(&original, 260.0, 170));
+        assert_eq!(home.order_layout(0, 170, true), on_screen, "cancel/repeat must start from the current frame");
+        let [back_x, back_y, _, _] = home.order_layout(3, 220, true);
+        assert!(dx < back_x && back_x < x && y < back_y && back_y < dy,
+            "the displaced neighbour itself slides down to make room when the order shifts back");
+        assert_eq!(home.order_layout(0, 430, true)[..2], [ax, ay]);
+        assert!(!home.order_motion(430));
+    }
+
+    #[test]
+    fn reduced_motion_reorders_without_position_offsets() {
+        let mut home = Home::new();
+        home.tiles = ["a", "b"].into_iter().map(|id| Tile {
+            app: app(id), bg: None, gradient: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0),
+        }).collect();
+        home.bar_count = 2;
+        assert!(home.reposition_tiles(&["b", "a"].map(app), 0.0, 100));
+        assert_eq!(home.focus, 1);
+        assert!(home.order_slides.is_empty());
     }
 
     #[test]
