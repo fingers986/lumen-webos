@@ -29,16 +29,14 @@ const LIVE_BOTTOM: f32 = 780.0;
 const GRID_START_SHIFT: f32 = BAR_TILES_TOP - GRID_TOP;
 const GRID_TOP_ROOM: f32 = 28.0;
 const GRID_BOTTOM_ROOM: f32 = 30.0;
-// Use one optical gutter for the resting end tiles and the glass corners.
-// Keep the existing vertical centre, so Home's grid scroll origin stays put.
-const BAR_PADDING: f32 = 32.0;
-const BAR_CENTER_Y: f32 = 918.0;
-const BAR_X: f32 = ROWS_EDGE - BAR_PADDING;
+const BAR_X: f32 = 85.0;
 const BAR_ABOVE_TILES: f32 = 40.0;
-const BAR_W: f32 = COLS as f32 * TILE_W + (COLS - 1) as f32 * TILE_GAP + 2.0 * BAR_PADDING;
-const BAR_H: f32 = TILE_H + 2.0 * BAR_PADDING;
-const BAR_TOP: f32 = BAR_CENTER_Y - BAR_H / 2.0;
-const BAR_RADIUS: f32 = TILE_RADIUS + BAR_PADDING;
+const BAR_W: f32 = 1750.0;
+// Original Dock bounds. Place the resting tile using the glass midpoint
+// so focus zoom can grow evenly without changing the Dock size.
+const BAR_TOP: f32 = 806.0;
+const BAR_H: f32 = 224.0;
+const BAR_RADIUS: f32 = 74.0;
 const BAR_SHINE_HALF_WIDTH: f32 = 130.0;
 const BAR_EDGE_BEND_WIDTH: f32 = 9.0;
 const BAR_EDGE_BEND_GAIN: f32 = 0.35;
@@ -3811,20 +3809,20 @@ mod tests {
         for overlay in [false, true] {
             let mut home = hover_home(overlay, 0);
             let top = home.dock_bar_y(0);
-            close(top, 814.0);
+            close(top, 806.0);
             close(top + BAR_H / 2.0, 918.0);
             for col in [0, COLS - 1] {
                 for focus in [0.0, 0.25, 0.5, 0.75, 1.0] {
                     home.tiles[col].motion.lift.set(focus);
                     let (x, y, w, h, _) = home.tile_box(col, 0);
                     close(x + w / 2.0, tile_centre(col));
-                    close(y + h / 2.0, BAR_CENTER_Y);
+                    close(y + h / 2.0, 918.0);
                     close(w, TILE_W * (1.0 + 0.20 * focus));
                     close(h, TILE_H * (1.0 + 0.20 * focus));
                     let side = if col == 0 { x - BAR_X } else { BAR_X + BAR_W - (x + w) };
                     let vertical = y - top;
-                    close(side, BAR_PADDING - (w - TILE_W) / 2.0);
-                    close(vertical, BAR_PADDING - (h - TILE_H) / 2.0);
+                    close(side, 40.0 - (w - TILE_W) / 2.0);
+                    close(vertical, 40.0 - (h - TILE_H) / 2.0);
                     if focus == 0.0 {
                         close(side, vertical);
                         close(BAR_RADIUS - TILE_RADIUS, side);
