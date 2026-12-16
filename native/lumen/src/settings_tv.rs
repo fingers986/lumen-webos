@@ -1,3 +1,5 @@
+use crate::inputs::from_tv as inputs_from;
+pub use crate::inputs::Input;
 use crate::{bus, root};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -8,7 +10,6 @@ const APP_LOAD_STATUS: &str = "luna://com.webos.applicationManager/getAppLoadSta
 const LIVE_TV: &str = "com.webos.app.livetv";
 const SIDE_LISTING: &str = "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/apps.json";
 const STILL_BUSY: &str = "Still working on the last change. Try again when it finishes.";
-const FALLBACK_INPUT_ICON: &str = "hdmigeneric.png";
 
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct TvState {
@@ -147,27 +148,6 @@ impl SideApps {
     pub fn behind(&self) -> Vec<&'static str> {
         root::SIDE_APPS.into_iter().filter(|id| matches!((self.installed(id), self.latest(id)), (Some(have), Some(next)) if compare_versions(have, &next.version) == Ordering::Less)).collect()
     }
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub struct Input {
-    pub app_id: String,
-    pub label: String,
-    pub icon: String,
-}
-
-pub fn inputs_from(reply: &Value, has_tuner: bool) -> Vec<Input> {
-    let mut devices: Vec<&Value> = reply["devices"].as_array().map_or(Vec::new(), |d| d.iter().collect());
-    devices.sort_by_key(|d| d["port"].as_i64().unwrap_or(0));
-    let tuner = has_tuner.then(|| Input { app_id: LIVE_TV.into(), label: "Live TV".into(), icon: "tv.png".into() });
-    tuner
-        .into_iter()
-        .chain(devices.into_iter().filter_map(|d| {
-            let (app_id, label) = (d["appId"].as_str().filter(|s| !s.is_empty())?, d["label"].as_str().filter(|s| !s.is_empty())?);
-            let icon = d["icon"].as_str().filter(|s| !s.is_empty() && !s.contains('/')).unwrap_or(FALLBACK_INPUT_ICON);
-            Some(Input { app_id: app_id.into(), label: label.into(), icon: icon.into() })
-        }))
-        .collect()
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -413,10 +393,12 @@ mod tests {
         let reply = json!({"devices": [
             {"id": "HDMI_3", "label": "HDMI 3", "port": 3, "appId": "com.webos.app.hdmi3", "icon": "HDMI_3.png"},
             {"id": "HDMI_1", "label": "Chromecast", "port": 1, "appId": "com.webos.app.hdmi1", "icon": "../x.png"},
+            {"id": "MVPD_IP-com.samrenfrew.lumen.native", "label": "Home", "port": 1, "appId": crate::APP_ID,
+             "icon": "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native/icon.png"},
             {"id": "X", "label": "", "port": 2, "appId": "com.webos.app.x"}
         ]});
         let labels: Vec<(String, String)> = inputs_from(&reply, true).into_iter().map(|i| (i.label, i.icon)).collect();
-        assert_eq!(labels, [("Live TV".to_string(), "tv.png".to_string()), ("Chromecast".into(), "hdmigeneric.png".into()), ("HDMI 3".into(), "HDMI_3.png".into())]);
+        assert_eq!(labels, [("Live TV".to_string(), "tv.png".to_string()), ("Chromecast".into(), "hdmigeneric.png".into()), ("Home".into(), "tv.png".into()), ("HDMI 3".into(), "HDMI_3.png".into())]);
     }
 
     #[test]
