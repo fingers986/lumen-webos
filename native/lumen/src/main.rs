@@ -85,7 +85,7 @@ const PLAIN_H: i32 = 216;
 const BOOT_WINDOW_MS: u128 = 5000;
 const HOME_DOCK_IDLE_MS: u32 = 30_000;
 const APP_LIST_REFRESH_MS: u32 = 15_000;
-const TILE_CONTEXT_HOLD_MS: u32 = 300;
+const HOME_TILE_HOLD_MS: u32 = 300;
 const SHOT_SETTLED_MS: u32 = 100_000;
 const FIXED_UNIX_NOW: u64 = 1_795_555_020;
 const SHOT_MAY_DIFFER_BY: i32 = 8;
@@ -168,7 +168,7 @@ struct RemoteHold {
 
 impl RemoteHold {
     fn start(since: u32, context_menu: bool, lift_tile: bool) -> Self {
-        let threshold = if context_menu || lift_tile { TILE_CONTEXT_HOLD_MS } else { home::HOLD_MS };
+        let threshold = if context_menu || lift_tile { HOME_TILE_HOLD_MS } else { home::HOLD_MS };
         Self { since, threshold }
     }
 
@@ -1392,10 +1392,7 @@ impl App {
     }
 
     fn pointer_hold_threshold(&self, target: home::HomePointerTarget) -> Option<u32> {
-        Some(match self.home.pointer_hold_action(target)? {
-            home::PointerHold::Lift => home::HOLD_MS,
-            home::PointerHold::Menu => TILE_CONTEXT_HOLD_MS,
-        })
+        self.home.pointer_hold_action(target).map(|_| HOME_TILE_HOLD_MS)
     }
 
     fn pointer_hold_wait_ms(&mut self, now: u32) -> Option<u32> {
@@ -1479,10 +1476,8 @@ impl App {
         if self.wake_idle_dock(ticks()) || self.held_since.is_some() {
             return;
         }
-        let can_hold = match &self.screen {
-            Some(screen) => screen.can_hold(),
-            None => self.side.is_none() && self.lab.is_none() && self.panel.is_none() && self.saver.is_none() && self.guide.is_none() && self.home.can_hold(),
-        };
+        let can_hold = self.screen.is_none() && self.side.is_none() && self.lab.is_none()
+            && self.panel.is_none() && self.saver.is_none() && self.guide.is_none() && self.home.can_hold();
         if !can_hold {
             return self.key(Key::Ok);
         }
@@ -1572,12 +1567,8 @@ impl App {
                 self.home_idle_since = None;
                 self.home.hold(&self.draw, now);
             }
-        } else {
-            match self.screen.as_mut() {
-                Some(screen) => screen.hold(now),
-                None if self.home.hold_context_target().is_none() => self.home.hold(&self.draw, now),
-                None => {}
-            }
+        } else if self.screen.is_none() && self.home.hold_context_target().is_none() {
+            self.home.hold(&self.draw, now);
         }
         None
     }
@@ -1970,7 +1961,7 @@ impl App {
                 for key in &keys {
                     self.key(*key);
                 }
-                if line.split(' ').any(|word| word == "hold") {
+                if self.screen.is_none() && line.split(' ').any(|word| word == "hold") {
                     self.home.hold(&self.draw, ticks());
                     self.redraw = true;
                 }
@@ -2039,10 +2030,8 @@ fn save_shot(app: &mut App, args: &[String]) -> i32 {
             "saver" => app.open_saver_for_shot(),
             "dock" => app.open_dock_for_shot(),
             "lab" => app.open_lab(),
-            "hold" => match app.screen.as_mut() {
-                Some(screen) => screen.hold(ticks()),
-                None => app.home.hold(&app.draw, 1000),
-            },
+            "hold" if app.screen.is_none() => app.home.hold(&app.draw, 1000),
+            "hold" => {},
             name => match key_named(name) {
                 Some(key) => app.key(key),
                 None if out.is_none() => out = Some(name.to_string()),

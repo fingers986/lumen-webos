@@ -1622,12 +1622,12 @@ impl Home {
 
     pub fn hold(&mut self, d: &Draw, now: u32) {
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
-        if self.hold_focused() {
+        if self.hold_focused(now) {
             self.animate_to_state(d, was_lower, was_shift, now);
         }
     }
 
-    fn hold_focused(&mut self) -> bool {
+    fn hold_focused(&mut self, now: u32) -> bool {
         match self.zone {
             Zone::Folder if self.engaged => self.open_menu(true),
             Zone::Rows if self.engaged => {
@@ -1635,6 +1635,8 @@ impl Home {
                     self.open_menu(false);
                 } else if let Some(tile) = self.tiles.get(self.focus).filter(|t| t.app.inside.is_none()) {
                     self.moving = Some(tile.app.id.clone());
+                    // Both input paths must start the same pickup animation.
+                    self.update_reorder_visual(now);
                 } else {
                     return false;
                 }
@@ -2156,6 +2158,7 @@ impl Home {
         self.focus_at_pointer(Some(target));
         let zone = self.zone;
         let action = self.react(Key::Ok);
+        self.update_reorder_visual(now);
         if self.zone != zone {
             self.pointer_areas.clear();
             self.clear_pointer_tilt();
@@ -2177,16 +2180,16 @@ impl Home {
         }
     }
 
-    fn hold_pointer_target(&mut self, target: HomePointerTarget) -> bool {
+    fn hold_pointer_target(&mut self, target: HomePointerTarget, now: u32) -> bool {
         if self.pointer_hold_action(target).is_none() {
             return false;
         }
         self.focus_at_pointer(Some(target.region));
-        self.hold_focused()
+        self.hold_focused(now)
     }
 
     pub(crate) fn pointer_hold(&mut self, d: &Draw, target: HomePointerTarget, now: u32) -> bool {
-        if !self.hold_pointer_target(target) {
+        if !self.hold_pointer_target(target, now) {
             return false;
         }
         if let PointerRegion::Lifted(at) = target.region {
@@ -3818,11 +3821,11 @@ mod tests {
         assert_eq!(home.hold_context_target(), None);
         assert!(home.can_lift_on_hold());
         home.focus = 1;
-        assert!(home.hold_focused());
+        assert!(home.hold_focused(0));
         assert_eq!(home.zone, Zone::Rows);
         assert!(!home.can_lift_on_hold());
         assert_eq!(home.hold_context_target(), Some((false, "b".into())));
-        assert!(home.hold_focused());
+        assert!(home.hold_focused(0));
         assert_eq!(home.zone, Zone::Menu);
         home.moving = None;
         home.folder = Some(("Media".into(), vec![tile("a"), tile("b")]));
@@ -3873,10 +3876,17 @@ mod tests {
         };
         let first = hit(&home, 0, 0).unwrap();
         assert_eq!(home.pointer_hold_action(first), Some(PointerHold::Lift));
-        assert!(home.hold_pointer_target(first));
+        assert!(home.hold_pointer_target(first, 300));
         assert_eq!(home.moving.as_deref(), Some("a"));
         assert_eq!(home.zone, Zone::Rows);
-        assert!(!home.hold_pointer_target(first), "one physical press cannot also open the menu");
+        assert_eq!(home.reorder_pose("a", 300), (0.0, 0.0));
+        let sway_at = 300 + REORDER_IN_MS + WOBBLE_PERIOD_MS / 4;
+        let (carry, angle) = home.reorder_pose("a", sway_at);
+        assert_eq!(carry, 1.0, "cursor exits the normal focus zoom");
+        assert!(angle.abs() > 0.01, "cursor starts the same reorder sway as OK");
+        assert!((home.tile_box(0, sway_at).3 - TILE_H * LIFT_MOVING).abs() < 0.001);
+        assert!(home.moving(sway_at), "request frames while the tile is swaying");
+        assert!(!home.hold_pointer_target(first, 300), "one physical press cannot also open the menu");
 
         home.pointer_areas.clear();
         for at in [0, 1] {
@@ -3888,10 +3898,10 @@ mod tests {
         assert_eq!(home.react(Key::Right), Some(Action::Move("a".into(), 1)));
         let lifted = hit(&home, 0, HOLD_MS).unwrap();
         assert_eq!(home.pointer_hold_action(lifted), Some(PointerHold::Menu));
-        assert!(home.hold_pointer_target(lifted));
+        assert!(home.hold_pointer_target(lifted, 900));
         assert_eq!(home.zone, Zone::Menu);
         assert_eq!(home.menu_app(), Some("a"));
-        assert!(!home.hold_pointer_target(lifted));
+        assert!(!home.hold_pointer_target(lifted, 900));
         assert_eq!(home.react(Key::Back), None);
         assert_eq!(home.react(Key::Back), Some(Action::FinishMove(false)));
     }

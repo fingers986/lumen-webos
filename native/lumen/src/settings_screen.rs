@@ -86,8 +86,8 @@ const KEY_H: f32 = 64.0;
 const KEY_GAP: f32 = 10.0;
 const KEY_ROWS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm./-"];
 const KEY_ACTIONS: [&str; 4] = ["ABC", "Delete", "Clear", "Save"];
-const HINT_SELECT: &str = "OK adds or removes an item · Hold OK to re-order · Back returns";
-const HINT_REORDER: &str = "OK picks up an item · Hold OK or choose Done to finish";
+const HINT_SELECT: &str = "OK adds or removes an item · Select Reorder to move items · Back returns";
+const HINT_REORDER: &str = "OK picks up or drops an item · Select Done to finish";
 const HINT_HOLDING: &str = "Arrows move it · OK puts it down · Back cancels";
 const HINT_WALLPAPER: &str = "Left and right change category · OK picks or unpicks · Back returns";
 const WALLPAPER_CATEGORIES: [&str; 2] = ["Landscapes", "Art"];
@@ -1212,18 +1212,6 @@ impl SettingsScreen {
         }
         self.held = Some(Held { index: self.grid_index, original: shown.iter().map(|i| i.key.clone()).collect() });
         Outcome::Stay
-    }
-
-    pub fn can_hold(&self) -> bool {
-        matches!(self.page(), Page::Grid(_))
-    }
-
-    pub fn hold(&mut self, now: u32) {
-        if let Page::Grid(tab) = self.page() {
-            let next = !self.reordering;
-            self.set_mode(tab, next);
-            self.settle_grid(now, true);
-        }
     }
 
     pub(crate) fn wheel(&mut self, rows: i32, now: u32) -> bool {
