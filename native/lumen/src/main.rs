@@ -74,6 +74,8 @@ const LAUNCH_POINTS: &str = "luna://com.webos.applicationManager/listLaunchPoint
 const REGISTER: &str = "luna://com.webos.applicationManager/registerApp";
 const PREFERENCES: &str = "luna://com.webos.service.systemservice/getPreferences";
 const SETTINGS_FILE: &str = "lumen-config.json";
+const APP_BADGES_FILE: &str = "app-badges.json";
+const LIST_INSTALLED_APPS: &str = "luna://com.webos.applicationManager/listApps";
 const LAUNCH_POINTS_FILE: &str = "launch-points.json";
 const LOOK_FILE: &str = "look";
 const MANUAL_OPEN_FILE: &str = "manual-open";
@@ -304,6 +306,7 @@ pub struct App {
     launch_points: Value,
     launch_points_due: Option<u32>,
     launch_points_in_flight: bool,
+    badge_scan_due: Option<u32>,
     launch_points_pending: Option<Value>,
     initial_settings_ready: bool,
     icons_asked_for: HashSet<String>,
@@ -432,6 +435,7 @@ impl App {
                 self.saved = serde_json::from_str(&text).unwrap_or(Value::Null);
             }
         }
+        self.home.app_badges = store::read(APP_BADGES_FILE).and_then(|text| apps::AppBadges::kept(&text)).unwrap_or_default();
         self.home.weather = weather::kept(&self.settings.weather_city);
         self.launch_points = store::read(LAUNCH_POINTS_FILE).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null);
         if self.settings.new_wallpaper_on_launch {
@@ -1038,14 +1042,40 @@ impl App {
             if let Err(why) = reply {
                 note!("open {}: {}", id, why);
                 post(|app| app.home.toast("The app did not open", true, ticks()));
+            } else if reply.ok().is_some_and(|reply| reply["returnValue"].as_bool() == Some(true)) {
+                post(move |app| {
+                    if !app.on_its_own() && app.home.app_badges.opened(&id) {
+                        app.save_app_badges();
+                    }
+                });
             }
         });
+    }
+
+    fn save_app_badges(&mut self) {
+        store::write(APP_BADGES_FILE, self.home.app_badges.snapshot().as_bytes());
+        self.redraw = true;
+    }
+
+    fn refresh_app_badges(&mut self, now: u32) {
+        if self.badge_scan_due.is_some_and(|due| (due.wrapping_sub(now) as i32) > 0) {
+            return;
+        }
+        self.badge_scan_due = Some(now.wrapping_add(60_000));
+        bus::call(LIST_INSTALLED_APPS, json!({}), 6000, |reply| post(move |app| {
+            if let Ok(reply) = reply {
+                if app.home.app_badges.observe(&reply) {
+                    app.save_app_badges();
+                }
+            }
+        }));
     }
 
     fn refresh_launch_points(&mut self) {
         if self.on_its_own() || !self.initial_settings_ready || self.launch_points_in_flight {
             return;
         }
+        self.refresh_app_badges(ticks());
         self.launch_points_in_flight = true;
         self.launch_points_due = Some(ticks().wrapping_add(APP_LIST_REFRESH_MS));
         bus::call(LAUNCH_POINTS, json!({}), 8000, |reply| post(move |app| {
@@ -2188,6 +2218,7 @@ fn run() -> i32 {
         launch_points: Value::Null,
         launch_points_due: None,
         launch_points_in_flight: false,
+        badge_scan_due: None,
         launch_points_pending: None,
         initial_settings_ready: false,
         icons_asked_for: HashSet::new(),

@@ -754,6 +754,7 @@ pub struct Home {
     pub caption: Option<(String, String)>,
     pub hide_names: bool,
     pub open_apps: Vec<String>,
+    pub app_badges: crate::apps::AppBadges,
     pub unix_now: u64,
     toast: Option<crate::message::Message>,
     notice_backdrop: crate::draw::NoticeBackdrop,
@@ -1075,6 +1076,7 @@ impl Home {
             caption: None,
             hide_names: false,
             open_apps: Vec::new(),
+            app_badges: crate::apps::AppBadges::default(),
             unix_now: 0,
             toast: None,
             notice_backdrop: crate::draw::NoticeBackdrop::default(),
@@ -2806,6 +2808,18 @@ impl Home {
         }
     }
 
+    fn app_label(d: &mut Draw, title: &str, style: &Style, (cx, baseline): (f32, f32), scale: f32, alpha: f32, badge: bool) {
+        let Some(text) = d.text(title, style) else { return };
+        let extra = if badge { 15.0 * scale } else { 0.0 };
+        let x = cx - (text.advance * scale + extra) / 2.0;
+        if badge {
+            let dot = 7.0 * scale;
+            let y = baseline - style.px as f32 * 0.34 * scale - dot / 2.0;
+            d.fill(x, y, dot, dot, dot / 2.0, [0.21, 0.62, 1.0, alpha]);
+        }
+        text.draw_scaled(d, x + extra, baseline, scale, alpha);
+    }
+
     fn draw_grid_labels(&mut self, d: &mut Draw, row: usize, now: u32) {
         if row == 0 || self.hide_names {
             return;
@@ -2821,10 +2835,9 @@ impl Home {
             let (row, col) = self.place_of(at);
             let top = row_top(row) + self.row_offset(row, now);
             let baseline = top + GRID_LABEL_BELOW - GRID_LABEL_RISE * f;
-            let title = self.tiles[at].app.title.clone();
-            if let Some(text) = d.text(&title, &TILE_LABEL) {
-                text.draw(d, tile_centre(col) + self.pull_x(row, now) - text.advance / 2.0, baseline, f);
-            }
+            let app = &self.tiles[at].app;
+            let cx = tile_centre(col) + self.pull_x(row, now);
+            Self::app_label(d, &app.title, &TILE_LABEL, (cx, baseline), 1.0, f, self.app_badges.contains(&app.id));
         }
     }
 
@@ -3147,11 +3160,8 @@ impl Home {
             d.p.tile.set1(c"u_turn", 0.0);
             d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
             if !self.hide_names {
-                if let Some(text) = d.text(&tile.app.title, &FOLDER_LABEL) {
-                    let s = arrive * ink_scale;
-                    let (lx, ly) = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H + 12.0 + 21.0);
-                    text.draw_scaled(d, lx - text.advance * s / 2.0, ly, s, seen);
-                }
+                let centre = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H + 12.0 + 21.0);
+                Self::app_label(d, &tile.app.title, &FOLDER_LABEL, centre, arrive * ink_scale, seen, self.app_badges.contains(&tile.app.id));
             }
         }
         if clipped {

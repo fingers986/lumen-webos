@@ -1,4 +1,61 @@
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Installed-version history is separate from tile data: replacing a package
+/// can leave its launch point, icon and title unchanged.
+#[derive(Default)]
+pub struct AppBadges {
+    versions: Option<BTreeMap<String, String>>,
+    pending: BTreeSet<String>,
+}
+
+impl AppBadges {
+    pub fn kept(text: &str) -> Option<Self> {
+        let saved: Value = serde_json::from_str(text).ok()?;
+        let versions = saved["versions"].as_object()?.iter()
+            .map(|(id, version)| Some((id.clone(), version.as_str()?.to_owned())))
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        let pending = saved["pending"].as_array()?.iter()
+            .filter_map(Value::as_str).filter(|id| versions.contains_key(*id)).map(str::to_owned).collect();
+        Some(Self { versions: Some(versions), pending })
+    }
+
+    pub fn snapshot(&self) -> String {
+        json!({"versions":self.versions,"pending":self.pending}).to_string()
+    }
+
+    pub fn observe(&mut self, reply: &Value) -> bool {
+        if reply["returnValue"].as_bool() != Some(true) {
+            return false;
+        }
+        let Some(rows) = reply["apps"].as_array().filter(|rows| !rows.is_empty()) else { return false };
+        let mut versions = BTreeMap::new();
+        for row in rows {
+            let (Some(id), Some(version)) = (row["id"].as_str(), row["version"].as_str()) else { return false };
+            if id.is_empty() || version.is_empty() {
+                return false;
+            }
+            versions.insert(id.to_owned(), version.to_owned());
+        }
+        if self.versions.as_ref() == Some(&versions) {
+            return false;
+        }
+        if let Some(old) = &self.versions {
+            self.pending.retain(|id| versions.contains_key(id));
+            self.pending.extend(versions.iter().filter(|(id, version)| old.get(*id) != Some(*version)).map(|(id, _)| id.clone()));
+        }
+        self.versions = Some(versions);
+        true
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.pending.contains(id)
+    }
+
+    pub fn opened(&mut self, id: &str) -> bool {
+        self.pending.remove(id)
+    }
+}
 
 pub const HIDDEN_IDS: [&str; 4] = [
     "com.samrenfrew.lumen.native", "google.assistant.promo",
@@ -426,5 +483,34 @@ mod tests {
         assert_eq!(hex_color("black"), None);
         assert_eq!(hex_color("#fff"), None);
         assert_eq!(hex_color("#ffééff"), None);
+    }
+}
+
+
+#[cfg(test)]
+mod app_badge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn app_badges_seed_once_and_remember_new_and_replaced_apps_until_opened() {
+        let sample = |rows: &[(&str, &str)]| json!({"returnValue":true,"apps":
+            rows.iter().map(|(id, version)| json!({"id":id,"version":version})).collect::<Vec<_>>()
+        });
+        let mut badges = AppBadges::default();
+        assert!(badges.observe(&sample(&[("a", "1"), ("b", "1")])));
+        assert!(!badges.contains("a"));
+        assert!(badges.observe(&sample(&[("a", "2"), ("b", "1"), ("c", "1")])));
+        assert!(badges.contains("a") && badges.contains("c") && !badges.contains("b"));
+        assert!(!badges.observe(&json!({"returnValue":true,"apps":[{"id":"a"}]})));
+        let mut badges = AppBadges::kept(&badges.snapshot()).unwrap();
+        assert!(badges.contains("a"));
+        assert!(badges.opened("a"));
+        assert!(!badges.observe(&sample(&[("a", "2"), ("b", "1"), ("c", "1")])));
+        assert!(!badges.contains("a"));
+        assert!(badges.observe(&sample(&[("a", "2"), ("b", "1")])));
+        assert!(!badges.contains("c"));
+        assert!(badges.observe(&sample(&[("a", "2"), ("b", "1"), ("c", "1")])));
+        assert!(badges.contains("c"));
     }
 }
