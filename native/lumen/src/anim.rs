@@ -110,6 +110,11 @@ impl Anim {
         self.dur != 0 && self.since(now) < self.dur as i32
     }
 
+    pub(crate) fn remaining_ms(&self, now: u32) -> u32 {
+        if self.dur == 0 { return 0; }
+        (self.dur as i64 - self.since(now) as i64).clamp(0, u32::MAX as i64) as u32
+    }
+
     pub fn go(&mut self, to: f32, ms: f32, ease: &Curve, now: u32) {
         self.go_after(0.0, to, ms, ease, now);
     }
