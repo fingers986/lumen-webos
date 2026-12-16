@@ -95,11 +95,14 @@ const CAST_ICON: f32 = 30.0;
 const CAST_HOURS: usize = 6;
 const RAIN_LIKELY: i32 = 50;
 const MENU_W: f32 = 400.0;
-const MENU_ITEM_H: f32 = 72.0;
-const MENU_ITEM_STEP: f32 = 84.0;
+const MENU_ITEM_H: f32 = 58.0;
+const MENU_ITEM_STEP: f32 = 58.0;
+const MENU_PAD: f32 = 14.0;
 const MENU_GAP: f32 = 24.0;
-const MENU_EDGE: f32 = 60.0;
-const MENU_LIFT: f32 = 1.03;
+const MENU_EDGE_X: f32 = 96.0;
+const MENU_EDGE_Y: f32 = 64.0;
+const TILE_PRESS_DIP: f32 = 0.95;
+const TILE_POP_MS: u32 = 350;
 const FOLDER_PANEL_W: f32 = 760.0;
 const FOLDER_PANEL_TOP: f32 = 250.0;
 const FOLDER_TILE_W: f32 = 200.0;
@@ -146,7 +149,9 @@ const CAST_TIME: Style = Style { px: 18, weight: "400", spacing_em: -0.011, feat
 const CAPTION_TITLE: Style = Style { px: 18, weight: "500", spacing_em: 0.01, feature: "", ink: WHITE, shadows: &CAPTION_SHADOW };
 const CAPTION_CREDIT: Style = Style { px: 15, weight: "400", spacing_em: 0.0, feature: "", ink: [0.86, 0.86, 0.86], shadows: &CAPTION_SHADOW };
 const MENU_NAME: Style = Style { px: 22, weight: "600", spacing_em: 0.0, feature: "", ink: WHITE, shadows: &GLASS_INK_SHADOW };
-const MENU_WARN: Style = Style { ink: [1.0, 0.36, 0.32], ..MENU_NAME };
+const MENU_WARN: Style = Style { ink: [1.0, 0.36, 0.40], ..MENU_NAME };
+const MENU_FOCUSED: Style = Style { ink: [0.06, 0.06, 0.07], shadows: &[], ..MENU_NAME };
+const MENU_WARN_FOCUSED: Style = Style { ink: [0.72, 0.05, 0.12], ..MENU_FOCUSED };
 const FOLDER_TITLE: Style = Style { px: 32, weight: "600", spacing_em: -0.02, feature: "", ink: INK_ON_PHOTO, shadows: &[] };
 const FOLDER_LABEL: Style = Style { px: 22, weight: "600", spacing_em: -0.015, feature: "", ink: INK_ON_PHOTO, shadows: &LABEL_SHADOW };
 const TOAST: Style = Style { px: 26, weight: "500", spacing_em: 0.0, feature: "", ink: INK_ON_PHOTO, shadows: &TEXT_SHADOW };
@@ -158,7 +163,8 @@ const INFO_TITLE: Style = Style { px: 32, weight: "600", spacing_em: -0.015, fea
 const SLIDERS: &str = "M4 7h8M16 7h4M4 17h4M12 17h8M12 4.5v5M8 14.5v5";
 const GEAR: &str = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
 const INPUTS: &str = "M3.5 7.5h17v7.2a2 2 0 0 1-2 2h-3.2l-1 2.3H9.7l-1-2.3H5.5a2 2 0 0 1-2-2zM8 10.5v2.4M12 10.5v2.4M16 10.5v2.4";
-const TRASH: &str = "M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 10.5v6M14 10.5v6";
+const EDIT_HOME: &str = "M4 4h16q1 0 1 1v11q0 1-1 1H4q-1 0-1-1V5q0-1 1-1zM8 20h8";
+const MENU_NEXT: &str = "m9 5 7 7-7 7";
 const MINUS: &str = "M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM8 12h8";
 const FOLDER: &str = "M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z";
 const OPEN_DOT: f32 = 10.0;
@@ -240,6 +246,7 @@ pub enum Zone {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuItem {
+    Edit,
     Uninstall,
     Remove,
     AddToFolder,
@@ -264,12 +271,6 @@ enum PointerRegion {
 pub(crate) struct HomePointerTarget {
     region: PointerRegion,
     item: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PointerHold {
-    Lift,
-    Menu,
 }
 
 struct PointerArea {
@@ -317,7 +318,40 @@ struct Menu {
     folders: bool,
     confirm: bool,
     index: usize,
-    anchor: Option<(f32, f32, f32)>,
+    anchor: Option<[f32; 4]>,
+    opened_at: Option<u32>,
+}
+
+// A tap never starts the return spring; only a confirmed menu hold does.
+struct TilePress {
+    id: String,
+    began: u32,
+    pop: Option<(u32, f32)>,
+    launching: bool,
+}
+
+impl TilePress {
+    fn scale(&self, now: u32) -> f32 {
+        if let Some((released, from)) = self.pop {
+            let ms = now.wrapping_sub(released);
+            if ms >= TILE_POP_MS {
+                return 1.0;
+            }
+            // Underdamped release, like the PlxNative card press. The Home dip is
+            // shallower by design: it remains well above the unfocused tile size.
+            let t = ms as f32 / 1000.0;
+            let decay = 8.30;
+            let omega = 16.47;
+            return 1.0 + (from - 1.0) * (-decay * t).exp()
+                * ((omega * t).cos() + (decay / omega) * (omega * t).sin());
+        }
+        let t = now.wrapping_sub(self.began) as f32 * (620.0f32).sqrt() / 1000.0;
+        TILE_PRESS_DIP + (1.0 - TILE_PRESS_DIP) * (1.0 + t) * (-t).exp()
+    }
+
+    fn active(&self, now: u32) -> bool {
+        self.pop.map_or_else(|| now.wrapping_sub(self.began) < 280, |(at, _)| now.wrapping_sub(at) < TILE_POP_MS)
+    }
 }
 
 struct Tile {
@@ -667,6 +701,14 @@ impl BackdropCapture {
         Some(d.soften_panel_scene(scene, &mut self.softened).unwrap_or(scene))
     }
 
+    fn sample_context(&mut self, d: &Draw, [x, y, w, h]: [f32; 4]) -> Option<GlassScene> {
+        // Reserve enough real scene around the refracting edge for the soft
+        // background too; a bright app logo must not remain legible below a row.
+        let uv = d.gfx.capture_screen(&mut self.copied, [x - 32.0, y - 32.0, w + 64.0, h + 64.0])?;
+        let scene = (self.copied, uv);
+        Some(d.soften_context_scene(scene, &mut self.softened).unwrap_or(scene))
+    }
+
     fn clear(&mut self, d: &Draw) {
         d.gfx.free(&mut self.copied);
         for tex in &mut self.softened {
@@ -715,6 +757,7 @@ pub struct Home {
     moving: Option<String>,
     reorder_visual: Option<ReorderVisual>,
     menu: Menu,
+    tile_press: Option<TilePress>,
     menu_backdrop: BackdropCapture,
     folder_backdrop: BackdropCapture,
     guide_backdrop: BackdropCapture,
@@ -936,22 +979,28 @@ fn menu_items(from_folder: bool, folders: bool, can_uninstall: bool) -> Vec<Menu
         return vec![MenuItem::TakeOut];
     }
     if folders {
-        return (0..FOLDER_PRESETS.len()).map(MenuItem::Into).collect();
+        return (0..FOLDER_PRESETS.len()).map(MenuItem::Into).chain([MenuItem::Remove]).collect();
     }
-    let mut items = Vec::new();
+    let mut items = vec![MenuItem::Edit, MenuItem::AddToFolder];
     if can_uninstall {
         items.push(MenuItem::Uninstall);
     }
-    items.extend([MenuItem::Remove, MenuItem::AddToFolder]);
     items
 }
 
-pub fn menu_place(anchor: Option<(f32, f32, f32)>, count: usize) -> (f32, f32) {
-    let h = count as f32 * MENU_ITEM_STEP;
-    let Some((x, top, bottom)) = anchor else { return ((DESIGN_W - MENU_W) / 2.0, 300.0) };
-    let left = (x - MENU_W / 2.0).clamp(MENU_EDGE, DESIGN_W - MENU_EDGE - MENU_W);
-    let above = top - MENU_GAP - h >= MENU_EDGE;
-    (left, if above { top - MENU_GAP - h } else { bottom + MENU_GAP })
+fn menu_height(count: usize) -> f32 {
+    (count.max(1) - 1) as f32 * MENU_ITEM_STEP + MENU_ITEM_H + 2.0 * MENU_PAD
+}
+
+fn menu_place(anchor: Option<[f32; 4]>, count: usize) -> (f32, f32) {
+    let Some([x, y, w, _]) = anchor else { return ((DESIGN_W - MENU_W) / 2.0, 300.0) };
+    // Same placement rule as PlxNative's item menu: right if it fits, left
+    // otherwise, align the top to the tile and keep the whole panel in frame.
+    let safe_right = DESIGN_W - MENU_EDGE_X - MENU_W;
+    let right = x + w + MENU_GAP;
+    let left = if right <= safe_right { right } else { x - MENU_GAP - MENU_W };
+    (left.clamp(MENU_EDGE_X, safe_right),
+        y.clamp(MENU_EDGE_Y, DESIGN_H - MENU_EDGE_Y - menu_height(count)))
 }
 
 fn hour_text(t: &str, twenty_four_hour: bool) -> String {
@@ -1042,7 +1091,8 @@ impl Home {
             button_press: ButtonPress::default(),
             moving: None,
             reorder_visual: None,
-            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
+            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, opened_at: None },
+            tile_press: None,
             menu_backdrop: BackdropCapture::default(),
             folder_backdrop: BackdropCapture::default(),
             guide_backdrop: BackdropCapture::default(),
@@ -1634,68 +1684,87 @@ impl Home {
     }
 
     pub fn can_hold(&self) -> bool {
-        if self.tile_hover == TileHover::OutsideTile {
-            return false;
-        }
-        if !self.engaged || self.zone == Zone::Folder {
-            return true;
-        }
-        if self.zone != Zone::Rows || self.in_live {
-            return false;
-        }
-        self.moving.is_some() || self.tiles.get(self.focus).is_some_and(|t| t.app.inside.is_none())
-    }
-
-    pub(crate) fn can_lift_on_hold(&self) -> bool {
-        self.engaged && self.zone == Zone::Rows && self.moving.is_none() && self.can_hold()
+        self.tile_hover != TileHover::OutsideTile && (!self.engaged || self.hold_context_target().is_some())
     }
 
     pub(crate) fn hold_context_target(&self) -> Option<(bool, String)> {
-        if !self.engaged {
+        if !self.engaged || self.dock || self.tile_hover == TileHover::OutsideTile {
             return None;
         }
         match self.zone {
             Zone::Folder => self.folder.as_ref().and_then(|(_, inside)| inside.get(self.folder_index))
                 .map(|tile| (true, tile.app.id.clone())),
-            Zone::Rows => self.moving.as_ref().map(|id| (false, id.clone())),
+            Zone::Rows if self.moving.is_none() && !self.in_live => self.tiles.get(self.focus)
+                .filter(|tile| tile.app.inside.is_none()).map(|tile| (false, tile.app.id.clone())),
             _ => None,
+        }
+    }
+
+    pub(crate) fn press_tile(&mut self, id: &str, now: u32) -> bool {
+        if self.reduce_motion || self.dock {
+            return false;
+        }
+        self.tile_press = Some(TilePress { id: id.to_owned(), began: now, pop: None, launching: false });
+        true
+    }
+
+    pub(crate) fn clear_tile_press(&mut self) -> bool {
+        if self.tile_press.as_ref().is_some_and(|press| press.pop.is_none() && !press.launching) {
+            return self.reset_tile_press();
+        }
+        false
+    }
+
+    pub(crate) fn reset_tile_press(&mut self) -> bool {
+        self.tile_press.take().is_some()
+    }
+
+    pub(crate) fn cancel_tile_launch(&mut self, id: &str) -> bool {
+        if self.tile_press.as_ref().is_some_and(|press| press.id == id && press.launching) {
+            return self.reset_tile_press();
+        }
+        false
+    }
+
+    pub(crate) fn commit_tile_press(&mut self, id: &str) {
+        if let Some(press) = self.tile_press.as_mut().filter(|press| press.id == id && press.pop.is_none()) {
+            // Do not rebound while webOS is handing off the foreground.
+            press.launching = true;
         }
     }
 
     pub fn hold(&mut self, d: &Draw, now: u32) {
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         if self.hold_focused(now) {
+            self.clear_pointer_tilt();
+            self.pointer_areas.clear();
             self.animate_to_state(d, was_lower, was_shift, now);
         }
     }
 
     fn hold_focused(&mut self, now: u32) -> bool {
-        match self.zone {
-            Zone::Folder if self.engaged => self.open_menu(true),
-            Zone::Rows if self.engaged => {
-                if self.moving.is_some() {
-                    self.open_menu(false);
-                } else if let Some(tile) = self.tiles.get(self.focus).filter(|t| t.app.inside.is_none()) {
-                    self.moving = Some(tile.app.id.clone());
-                    // Both input paths must start the same pickup animation.
-                    self.update_reorder_visual(now);
-                } else {
-                    return false;
-                }
-            }
-            _ => return false,
+        let Some((from_folder, id)) = self.hold_context_target() else { return false };
+        self.open_menu_at(from_folder, now);
+        if let Some(press) = self.tile_press.as_mut().filter(|press| press.id == id && press.pop.is_none()) {
+            press.pop = Some((now, press.scale(now)));
         }
         true
     }
 
+    #[cfg(test)]
     fn open_menu(&mut self, from_folder: bool) {
-        let anchor = (!from_folder).then(|| {
-            let (row, col) = self.place_of(self.focus);
-            let shift = self.shift_for(row, self.shift.to_value());
-            let top = row_top(row) - shift + if row > 0 { GRID_DROP } else { 0.0 } - MOVING_RISE;
-            (tile_centre(col), top - TILE_H * (LIFT_MOVING - 1.0) / 2.0, top + TILE_H * (1.0 + (LIFT_MOVING - 1.0) / 2.0))
-        });
-        self.menu = Menu { pointer_app: None, from_folder, folders: false, confirm: false, index: 0, anchor };
+        self.open_menu_at(from_folder, 0);
+    }
+
+    fn open_menu_at(&mut self, from_folder: bool, now: u32) {
+        let region = if from_folder { PointerRegion::Folder(self.folder_index) } else { PointerRegion::Tile(self.focus) };
+        let anchor = self.pointer_areas.iter().rev().find(|area| area.region == region).map(|area| area.rect)
+            .or_else(|| (!from_folder).then(|| {
+                let (x, y, w, h, _) = self.tile_box(self.focus, now);
+                [x, y, w, h]
+            }));
+        let pointer_app = (!from_folder).then(|| self.tiles.get(self.focus).map(|tile| tile.app.id.clone())).flatten();
+        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, opened_at: Some(now) };
         self.zone = Zone::Menu;
     }
 
@@ -1713,6 +1782,7 @@ impl Home {
     }
 
     pub(crate) fn cancel_reorder(&mut self) {
+        self.reset_tile_press();
         let was_reordering = self.moving.take().is_some();
         self.reorder_visual = None;
         let had_pointer_menu = self.menu.pointer_app.take().is_some();
@@ -1983,14 +2053,23 @@ impl Home {
                 self.menu.index = (self.menu.index + 1).min(last);
                 self.menu.confirm = false;
             }
+            Key::Left if self.menu.folders => {
+                self.menu.folders = false;
+                self.menu.index = 1;
+            }
             Key::Back => {
                 if self.menu.folders {
                     self.menu.folders = false;
-                    self.menu.index = self.current_menu().len().saturating_sub(1);
+                    self.menu.index = 1;
                 } else {
                     self.menu.pointer_app = None;
+                    self.tile_press = None;
                     self.zone = if self.menu.from_folder { Zone::Folder } else { Zone::Rows };
                 }
+            }
+            Key::Right if items.get(self.menu.index) == Some(&MenuItem::AddToFolder) => {
+                self.menu.folders = true;
+                self.menu.index = 0;
             }
             Key::Ok => {
                 let pick = *items.get(self.menu.index)?;
@@ -2010,6 +2089,11 @@ impl Home {
                 }
                 let id = self.moving.take().or_else(|| self.menu.pointer_app.take())?;
                 self.zone = Zone::Rows;
+                self.tile_press = None;
+                if pick == MenuItem::Edit {
+                    self.moving = Some(id);
+                    return None;
+                }
                 self.focus_changed = true;
                 return Some(match pick {
                     MenuItem::Uninstall => Action::Uninstall(id),
@@ -2104,6 +2188,9 @@ impl Home {
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
         let hit = self.painted_hit(x, y);
         let focus_changed = self.focus_at_pointer(hit.map(|(target, _, _)| target.region));
+        if focus_changed && self.tile_press.as_ref().is_some_and(|press| press.launching) {
+            self.reset_tile_press();
+        }
         if focus_changed {
             // Focus alone must not move either the Home or the Live TV viewport.
             self.animate_focus(d, now);
@@ -2250,19 +2337,19 @@ impl Home {
         action
     }
 
-    pub(crate) fn pointer_hold_action(&self, target: HomePointerTarget) -> Option<PointerHold> {
+    pub(crate) fn pointer_hold_id(&self, target: HomePointerTarget) -> Option<&str> {
         if self.pointer_region(target.region) != Some(target) {
             return None;
         }
         match target.region {
-            PointerRegion::Tile(at) if self.tiles.get(at)?.app.inside.is_none() => Some(PointerHold::Lift),
-            PointerRegion::Lifted(_) | PointerRegion::Folder(_) => Some(PointerHold::Menu),
+            PointerRegion::Tile(at) => self.tiles.get(at).filter(|tile| tile.app.inside.is_none()).map(|tile| tile.app.id.as_str()),
+            PointerRegion::Folder(at) => self.folder.as_ref()?.1.get(at).map(|tile| tile.app.id.as_str()),
             _ => None,
         }
     }
 
     fn hold_pointer_target(&mut self, target: HomePointerTarget, now: u32) -> bool {
-        if self.pointer_hold_action(target).is_none() {
+        if self.pointer_hold_id(target).is_none() {
             return false;
         }
         self.focus_at_pointer(Some(target.region));
@@ -2273,10 +2360,6 @@ impl Home {
         if !self.hold_pointer_target(target, now) {
             return false;
         }
-        if let PointerRegion::Lifted(at) = target.region {
-            let (x, y, w, h, _) = self.tile_box(at, now);
-            self.menu.anchor = Some((x + w / 2.0, y, y + h));
-        }
         self.pointer_areas.clear();
         self.clear_pointer_tilt();
         self.animate_focus(d, now);
@@ -2285,28 +2368,8 @@ impl Home {
     }
 
     pub(crate) fn pointer_context(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
-        let Some(target) = self.pointer_hit(x, y, now).map(|hit| hit.region) else {
-            return false;
-        };
-        match target {
-            PointerRegion::Tile(at) if self.tiles[at].app.inside.is_none() => {
-                self.focus_at_pointer(Some(target));
-                let (x, y, w, h, _) = self.tile_box(at, now);
-                self.open_menu(false);
-                self.menu.pointer_app = Some(self.tiles[at].app.id.clone());
-                self.menu.anchor = Some((x + w / 2.0, y, y + h));
-            }
-            PointerRegion::Folder(_) => {
-                self.focus_at_pointer(Some(target));
-                self.open_menu(true);
-            }
-            _ => return false,
-        }
-        self.pointer_areas.clear();
-        self.clear_pointer_tilt();
-        self.animate_focus(d, now);
-        self.animate_panel(now);
-        true
+        let Some(target) = self.pointer_hit(x, y, now) else { return false };
+        self.pointer_hold(d, target, now)
     }
 
     pub fn clear_pointer_tilt(&mut self) -> bool {
@@ -2482,6 +2545,7 @@ impl Home {
             || self.preview_loading.is_some()
             || self.top.iter().any(|b| b.busy(now))
             || (!self.reduce_motion && self.button_press.active(now))
+            || self.tile_press.as_ref().is_some_and(|press| press.active(now))
             || self.folder_motion.busy(now)
             || (!self.reduce_motion && self.reorder_visual.as_ref().is_some_and(|v| v.active(now)))
             || self.toast.is_some()
@@ -2526,9 +2590,10 @@ impl Home {
     fn menu_label(&self, item: MenuItem) -> &'static str {
         match item {
             MenuItem::Uninstall if self.menu.confirm => "Press OK again to uninstall",
-            MenuItem::Uninstall => "Uninstall App",
+            MenuItem::Uninstall => "Delete App",
+            MenuItem::Edit => "Edit Home Screen",
             MenuItem::Remove => "Remove from Home Screen",
-            MenuItem::AddToFolder => "Add to Folder",
+            MenuItem::AddToFolder => "Move to…",
             MenuItem::Into(at) => FOLDER_PRESETS[at],
             MenuItem::TakeOut => "Take out of Folder",
         }
@@ -2536,6 +2601,7 @@ impl Home {
 
     pub fn hidden(&mut self, d: &mut Draw) {
         self.button_press.clear();
+        self.tile_press = None;
         self.tile_hover = TileHover::Navigation;
         self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.idle_print_scene);
@@ -2796,7 +2862,10 @@ impl Home {
         // Store the pose actually painted, not one recomputed from the next event.
         self.record_tile_pointer(at, row, [x, y, w, h], tilt, angle);
         let tile = &self.tiles[at];
-        if f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
+        let scale = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
+            .map_or(1.0, |press| 1.0 + (press.scale(now) - 1.0) * f);
+        let (x, y, w, h) = centred_tile_box((x + w / 2.0, y + h / 2.0), (w * scale, h * scale));
+        if scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
             let top = row_top(row) + self.row_offset(row, now);
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
             return d.picture(resting, tile_left(col) + self.pull_x(row, now) - TILE_MARGIN, top - TILE_MARGIN, rw, rh, 1.0);
@@ -3132,42 +3201,65 @@ impl Home {
             self.menu_backdrop.clear(d);
             return;
         }
-        let (left, top) = menu_place(self.menu.anchor, items.len());
+        // The tallest possible page determines the safe top once: the
+        // panel never flips sides or jumps when Move to… is opened.
+        let pages = if self.menu.from_folder { items.len() } else { FOLDER_PRESETS.len() + 1 };
+        let (left, top) = menu_place(self.menu.anchor, pages);
+        let h = menu_height(items.len());
+        let elapsed = self.menu.opened_at.map_or(200, |at| now.wrapping_sub(at));
+        let t = if self.reduce_motion { 1.0 } else { (elapsed as f32 / 180.0).clamp(0.0, 1.0) };
+        let reveal = 1.0 - (1.0 - t).powi(3);
+        let inward = self.menu.anchor.map_or(0.0, |a| if left >= a[0] { 1.0 } else { -1.0 });
+        let left = left - inward * 12.0 * (1.0 - reveal);
+        let alpha = alpha * reveal;
         let (depth, bend) = (d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
-        let (extra_x, extra_y) = (MENU_W * (MENU_LIFT - 1.0), MENU_ITEM_H * (MENU_LIFT - 1.0));
-        let rect = [left - extra_x / 2.0, top - extra_y / 2.0, MENU_W + extra_x,
-            (items.len() - 1) as f32 * MENU_ITEM_STEP + MENU_ITEM_H + extra_y];
-        // Like the Control Center list, soften the visible scene before the
-        // first row draws, including a folder when the menu was opened there.
-        let scene = self.menu_backdrop.sample(d, glass_crop_for(d, rect, bend));
+        let panel = Glass { x: left, y: top, w: MENU_W, h, radius: 42.0, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
+        let scene = self.menu_backdrop.sample_context(d, glass_crop_for(d, [left, top, MENU_W, h], bend));
         let (fade, veil) = (self.glass_wallpaper_fade_at(now), self.glass_home_veil_at(now));
-        d.with_home_glass(fade, veil, scene, true, |d| for (i, item) in items.iter().enumerate() {
+        d.with_home_glass(fade, veil, scene, true, |d| {
+            let brightness = std::mem::replace(&mut d.look.brighten, 0.76);
+            d.glass_bent(&panel, depth, bend);
+            d.look.brighten = brightness;
+        });
+        for (i, item) in items.iter().enumerate() {
             let focused = i == self.menu.index;
             let press = self.pointer_region(PointerRegion::Menu(i, *item)).filter(|_| !self.reduce_motion)
                 .map_or(1.0, |target| self.button_press.scale_for(target, now));
-            let scale = (if focused { MENU_LIFT } else { 1.0 }) * press;
-            let (w, h) = (MENU_W * scale, MENU_ITEM_H * scale);
-            let (cx, cy) = (left + MENU_W / 2.0, top + i as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0);
-            let f = if focused { 1.0 } else { 0.0 };
-            let glass = Glass { x: cx - w / 2.0, y: cy - h / 2.0, w, h, radius: h / 2.0, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha };
+            let (w, h) = ((MENU_W - 2.0 * MENU_PAD) * press, MENU_ITEM_H * press);
+            let (cx, cy) = (left + MENU_W / 2.0, top + MENU_PAD + i as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0);
+            let (x, y) = (cx - w / 2.0, cy - h / 2.0);
             self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
-                rect: [glass.x, glass.y, glass.w, glass.h], radius: glass.radius, tilt: None, turn: 0.0 });
-            d.glass_bent(&glass, depth, bend);
-            let glyph = match item {
-                MenuItem::Uninstall => TRASH,
-                MenuItem::Remove => MINUS,
-                _ => FOLDER,
-            };
-            let warn = *item == MenuItem::Uninstall && self.menu.confirm;
-            let icon = d.glyph(glyph, 34, 1.8);
-            let ink = if warn { [1.0, 0.36, 0.32] } else { [0.9, 0.9, 0.9] };
-            let x = cx - w / 2.0 + 20.0 * scale;
-            d.inked_picture(icon, x, cy - 17.0 * scale, 34.0 * scale, 34.0 * scale, [ink[0], ink[1], ink[2], alpha]);
-            let label = self.menu_label(*item);
-            if let Some(text) = d.text(label, if warn { &MENU_WARN } else { &MENU_NAME }) {
-                text.draw_scaled(d, x + (34.0 + 14.0) * scale, cy + 8.0 * scale, scale, alpha);
+                rect: [x, y, w, h], radius: h / 2.0, tilt: None, turn: 0.0 });
+            if focused {
+                d.fill(x, y, w, h, h / 2.0, [0.98, 0.98, 0.99, alpha]);
             }
-        });
+            let destructive = *item == MenuItem::Uninstall;
+            let style = match (focused, destructive) {
+                (true, true) => &MENU_WARN_FOCUSED,
+                (true, false) => &MENU_FOCUSED,
+                (false, true) => &MENU_WARN,
+                (false, false) => &MENU_NAME,
+            };
+            let glyph = match item {
+                MenuItem::Edit => Some(EDIT_HOME),
+                MenuItem::Uninstall | MenuItem::Remove => Some(MINUS),
+                MenuItem::AddToFolder => None,
+                _ => Some(FOLDER),
+            };
+            let ink = [style.ink[0], style.ink[1], style.ink[2], alpha];
+            let content = x + 15.0;
+            if let Some(path) = glyph {
+                let icon = d.glyph(path, 32, 1.8);
+                d.inked_picture(icon, content, cy - 16.0, 32.0, 32.0, ink);
+            }
+            if *item == MenuItem::AddToFolder {
+                let icon = d.glyph(MENU_NEXT, 24, 1.8);
+                d.inked_picture(icon, x + w - 31.0, cy - 12.0, 24.0, 24.0, ink);
+            }
+            if let Some(text) = d.text(self.menu_label(*item), style) {
+                text.draw_scaled(d, content + 46.0, cy + 8.0 * press, press, alpha);
+            }
+        }
     }
 
     fn folder_tile_centre(&self, name: &str, now: u32) -> (f32, f32) {
@@ -3260,6 +3352,10 @@ impl Home {
                         rect: [bx, top, w, bottom - top], radius: 24.0 * scale * ink_scale, tilt: None, turn: 0.0 });
                 }
             }
+            let press = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
+                .map_or(1.0, |press| 1.0 + (press.scale(now) - 1.0) * f);
+            let (bx, by, w, h) = centred_tile_box((bx + w / 2.0, by + h / 2.0), (w * press, h * press));
+            let scale = scale * press;
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
             let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_GRID[k] - SHADOW_REST[k]) * f);
             let margin = shadow[0] + shadow[1] + 4.0;
@@ -3465,7 +3561,7 @@ impl Home {
         }
         if self.moving.is_some() && self.zone == Zone::Rows {
             let hint = Style { px: 26, weight: "500", spacing_em: 0.0, feature: "", ink: INK_ON_PHOTO, shadows: &TEXT_SHADOW };
-            if let Some(text) = d.text("Move with the arrows · OK to drop · Hold OK for more", &hint) {
+            if let Some(text) = d.text("Move with the arrows · OK to drop", &hint) {
                 text.draw(d, DESIGN_W / 2.0 - text.advance / 2.0, 120.0 + 26.0, 1.0);
             }
         }
@@ -3856,18 +3952,21 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_sits_over_the_app_inside_the_screen_or_under_it_near_the_top() {
-        assert_eq!(menu_place(Some((960.0, 700.0, 850.0)), 3), (760.0, 700.0 - 24.0 - 252.0));
-        assert_eq!(menu_place(Some((100.0, 700.0, 850.0)), 3).0, 60.0);
-        assert_eq!(menu_place(Some((960.0, 100.0, 250.0)), 3).1, 250.0 + 24.0);
+    fn menu_is_beside_the_tile_and_uses_the_tallest_page_to_fit() {
+        assert_eq!(menu_place(Some([400.0, 300.0, 288.0, 172.8]), 4), (712.0, 300.0));
+        assert_eq!(menu_place(Some([1550.0, 990.0, 288.0, 172.8]), 4),
+            (1126.0, DESIGN_H - MENU_EDGE_Y - menu_height(4)));
+        assert_eq!(menu_place(Some([125.0, 10.0, 288.0, 172.8]), 4).1, MENU_EDGE_Y);
     }
 
     #[test]
-    fn the_menu_offers_uninstall_only_where_allowed_and_one_choice_inside_a_folder() {
-        assert_eq!(menu_items(false, false, true), [MenuItem::Uninstall, MenuItem::Remove, MenuItem::AddToFolder]);
-        assert_eq!(menu_items(false, false, false), [MenuItem::Remove, MenuItem::AddToFolder]);
+    fn the_menu_matches_apple_order_but_does_not_offer_uninstall_for_system_apps() {
+        assert_eq!(menu_items(false, false, true), [MenuItem::Edit, MenuItem::AddToFolder, MenuItem::Uninstall]);
+        assert_eq!(menu_items(false, false, false), [MenuItem::Edit, MenuItem::AddToFolder]);
         assert_eq!(menu_items(true, false, true), [MenuItem::TakeOut]);
-        assert_eq!(menu_items(false, true, true).len(), FOLDER_PRESETS.len());
+        let moves = menu_items(false, true, true);
+        assert_eq!(&moves[..FOLDER_PRESETS.len()], [MenuItem::Into(0), MenuItem::Into(1), MenuItem::Into(2)]);
+        assert_eq!(moves.last(), Some(&MenuItem::Remove));
     }
 
     #[test]
@@ -3922,32 +4021,47 @@ mod tests {
     }
 
     #[test]
-    fn hold_context_target_distinguishes_reordering_from_a_focused_folder_app() {
+    fn remote_hold_opens_once_and_only_edit_lifts_the_tile() {
         let mut home = Home::new();
         let tile = |id: &str| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
         home.tiles = vec![tile("a"), tile("b")];
+        home.bar_count = 2;
         home.engaged = true;
-        assert_eq!(home.hold_context_target(), None);
-        assert!(home.can_lift_on_hold());
         home.focus = 1;
-        assert!(home.hold_focused(0));
-        assert_eq!(home.zone, Zone::Rows);
-        assert!(!home.can_lift_on_hold());
         assert_eq!(home.hold_context_target(), Some((false, "b".into())));
-        assert!(home.hold_focused(0));
+        assert!(home.press_tile("b", 1));
+        assert!(home.hold_focused(301));
         assert_eq!(home.zone, Zone::Menu);
-        home.moving = None;
+        assert_eq!(home.menu_app(), Some("b"));
+        assert!(!home.reordering());
+        assert!(!home.hold_focused(500));
+        assert_eq!(home.react(Key::Ok), None);
+        assert_eq!(home.moving.as_deref(), Some("b"));
+        assert_eq!(home.react(Key::Back), Some(Action::FinishMove(false)));
         home.folder = Some(("Media".into(), vec![tile("a"), tile("b")]));
         home.zone = Zone::Folder;
         assert_eq!(home.hold_context_target(), Some((true, "a".into())));
         home.folder_index = 1;
         assert_eq!(home.hold_context_target(), Some((true, "b".into())));
-        home.folder_index = 2;
-        assert_eq!(home.hold_context_target(), None);
-        home.folder_index = 0;
-        home.engaged = false;
-        assert_eq!(home.hold_context_target(), None);
-        assert!(!home.can_lift_on_hold());
+    }
+
+    #[test]
+    fn press_is_smaller_than_focus_but_bigger_than_rest_and_only_hold_pops() {
+        let mut home = Home::new();
+        assert!(home.press_tile("a", 0));
+        let pressed = home.tile_press.as_ref().unwrap().scale(125);
+        assert!(pressed < 1.0 && LIFT_APP * pressed > 1.0);
+        assert!(LIFT_SECONDARY * pressed > 1.0);
+        home.commit_tile_press("a");
+        assert!(!home.clear_tile_press(), "the foreground handoff keeps the pressed face");
+        assert!(home.tile_press.as_ref().unwrap().pop.is_none(), "tap never starts a return spring");
+        assert!(home.tile_press.as_ref().unwrap().scale(550) < 1.0);
+        assert!(!home.cancel_tile_launch("b"));
+        assert!(home.cancel_tile_launch("a"));
+        assert!(home.tile_press.is_none());
+        let pressed = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_PRESS_DIP)), launching: false };
+        assert!(pressed.scale(475) > 1.009, "hold overshoots regular focus size");
+        assert_eq!(pressed.scale(650), 1.0);
     }
 
     #[test]
@@ -3958,6 +4072,7 @@ mod tests {
         home.engaged = true;
         home.moving = Some("bbc.iplayer.3.0".into());
         home.open_menu(false);
+        home.menu.index = home.current_menu().iter().position(|i| *i == MenuItem::Uninstall).unwrap();
         assert_eq!(home.react(Key::Ok), None);
         assert_eq!(home.react(Key::Ok), Some(Action::Uninstall("bbc.iplayer.3.0".into())));
     }
@@ -3972,47 +4087,26 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_lifts_a_tile_before_a_second_hold_opens_its_menu() {
+    fn one_cursor_hold_opens_the_tiles_menu_without_lifting_or_launching_it() {
         let mut home = Home::new();
         home.tiles = ["a", "b"].into_iter().map(|id| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 2;
-        for at in [0, 1] {
-            paint_pointer_tile(&mut home, at, 0);
-        }
-        let hit = |home: &Home, at, now| {
-            let (x, y, w, h, _) = home.tile_box(at, now);
-            home.pointer_hit(x + w / 2.0, y + h / 2.0, now)
-        };
-        let first = hit(&home, 0, 0).unwrap();
-        assert_eq!(home.pointer_hold_action(first), Some(PointerHold::Lift));
-        assert!(home.hold_pointer_target(first, 300));
-        assert_eq!(home.moving.as_deref(), Some("a"));
-        assert_eq!(home.zone, Zone::Rows);
-        assert_eq!(home.reorder_pose("a", 300), (0.0, 0.0));
-        let sway_at = 300 + REORDER_IN_MS + WOBBLE_PERIOD_MS / 4;
-        let (carry, angle) = home.reorder_pose("a", sway_at);
-        assert_eq!(carry, 1.0, "cursor exits the normal focus zoom");
-        assert!(angle.abs() > 0.01, "cursor starts the same reorder sway as OK");
-        assert!((home.tile_box(0, sway_at).3 - TILE_H * LIFT_MOVING).abs() < 0.001);
-        assert!(home.moving(sway_at), "request frames while the tile is swaying");
-        assert!(!home.hold_pointer_target(first, 300), "one physical press cannot also open the menu");
-
-        home.pointer_areas.clear();
-        for at in [0, 1] {
-            paint_pointer_tile(&mut home, at, HOLD_MS);
-        }
-        assert_eq!(hit(&home, 1, HOLD_MS), None, "pointer motion cannot move the tile or target another app");
-        assert!(!home.focus_at_pointer(None));
-        assert!(!home.wheel(1, &crate::look::Look::defaults(), HOLD_MS));
-        assert_eq!(home.react(Key::Right), Some(Action::Move("a".into(), 1)));
-        let lifted = hit(&home, 0, HOLD_MS).unwrap();
-        assert_eq!(home.pointer_hold_action(lifted), Some(PointerHold::Menu));
-        assert!(home.hold_pointer_target(lifted, 900));
+        for at in [0, 1] { paint_pointer_tile(&mut home, at, 0); }
+        let target = home.pointer_hit(tile_centre(0), BAR_TILES_TOP + TILE_H / 2.0, 0).unwrap();
+        assert_eq!(home.pointer_hold_id(target), Some("a"));
+        assert!(home.hold_pointer_target(target, 300));
         assert_eq!(home.zone, Zone::Menu);
         assert_eq!(home.menu_app(), Some("a"));
-        assert!(!home.hold_pointer_target(lifted, 900));
+        assert!(!home.reordering());
+        assert!(!home.hold_pointer_target(target, 300));
+        assert!(home.menu.anchor.is_some());
+        assert_eq!(home.react(Key::Down), None);
+        assert_eq!(home.react(Key::Right), None);
+        assert!(home.menu.folders);
+        assert_eq!(home.react(Key::Left), None);
+        assert_eq!(home.current_menu()[home.menu.index], MenuItem::AddToFolder);
         assert_eq!(home.react(Key::Back), None);
-        assert_eq!(home.react(Key::Back), Some(Action::FinishMove(false)));
+        assert_eq!(home.zone, Zone::Rows);
     }
 
     #[test]

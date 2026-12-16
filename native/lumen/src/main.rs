@@ -167,8 +167,8 @@ struct RemoteHold {
 }
 
 impl RemoteHold {
-    fn start(since: u32, context_menu: bool, lift_tile: bool) -> Self {
-        let threshold = if context_menu || lift_tile { HOME_TILE_HOLD_MS } else { home::HOLD_MS };
+    fn start(since: u32, context_menu: bool) -> Self {
+        let threshold = if context_menu { HOME_TILE_HOLD_MS } else { home::HOLD_MS };
         Self { since, threshold }
     }
 
@@ -1109,6 +1109,7 @@ impl App {
     }
 
     fn open(&mut self, id: String) {
+        self.home.commit_tile_press(&id);
         note!("open {}", id);
         // The boot watcher must not pull Home back over an app or input the
         // user just picked here, even before SAM's launch appears in its log.
@@ -1118,13 +1119,18 @@ impl App {
         bus::call(LAUNCH, json!({"id": id}), 6000, move |reply| {
             if let Err(why) = reply {
                 note!("open {}: {}", id, why);
-                post(|app| app.home.toast("The app did not open", true, ticks()));
+                post(move |app| {
+                    app.redraw |= app.home.cancel_tile_launch(&id);
+                    app.home.toast("The app did not open", true, ticks());
+                });
             } else if reply.ok().is_some_and(|reply| reply["returnValue"].as_bool() == Some(true)) {
                 post(move |app| {
                     if !app.on_its_own() && app.home.app_badges.opened(&id) {
                         app.save_app_badges();
                     }
                 });
+            } else {
+                post(move |app| { app.redraw |= app.home.cancel_tile_launch(&id); });
             }
         });
     }
@@ -1333,6 +1339,12 @@ impl App {
 
     fn key(&mut self, key: Key) {
         self.pointer_press = None;
+        if key != Key::Ok {
+            if self.held_since.is_some() {
+                self.hold_fired = true;
+            }
+            self.redraw |= self.home.clear_tile_press();
+        }
         self.key_from(key, KeySource::Dpad);
     }
 
@@ -1515,11 +1527,18 @@ impl App {
         if !matches!(target, PointerClick::Saver(_)) {
             self.pointer_moved(x, y);
         }
+        if button == 1 {
+            if let PointerClick::Home(tile) = target {
+                if let Some(id) = self.home.pointer_hold_id(tile).map(str::to_owned) {
+                    self.redraw |= self.home.press_tile(&id, at);
+                }
+            }
+        }
         self.pointer_press = Some(PointerPress::new(target, start, button, at));
     }
 
     fn pointer_hold_threshold(&self, target: home::HomePointerTarget) -> Option<u32> {
-        self.home.pointer_hold_action(target).map(|_| HOME_TILE_HOLD_MS)
+        self.home.pointer_hold_id(target).map(|_| HOME_TILE_HOLD_MS)
     }
 
     fn pointer_hold_wait_ms(&mut self, now: u32) -> Option<u32> {
@@ -1533,7 +1552,7 @@ impl App {
             return Some(left);
         }
         if self.home.pointer_hold(&self.draw, target, now) {
-            // Release must not drop the newly lifted tile or activate a menu item.
+            // The hold consumed the gesture; release must not launch the app or select a row.
             self.pointer_press = None;
             self.redraw = true;
         }
@@ -1546,6 +1565,7 @@ impl App {
         let point @ (dx, dy) = self.pointer_coords(x, y);
         let now = ticks();
         if !press.releases_on(self.pointer_target(point, now), point, button) {
+            self.redraw |= self.home.clear_tile_press();
             return;
         }
         if button == 3 {
@@ -1562,6 +1582,8 @@ impl App {
                 return;
             }
         }
+        // A tap dispatches now. An actual app launch owns the pressed
+        // pose until the window is hidden; no other click can retain it.
         match press.target {
             PointerClick::Guide(_) => self.guide_pointer_click(dx, dy),
             PointerClick::Saver(key) => self.saver_key(key),
@@ -1573,6 +1595,7 @@ impl App {
                 if let Some(action) = self.home.pointer_ok(&self.draw, dx, dy, now) {
                     self.act(action);
                 }
+                self.redraw |= self.home.clear_tile_press();
             }
             PointerClick::Dock(_) => {
                 self.pointer_moved(x, y);
@@ -1617,9 +1640,12 @@ impl App {
             return self.key(Key::Ok);
         }
         self.hold_fired = false;
-        self.hold_context = if self.screen.is_none() { self.home.hold_context_target() } else { None };
-        let lift_tile = self.screen.is_none() && self.home.can_lift_on_hold();
-        self.held_since = Some(RemoteHold::start(ticks(), self.hold_context.is_some(), lift_tile));
+        let now = ticks();
+        self.hold_context = self.home.hold_context_target();
+        if let Some((_, id)) = self.hold_context.as_ref() {
+            self.redraw |= self.home.press_tile(id, now);
+        }
+        self.held_since = Some(RemoteHold::start(now, self.hold_context.is_some()));
     }
 
     fn home_hold_context_current(&self, target: &(bool, String)) -> bool {
@@ -1638,6 +1664,7 @@ impl App {
         if !self.hold_fired && target.as_ref().is_none_or(|target| self.home_hold_context_current(target)) {
             self.key(Key::Ok);
         }
+        self.redraw |= self.home.clear_tile_press();
     }
 
     fn wake_idle_dock(&mut self, now: u32) -> bool {
@@ -1709,6 +1736,7 @@ impl App {
     }
 
     fn relaunched(&mut self, parameters: Value) {
+        self.redraw |= self.home.reset_tile_press();
         self.pending_home_button = None;
         self.pending_panel_button = None;
         self.pending_lab_open = None;
@@ -2526,6 +2554,9 @@ fn run() -> i32 {
         let now = ticks();
         let hold_wait = app.hold_wait_ms(now);
         let pointer_hold_wait = app.pointer_hold_wait_ms(now);
+        if hold_wait.is_none() && pointer_hold_wait.is_none() {
+            app.redraw |= app.home.clear_tile_press();
+        }
         let button_wait = app.finish_home_button(now);
         let panel_button_wait = app.finish_panel_button(now);
         let lab_open_wait = app.finish_lab_open(now);
@@ -2752,20 +2783,19 @@ mod tests {
     }
 
     #[test]
-    fn remote_holds_for_lifting_and_opening_the_menu_both_fire_at_300ms() {
+    fn remote_tile_menu_opens_at_300ms() {
         let since = 500;
-        for hold in [RemoteHold::start(since, false, true), RemoteHold::start(since, true, false)] {
-            assert_eq!(hold.wait_ms(since), Some(300));
-            assert_eq!(hold.wait_ms(since + 299), Some(1));
-            assert_eq!(hold.wait_ms(since + 300), None);
-        }
+        let hold = RemoteHold::start(since, true);
+        assert_eq!(hold.wait_ms(since), Some(300));
+        assert_eq!(hold.wait_ms(since + 299), Some(1));
+        assert_eq!(hold.wait_ms(since + 300), None);
 
-        let other_hold = RemoteHold::start(since, false, false);
+        let other_hold = RemoteHold::start(since, false);
         assert_eq!(other_hold.wait_ms(since + 300), Some(300));
         assert_eq!(other_hold.wait_ms(since + 599), Some(1));
         assert_eq!(other_hold.wait_ms(since + 600), None);
 
-        let wrapped = RemoteHold::start(u32::MAX - 150, true, false);
+        let wrapped = RemoteHold::start(u32::MAX - 150, true);
         assert_eq!(wrapped.wait_ms(148), Some(1));
         assert_eq!(wrapped.wait_ms(149), None);
     }
