@@ -35,6 +35,21 @@ pub fn arrival(parameters: &Value) -> Option<(usize, DockExit)> {
     Some((col, exit))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResumeDock {
+    Keep,
+    Home,
+    Navigate,
+}
+
+fn resume_dock(lower: bool, exit: DockExit) -> ResumeDock {
+    match (lower, exit) {
+        (true, DockExit::Bar | DockExit::Up) => ResumeDock::Home,
+        (true, DockExit::Down) | (false, DockExit::Bar) => ResumeDock::Keep,
+        _ => ResumeDock::Navigate,
+    }
+}
+
 impl App {
     pub(crate) fn open_dock(&mut self, app: Option<&str>) {
         self.known = apps::catalogue(&std::fs::read_to_string(format!("{}/assets/catalog.tsv", self.draw.app_dir)).unwrap_or_default());
@@ -123,12 +138,9 @@ impl App {
         if self.guide.is_some() && !self.over_live_tv {
             self.close_guide();
         }
-        if self.hidden && exit != DockExit::Bar {
-            self.home.from_dock(&self.draw, col, DockExit::Bar, ticks());
-            self.dock_exit_waiting = Some(exit);
-        } else if let Some(action) = self.home.from_dock(&self.draw, col, exit, ticks()) {
-            self.act(action);
-        }
+        // Submit the retained viewport before reacting to the overlay input.
+        // In particular, don't reset a hidden grid to the dock before its first swap.
+        self.dock_exit_waiting = Some((col, exit));
         self.redraw = true;
     }
 
@@ -136,10 +148,16 @@ impl App {
         if self.hidden {
             return;
         }
-        let Some(exit) = self.dock_exit_waiting.take() else { return };
-        let col = self.home.dock_focus().map_or(0, |(at, _)| at);
-        if let Some(action) = self.home.from_dock(&self.draw, col, exit, ticks()) {
-            self.act(action);
+        let Some((col, exit)) = self.dock_exit_waiting.take() else { return };
+        let now = ticks();
+        match resume_dock(self.home.viewport_lower(), exit) {
+            ResumeDock::Keep => return,
+            ResumeDock::Home => self.home.go_home(&self.draw, now),
+            ResumeDock::Navigate => {
+                if let Some(action) = self.home.from_dock(&self.draw, col, exit, now) {
+                    self.act(action);
+                }
+            }
         }
         self.redraw = true;
     }
@@ -148,6 +166,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_navigation_resumes_the_retained_viewport_before_reacting() {
+        use DockExit::{Bar, Down, Open, Up};
+        use ResumeDock::{Home, Keep, Navigate};
+
+        assert_eq!([Bar, Down, Up, Open].map(|exit| resume_dock(true, exit)),
+            [Home, Keep, Home, Navigate]);
+        assert_eq!([Bar, Down, Up, Open].map(|exit| resume_dock(false, exit)),
+            [Keep, Navigate, Navigate, Navigate]);
+    }
 
     #[test]
     fn home_opens_where_the_dock_was_left_and_goes_on_from_there() {

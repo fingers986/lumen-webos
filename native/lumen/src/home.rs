@@ -1362,7 +1362,7 @@ impl Home {
         }
     }
 
-    fn viewport_lower(&self) -> bool {
+    pub(crate) fn viewport_lower(&self) -> bool {
         self.drop.target() > 0.0
     }
 

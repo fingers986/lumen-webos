@@ -267,7 +267,7 @@ pub struct App {
     over_live_tv: bool,
     side: Option<side_apps::Side>,
     quit_at: Option<u32>,
-    dock_exit_waiting: Option<home::DockExit>,
+    dock_exit_waiting: Option<(usize, home::DockExit)>,
     settings: Settings,
     saved: Value,
     known: Vec<apps::Known>,
