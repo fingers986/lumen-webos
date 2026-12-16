@@ -20,6 +20,8 @@ const HEADER_TOP: f32 = 84.0;
 const VIEW_X: f32 = 810.0;
 const VIEW_TOP: f32 = 170.0;
 const VIEW_H: f32 = 840.0;
+const LIST_LEFT: f32 = VIEW_X - 40.0;
+const LIST_SLIDE: f32 = 64.0;
 const TRACK_TOP: f32 = 12.0;
 const ROW_X: f32 = VIEW_X + 50.0;
 const ROW_W: f32 = DESIGN_W - ROWS_EDGE - 50.0 - ROW_X;
@@ -211,6 +213,29 @@ struct ListPage {
     acts: Vec<Activate>,
 }
 
+struct DepartingList {
+    page: Page,
+    list: ListPage,
+    focus: usize,
+    offset: f32,
+    lift: f32,
+    // +1 for entering a deeper list, -1 when returning to its parent.
+    direction: f32,
+}
+
+fn list_transition(from: Page, to: Page) -> bool {
+    matches!((from, to),
+        (Page::Root, Page::Group(_)) | (Page::Group(_), Page::Root)
+        | (Page::Group(_), Page::Choice(_)) | (Page::Choice(_), Page::Group(_)))
+}
+
+fn list_motion(progress: f32, direction: f32) -> [(f32, f32); 2] {
+    [
+        (-direction * LIST_SLIDE * progress, 1.0 - progress),
+        (direction * LIST_SLIDE * (1.0 - progress), progress),
+    ]
+}
+
 struct Lift {
     index: usize,
     anim: Anim,
@@ -260,6 +285,7 @@ pub struct SettingsScreen {
     cached: Option<(u32, u32, Rc<Vec<Opt>>)>,
     generation: u32,
     enter: Anim,
+    departing: Option<DepartingList>,
     scroll: Anim,
     lifts: Vec<Lift>,
     static_grid_focus: bool,
@@ -501,6 +527,7 @@ impl SettingsScreen {
             cached: None,
             generation: 0,
             enter,
+            departing: None,
             scroll: Anim::still(0.0),
             lifts: vec![Lift { index: 0, anim: Anim::still(1.0) }],
             static_grid_focus: false,
@@ -793,8 +820,8 @@ impl SettingsScreen {
     }
 
     fn push(&mut self, page: Page, focus: usize, now: u32) {
+        self.entered(page, 1.0, now);
         self.stack.push(Entry { page, focus, scroll_top: 0 });
-        self.entered(now);
         match page {
             Page::Grid(_) => {
                 self.grid_index = 0;
@@ -819,17 +846,33 @@ impl SettingsScreen {
         if matches!(self.page(), Page::Grid(_)) {
             self.drop_tiles = true;
         }
+        let parent = self.stack[self.stack.len() - 2].page;
+        self.entered(parent, -1.0, now);
         self.stack.pop();
         self.reordering = false;
         self.held = None;
-        self.entered(now);
         self.settle_scroll(now, true);
         Outcome::Stay
     }
 
-    fn entered(&mut self, now: u32) {
-        self.enter = Anim::still(0.0);
-        self.enter.go(1.0, self.ms(220.0), &EASE_OUT, now);
+    fn entered(&mut self, next: Page, direction: f32, now: u32) {
+        let page = self.page();
+        let start = if self.departing.as_ref().is_some_and(|old| old.page == next) {
+            1.0 - self.enter.at(now)
+        } else {
+            0.0
+        };
+        self.departing = if !self.reduce_motion && list_transition(page, next) {
+            let focus = self.focus();
+            self.list_page().map(|list| DepartingList {
+                page, list, focus, offset: self.scroll.at(now), lift: self.lift_of(focus, now), direction,
+            })
+        } else {
+            None
+        };
+        self.enter = Anim::still(if self.reduce_motion { 1.0 } else { start });
+        self.enter.go(1.0, self.ms(220.0) * (1.0 - start), &EASE_OUT, now);
+        self.pointer_hits.clear();
         self.lifts.clear();
     }
 
@@ -1199,7 +1242,7 @@ impl SettingsScreen {
         }
         self.pointer_hits.clear();
         self.start(d);
-        let out = self.react(key, now);
+        let out = self.react_from(key, source, now);
         let grid = matches!(self.page(), Page::Grid(_));
         if grid || self.page() == Page::Wallpaper {
             self.settle_grid(now, false);
@@ -1219,7 +1262,12 @@ impl SettingsScreen {
         out
     }
 
+    #[cfg(test)]
     fn react(&mut self, key: Key, now: u32) -> Outcome {
+        self.react_from(key, KeySource::Dpad, now)
+    }
+
+    fn react_from(&mut self, key: Key, source: KeySource, now: u32) -> Outcome {
         let page = self.page();
         if key == Key::Back {
             if let (Some(held), Page::Grid(tab)) = (self.held.take(), page) {
@@ -1236,16 +1284,26 @@ impl SettingsScreen {
             Page::Text(id) => self.text_key(id, key, now),
             Page::Grid(tab) => self.grid_key(tab, key, now),
             Page::Wallpaper => self.wallpaper_key(key, now),
-            _ => self.list_key(key, now),
+            _ => self.list_key(key, source, now),
         }
     }
 
-    fn list_key(&mut self, key: Key, now: u32) -> Outcome {
+    fn list_key(&mut self, key: Key, source: KeySource, now: u32) -> Outcome {
         let Some(list) = self.list_page() else { return Outcome::Stay };
         let (focus, last) = (self.focus(), list.rows.len().saturating_sub(1));
         match key {
             Key::Up if focus > 0 => self.set_focus(focus - 1, now),
             Key::Down if focus < last => self.set_focus(focus + 1, now),
+            Key::Left if source == KeySource::Dpad && matches!(self.page(), Page::Group(_) | Page::Choice(_)) => return self.pop(now),
+            Key::Right if source == KeySource::Dpad => {
+                match list.acts.get(focus) {
+                    Some(Activate::Push(page @ Page::Group(_), at)) => self.push(*page, *at, now),
+                    Some(Activate::Option(id)) if self.options().iter().any(|o| {
+                        o.id == *id && !o.flips() && matches!(&o.kind, Kind::List { labels, .. } if !labels.is_empty())
+                    }) => return self.activate_option(id, now),
+                    _ => {}
+                }
+            }
             Key::Ok => {
                 if let Page::Choice(id) = self.page() {
                     let all = self.options();
@@ -1597,34 +1655,62 @@ impl SettingsScreen {
         if !d.gfx.drawing_layer() {
             Self::dim_backdrop(d, 1.0);
         }
-        let t = self.enter.at(now);
-        let (dx, alpha) = (36.0 * (1.0 - t), t);
+        let alpha = self.enter.at(now);
+        if !self.enter.busy(now) {
+            self.departing = None;
+        }
+        // Full pages can fade in, but only the right-hand options column travels.
+        let dx = 0.0;
         match self.page() {
             Page::Grid(tab) => self.draw_grid(d, tab, prepared.unwrap_or_default(), dx, alpha, now),
             Page::Wallpaper => self.draw_wallpaper(d, dx, alpha, now),
             Page::Text(id) => self.draw_text_page(d, id, dx, alpha, now),
             _ => {
                 if let Some(list) = self.list_page() {
-                    self.draw_list(d, &list, dx, alpha, now);
+                    self.draw_list(d, &list, alpha, now);
                 }
             }
         }
     }
 
     fn draw_side(&mut self, d: &mut Draw, title: &str, glyph: &str, description: &str, dx: f32, alpha: f32) {
-        if let Some(t) = d.text(title, &TITLE) {
-            t.draw(d, DESIGN_W / 2.0 - t.advance / 2.0 + dx, baseline(56.0, 72.0, 56.0), 0.62 * alpha);
+        self.draw_title(d, title, dx, alpha);
+        self.draw_side_plate(d, dx, alpha);
+        self.draw_side_icon(d, glyph, dx, alpha);
+        self.draw_description(d, description, dx, alpha);
+    }
+
+    fn draw_title(&self, d: &mut Draw, title: &str, dx: f32, alpha: f32) {
+        if alpha > 0.0 {
+            if let Some(t) = d.text(title, &TITLE) {
+                t.draw(d, DESIGN_W / 2.0 - t.advance / 2.0 + dx, baseline(56.0, 72.0, 56.0), 0.62 * alpha);
+            }
         }
-        let lines = if description.is_empty() { Vec::new() } else { self.wrap(d, description, &DESCRIPTION, DESCRIPTION_W, 12) };
-        // Keep the icon plate anchored while focus changes the description.
-        let line_h = description_line_height(lines.len());
-        let scale = line_h / DESCRIPTION_LINE;
+    }
+
+    fn draw_side_plate(&self, d: &mut Draw, dx: f32, alpha: f32) {
         let left = ROWS_EDGE + (SIDE_W - CARD) / 2.0 + dx;
         let card = Self::shape(d, "set:card", CARD, CARD, 110.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 0.22], rim: 0.0, shadow: None });
         d.picture(card, left, CARD_TOP, CARD, CARD, alpha);
+    }
+
+    fn draw_side_icon(&self, d: &mut Draw, glyph: &str, dx: f32, alpha: f32) {
+        if alpha <= 0.0 {
+            return;
+        }
+        let left = ROWS_EDGE + (SIDE_W - CARD) / 2.0 + dx;
         let size = (CARD * 0.4) as i32;
         let icon = d.glyph(glyph, size, 1.4);
         d.inked_picture(icon, left + CARD * 0.3, CARD_TOP + CARD * 0.3, size as f32, size as f32, [15.0 / 255.0, 18.0 / 255.0, 28.0 / 255.0, 0.75 * alpha]);
+    }
+
+    fn draw_description(&mut self, d: &mut Draw, description: &str, dx: f32, alpha: f32) {
+        if description.is_empty() || alpha <= 0.0 {
+            return;
+        }
+        let lines = self.wrap(d, description, &DESCRIPTION, DESCRIPTION_W, 12);
+        let line_h = description_line_height(lines.len());
+        let scale = line_h / DESCRIPTION_LINE;
         let centre = ROWS_EDGE + SIDE_W / 2.0 + dx;
         for (i, line) in lines.iter().enumerate() {
             if let Some(t) = d.text(line, &DESCRIPTION) {
@@ -1634,16 +1720,55 @@ impl SettingsScreen {
         }
     }
 
-    fn draw_list(&mut self, d: &mut Draw, list: &ListPage, dx: f32, alpha: f32, now: u32) {
+    fn draw_list(&mut self, d: &mut Draw, list: &ListPage, alpha: f32, now: u32) {
         let focus = self.focus();
-        let description = list.descriptions.get(focus).cloned().unwrap_or_default();
-        self.draw_side(d, &list.title, list.glyph, &description, dx, alpha);
+        fn desc(list: &ListPage, focus: usize) -> &str {
+            list.descriptions.get(focus).map(String::as_str).unwrap_or("")
+        }
+        let description = desc(list, focus);
+        if let Some(old) = self.departing.take() {
+            let [outgoing, incoming] = list_motion(alpha, old.direction);
+            self.draw_side_plate(d, 0.0, 1.0);
+            // Fade through the change at the same coordinates; never slide or double-print text.
+            let old_alpha = (1.0 - 2.0 * alpha).max(0.0);
+            let new_alpha = (2.0 * alpha - 1.0).max(0.0);
+            let old_desc = desc(&old.list, old.focus);
+            if old.list.title == list.title {
+                self.draw_title(d, &list.title, 0.0, 1.0);
+            } else {
+                self.draw_title(d, &old.list.title, 0.0, old_alpha);
+                self.draw_title(d, &list.title, 0.0, new_alpha);
+            }
+            if old.list.glyph == list.glyph {
+                self.draw_side_icon(d, list.glyph, 0.0, 1.0);
+            } else {
+                self.draw_side_icon(d, old.list.glyph, 0.0, old_alpha);
+                self.draw_side_icon(d, list.glyph, 0.0, new_alpha);
+            }
+            self.draw_description(d, old_desc, 0.0, old_alpha);
+            self.draw_description(d, description, 0.0, new_alpha);
+            // Keep the child list on top in both directions and during a quick reversal.
+            if old.direction > 0.0 {
+                self.draw_rows(d, &old.list, old.focus, old.offset, outgoing, Some(old.lift), now);
+            }
+            self.draw_rows(d, list, focus, self.scroll.at(now), incoming, None, now);
+            if old.direction < 0.0 {
+                self.draw_rows(d, &old.list, old.focus, old.offset, outgoing, Some(old.lift), now);
+            }
+            self.departing = Some(old);
+        } else {
+            self.draw_side(d, &list.title, list.glyph, description, 0.0, alpha);
+            self.draw_rows(d, list, focus, self.scroll.at(now), (0.0, alpha), None, now);
+        }
+    }
+
+    // A frozen lift marks the outgoing list: it paints but never participates in hit testing.
+    fn draw_rows(&mut self, d: &mut Draw, list: &ListPage, focus: usize, offset: f32, (dx, alpha): (f32, f32), frozen_lift: Option<f32>, now: u32) {
         let n = list.rows.len();
-        let offset = self.scroll.at(now);
         let more = n > LIST_ROWS_IN_VIEW && offset < (n - LIST_ROWS_IN_VIEW) as f32 * ROW_STEP - 0.5;
         let first = ((offset / ROW_STEP).floor() as usize).saturating_sub(1);
         let last = (((offset + VIEW_H) / ROW_STEP).ceil() as usize + 1).min(n);
-        clip(d, 0.0, VIEW_TOP, DESIGN_W, VIEW_H);
+        clip(d, LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H);
         let ticks = list.rows.iter().any(|r| r.ticked.is_some());
         let view_bottom = VIEW_TOP + VIEW_H;
         let order: Vec<usize> = (first..last).filter(|i| *i != focus).chain((first..last).filter(|i| *i == focus)).collect();
@@ -1656,12 +1781,17 @@ impl SettingsScreen {
                 continue;
             }
             let focused = i == focus;
-            let scale = 1.0 + (LIFT_PRESS - 1.0) * self.lift_of(i, now);
+            let lift = frozen_lift.map_or_else(|| self.lift_of(i, now), |lift| if focused { lift } else { 0.0 });
+            let scale = 1.0 + (LIFT_PRESS - 1.0) * lift;
             let x = ROW_X + dx;
             let plate = Self::row_plate(d, focused);
             Self::plate(d, plate, x, y, ROW_W, ROW_H, scale, a);
             let (cx, cy) = (x + ROW_W / 2.0, y + ROW_H / 2.0);
-            self.pointer_hits.add(PointerTarget::Row(i), [cx - ROW_W * scale / 2.0, cy - ROW_H * scale / 2.0, ROW_W * scale, ROW_H * scale], Some([VIEW_TOP, view_bottom]));
+            if frozen_lift.is_none() {
+                let left = (cx - ROW_W * scale / 2.0).max(LIST_LEFT);
+                let right = (cx + ROW_W * scale / 2.0).min(DESIGN_W);
+                self.pointer_hits.add(PointerTarget::Row(i), [left, cy - ROW_H * scale / 2.0, right - left, ROW_H * scale], Some([VIEW_TOP, view_bottom]));
+            }
             let at = |px: f32| cx + (px - cx) * scale;
             let base = cy + (baseline(y, ROW_H, 32.0) - cy) * scale;
             let ink = if focused { FOCUS_INK } else { WHITE };
@@ -2097,6 +2227,99 @@ fn install_each(side: tv::SideApps, mut left: Vec<&'static str>, mut lines: Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn focus_row(screen: &mut SettingsScreen, label: &str, now: u32) {
+        let index = screen.list_page().unwrap().rows.iter().position(|row| row.label == label).unwrap();
+        screen.set_focus(index, now);
+    }
+
+    #[test]
+    fn dpad_right_and_left_navigate_only_inline_settings_lists() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        focus_row(&mut screen, "Wallpaper", 1);
+        let parent_focus = screen.focus();
+        screen.react_from(Key::Right, KeySource::Animated, 2);
+        assert_eq!(screen.page(), Page::Root);
+        screen.react(Key::Right, 3);
+        assert_eq!(screen.page(), Page::Group(Group::Wallpaper));
+
+        focus_row(&mut screen, "Dim the wallpaper", 225);
+        let setting_focus = screen.focus();
+        screen.react(Key::Right, 230);
+        assert_eq!(screen.page(), Page::Choice("night-dim"));
+        screen.react(Key::Down, 240);
+        screen.react(Key::Right, 241);
+        assert_eq!(screen.config["wallpaperDim"], Value::Null);
+        screen.react(Key::Left, 245);
+        assert_eq!((screen.page(), screen.focus()), (Page::Group(Group::Wallpaper), setting_focus));
+        assert_eq!(screen.config["wallpaperDim"], Value::Null);
+
+        // A binary flip still requires OK, rather than changing just by pressing Right.
+        focus_row(&mut screen, "Wallpaper type", 510);
+        screen.react(Key::Right, 511);
+        assert_eq!(screen.page(), Page::Group(Group::Wallpaper));
+        assert_eq!(screen.config["wallpaperType"], Value::Null);
+        screen.react(Key::Left, 512);
+        assert_eq!((screen.page(), screen.focus()), (Page::Root, parent_focus));
+        assert_eq!(screen.react(Key::Left, 513), Outcome::Stay);
+        assert_eq!(screen.page(), Page::Root);
+    }
+
+    #[test]
+    fn full_pages_require_ok_to_open_and_keep_their_own_horizontal_controls() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        focus_row(&mut screen, "Apps", 1);
+        screen.react(Key::Right, 2);
+        assert_eq!(screen.page(), Page::Root);
+        screen.react(Key::Ok, 3);
+        assert_eq!(screen.page(), Page::Grid(Tab::Apps));
+        assert!(screen.departing.is_none());
+        screen.react(Key::Left, 4);
+        assert_eq!(screen.page(), Page::Grid(Tab::Apps));
+        screen.react(Key::Back, 5);
+        assert_eq!(screen.page(), Page::Root);
+
+        screen.pictures = WALLPAPER_CATEGORIES.iter().enumerate().map(|(i, cat)| Picture {
+            id: i.to_string(), url: String::new(), title: format!("Picture {i}"), category: cat.to_string(),
+        }).collect();
+        focus_row(&mut screen, "Wallpaper", 6);
+        screen.react(Key::Ok, 7);
+        focus_row(&mut screen, "Choose wallpaper", 8);
+        screen.react(Key::Right, 9);
+        assert_eq!(screen.page(), Page::Group(Group::Wallpaper));
+        screen.react(Key::Ok, 10);
+        assert_eq!(screen.page(), Page::Wallpaper);
+        assert!(screen.departing.is_none());
+        screen.react(Key::Right, 11);
+        assert_eq!(screen.wp_cat, 1);
+        screen.react(Key::Left, 12);
+        assert_eq!(screen.wp_cat, 0);
+        assert_eq!(screen.page(), Page::Wallpaper);
+        screen.react(Key::Back, 13);
+        assert_eq!(screen.page(), Page::Group(Group::Wallpaper));
+    }
+
+    #[test]
+    fn backing_out_reverses_the_visual_positions_and_reduce_motion_skips_the_slide() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        focus_row(&mut screen, "Wallpaper", 250);
+        screen.react(Key::Right, 260);
+        let before = list_motion(screen.enter.at(310), 1.0);
+        assert_eq!(screen.departing.as_ref().unwrap().page, Page::Root);
+        screen.react(Key::Left, 310);
+        assert_eq!(screen.departing.as_ref().unwrap().page, Page::Group(Group::Wallpaper));
+        let after = list_motion(screen.enter.at(310), -1.0);
+        for ((x, alpha), (rx, ralpha)) in before.into_iter().zip(after.into_iter().rev()) {
+            assert!((x - rx).abs() < 0.0001 && (alpha - ralpha).abs() < 0.0001);
+        }
+        assert_eq!(screen.enter.at(540), 1.0);
+        let mut reduced = SettingsScreen::new(json!({"reduceMotion": true}), Vec::new(), 0);
+        focus_row(&mut reduced, "Wallpaper", 1);
+        reduced.react(Key::Right, 2);
+        assert!(reduced.departing.is_none());
+        assert_eq!(reduced.enter.at(2), 1.0);
+    }
 
     #[test]
     fn pointer_focus_ignores_empty_space_below_a_visible_row() {
