@@ -17,6 +17,7 @@ use std::rc::Rc;
 const NATIVE_DIR: &str = "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native";
 const ROWS_EDGE: f32 = 125.0;
 const HEADER_TOP: f32 = 84.0;
+const HEADER_CONTROL_Y: f32 = HEADER_TOP + 36.0;
 const VIEW_X: f32 = 810.0;
 const VIEW_TOP: f32 = 170.0;
 const VIEW_H: f32 = 840.0;
@@ -65,17 +66,19 @@ const LIFT_ROOM: f32 = 22.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_LIFT: [f32; 3] = [26.0, 40.0, 0.46];
 const INPUT_TILE: [f32; 3] = [0.19, 0.2, 0.24];
-const CHIPS_W: f32 = 1640.0;
+const CHIP_PAD_X: f32 = 22.0;
 const CHIP_H: f32 = 12.0 + 22.0 * 1.2 + 12.0;
 const CHIPS_H: f32 = CHIP_H + 12.0;
 const WP_COLUMNS: usize = 4;
-const WP_VIEW_H: f32 = 700.0;
 const WP_THUMB_W: f32 = 360.0;
 const WP_THUMB_H: f32 = 203.0;
 const WP_COL_STEP: f32 = 360.0 + 66.67;
 const WP_ROW_STEP: f32 = 203.0 + 70.0;
 const WP_TITLE_GAP: f32 = 14.0;
 const WP_ROW_END: f32 = WP_THUMB_H + WP_TITLE_GAP + 22.0 * 1.2;
+const WP_GRID_TOP: f32 = CONTENT_TOP + GRID_PAD;
+const WP_VIEW_H: f32 = 2.0 * WP_ROW_STEP + WP_ROW_END + 4.0;
+const WP_GRID_RIGHT: f32 = ROWS_EDGE + (WP_COLUMNS - 1) as f32 * WP_COL_STEP + WP_THUMB_W;
 const WP_GRID_MS: u32 = 250;
 const KEY_W: f32 = 72.0;
 const KEY_H: f32 = 64.0;
@@ -2135,7 +2138,7 @@ impl SettingsScreen {
         let (w, h) = (tw + 60.0, 26.0 * 1.2 + 28.0);
         let scale = 1.0 + (LIFT_PILL - 1.0) * f;
         let right = GRID_RIGHT + dx;
-        let cy = HEADER_TOP + 36.0;
+        let cy = HEADER_CONTROL_Y;
         let (sw, sh) = (w * scale, h * scale);
         let (x, y) = (right - sw, cy - sh / 2.0);
         if alpha > 0.05 {
@@ -2158,29 +2161,27 @@ impl SettingsScreen {
     }
 
     fn chips(&mut self, d: &Draw, categories: &[String]) -> Vec<(f32, f32)> {
-        let inner = CHIPS_W - 12.0;
-        let widths: Vec<f32> = categories.iter().map(|c| self.measure(d, c, &CHIP_ON)).collect();
-        let spare = ((inner - widths.iter().sum::<f32>()) / categories.len().max(1) as f32).max(0.0);
-        let mut x = ROWS_EDGE + 6.0;
-        widths
-            .iter()
-            .map(|w| {
-                let chip = (x, w + spare);
-                x += w + spare;
-                chip
-            })
-            .collect()
+        let widths: Vec<f32> = categories.iter().map(|c| self.measure(d, c, &CHIP_ON) + 2.0 * CHIP_PAD_X).collect();
+        let mut x = WP_GRID_RIGHT - 6.0 - widths.iter().sum::<f32>();
+        widths.into_iter().map(|w| {
+            let chip = (x, w);
+            x += w;
+            chip
+        }).collect()
     }
 
     fn draw_wallpaper(&mut self, d: &mut Draw, dx: f32, alpha: f32, now: u32) {
         self.head(d, "Wallpaper", ROWS_EDGE, HINT_WALLPAPER, dx, alpha);
         let (categories, _, _) = self.wallpaper_tab();
         let chips = self.chips(d, &categories);
-        let bar = Self::shape(d, "set:chips", CHIPS_W, CHIPS_H, CHIPS_H / 2.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 0.1], rim: 1.0, shadow: None });
-        let bar_focus = Self::shape(d, "set:chips-focus", CHIPS_W, CHIPS_H, CHIPS_H / 2.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 0.1], rim: 1.0, shadow: Some((14.0, 30.0, 0.3)) });
+        let chips_w = chips.iter().map(|&(_, w)| w).sum::<f32>() + 12.0;
+        let chips_y = HEADER_CONTROL_Y - CHIPS_H / 2.0;
+        let chip_y = HEADER_CONTROL_Y - CHIP_H / 2.0;
+        let bar = Self::shape(d, &format!("set:chips:{}", chips_w as i32), chips_w, CHIPS_H, CHIPS_H / 2.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 0.1], rim: 1.0, shadow: None });
+        let bar_focus = Self::shape(d, &format!("set:chips-focus:{}", chips_w as i32), chips_w, CHIPS_H, CHIPS_H / 2.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 0.1], rim: 1.0, shadow: Some((14.0, 30.0, 0.3)) });
         let chips_focused = self.zone == Zone::Chips;
         let plate = if chips_focused { bar_focus } else { bar };
-        d.picture(plate, ROWS_EDGE - SHAPE_MARGIN + dx, CONTENT_TOP - SHAPE_MARGIN, CHIPS_W + 2.0 * SHAPE_MARGIN, CHIPS_H + 2.0 * SHAPE_MARGIN, alpha);
+        d.picture(plate, WP_GRID_RIGHT - chips_w - SHAPE_MARGIN + dx, chips_y - SHAPE_MARGIN, chips_w + 2.0 * SHAPE_MARGIN, CHIPS_H + 2.0 * SHAPE_MARGIN, alpha);
         if let Some(&(cx, cw)) = chips.get(self.wp_cat) {
             if self.pill_x.to_value() < 0.0 {
                 self.pill_x.set(cx);
@@ -2192,19 +2193,19 @@ impl SettingsScreen {
             }
             let (px, pw) = (self.pill_x.at(now), self.pill_w.at(now));
             let pill = Self::shape(d, &format!("set:pill:{}", cw as i32), cw, CHIP_H, CHIP_H / 2.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: None });
-            d.picture(pill, px + dx, CONTENT_TOP + 6.0, pw, CHIP_H, alpha * self.pill_alpha.at(now));
+            d.picture(pill, px + dx, chip_y, pw, CHIP_H, alpha * self.pill_alpha.at(now));
         }
         for (i, name) in categories.iter().enumerate() {
             let Some(&(cx, cw)) = chips.get(i) else { continue };
             if alpha > 0.05 {
-                self.pointer_hits.add(PointerTarget::Chip(i), [cx + dx, CONTENT_TOP + 6.0, cw, CHIP_H], None);
+                self.pointer_hits.add(PointerTarget::Chip(i), [cx + dx, chip_y, cw, CHIP_H], None);
             }
             let on = i == self.wp_cat;
             let style = if on && chips_focused { &CHIP_FOCUS } else if on { &CHIP_ON } else { &CHIP };
             let w = self.measure(d, name, style);
-            self.write(d, name, style, cx + cw / 2.0 - w / 2.0 + dx, baseline(CONTENT_TOP + 6.0, CHIP_H, 22.0), alpha * if on { 1.0 } else { 0.75 });
+            self.write(d, name, style, cx + cw / 2.0 - w / 2.0 + dx, baseline(chip_y, CHIP_H, 22.0), alpha * if on { 1.0 } else { 0.75 });
         }
-        let top = CONTENT_TOP + CHIPS_H + 26.0;
+        let top = WP_GRID_TOP;
         let list = self.wp_list(self.wp_shown);
         let offset = self.grid_scroll.at(now);
         let focused = (self.zone == Zone::Content).then_some(self.wp_index);
@@ -2583,6 +2584,19 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_header_leaves_three_full_rows_with_titles_and_no_fourth_preview() {
+        let header_bottom = HEADER_CONTROL_Y + CHIPS_H / 2.0;
+        let actual_clip_top = WP_GRID_TOP - 20.0;
+        let actual_clip_bottom = WP_GRID_TOP + WP_VIEW_H;
+        let title_end = WP_GRID_TOP + 2.0 * WP_ROW_STEP + WP_ROW_END;
+        assert!(header_bottom < actual_clip_top);
+        assert!(title_end < actual_clip_bottom && actual_clip_bottom < DESIGN_H);
+        let (_, fourth_top, _, _) = wallpaper_tile_box(0.0, WP_GRID_TOP + 3.0 * WP_ROW_STEP, 1.0);
+        assert!(fourth_top >= actual_clip_bottom);
+        assert_eq!(wallpaper_visible_indices(0.0, 24), 0..3 * WP_COLUMNS);
+    }
+
+    #[test]
     fn hovering_the_third_wallpaper_row_keeps_the_first_row_painted() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
         screen.push(Page::Wallpaper, 0, 0);
@@ -2710,7 +2724,8 @@ mod tests {
 
         let wallpaper = (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0);
         assert_eq!(grid_offset(40, 7, 0.0, wallpaper), 0.0);
-        assert_eq!(grid_offset(40, 8, 0.0, wallpaper), 2.0 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H);
+        assert_eq!(grid_offset(40, 8, 0.0, wallpaper), 0.0);
+        assert!((grid_offset(40, 12, 0.0, wallpaper) - (3.0 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H)).abs() < 0.001);
     }
 
     #[test]
