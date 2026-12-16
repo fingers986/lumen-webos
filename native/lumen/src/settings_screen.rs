@@ -335,7 +335,6 @@ pub struct SettingsScreen {
     description: Option<DescriptionFade>,
     scroll: Anim,
     lifts: Vec<Lift>,
-    static_grid_focus: bool,
     grid_scroll: Anim,
     pill_x: Anim,
     pill_w: Anim,
@@ -359,8 +358,8 @@ fn grid_tile_box(x: f32, y: f32, focus: f32, moving: bool) -> (f32, f32, f32, f3
     scaled_tile_box((x, y - rise), (TILE_W, TILE_H), scale)
 }
 
-fn app_tile_opacity(focus: f32, in_dock: bool, reordering: bool) -> f32 {
-    if in_dock || reordering { 1.0 } else { 0.75 + 0.25 * focus.clamp(0.0, 1.0) }
+fn grid_tile_opacity(focus: f32, checked: bool, reordering: bool) -> f32 {
+    if checked || reordering { 1.0 } else { 0.75 + 0.25 * focus.clamp(0.0, 1.0) }
 }
 
 fn wallpaper_tile_box(x: f32, y: f32, focus: f32) -> (f32, f32, f32, f32) {
@@ -582,7 +581,6 @@ impl SettingsScreen {
             description: Some(DescriptionFade::steady("")),
             scroll: Anim::still(0.0),
             lifts: vec![Lift { index: 0, anim: Anim::still(1.0) }],
-            static_grid_focus: false,
             grid_scroll: Anim::still(0.0),
             pill_x: Anim::still(-1.0),
             pill_w: Anim::still(0.0),
@@ -1254,14 +1252,13 @@ impl SettingsScreen {
 
     pub fn point(&mut self, x: f32, y: f32, now: u32) -> bool {
         let Some(target) = self.pointer_hit(x, y) else { return false };
-        let before = (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at, self.static_grid_focus);
+        let before = (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at);
         match target {
             PointerTarget::Row(at) if at != self.focus() && matches!(self.page(), Page::Root | Page::Group(_) | Page::Choice(_)) => {
                 self.set_focus(at, now);
             }
             PointerTarget::Row(_) => {}
             PointerTarget::Grid(at) => {
-                self.static_grid_focus = false;
                 self.zone = Zone::Content;
                 self.grid_index = at;
                 self.button_lift.go(0.0, self.ms(160.0), &EASE_OUT, now);
@@ -1286,7 +1283,7 @@ impl SettingsScreen {
             }
             PointerTarget::Key(row, col) => self.key_at = (row, col),
         }
-        let changed = before != (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at, self.static_grid_focus);
+        let changed = before != (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at);
         if changed {
             self.lift_to(self.focus_code(), now);
         }
@@ -1309,26 +1306,8 @@ impl SettingsScreen {
         if grid || self.page() == Page::Wallpaper {
             self.settle_grid(now, false);
         }
-        self.update_key_lift(key, source, now);
+        self.lift_to(self.focus_code(), now);
         out
-    }
-
-    fn update_key_lift(&mut self, key: Key, source: KeySource, now: u32) {
-        let focus = self.focus_code();
-        let grid = matches!(self.page(), Page::Grid(_));
-        if self.page() == Page::Grid(Tab::Apps) {
-            self.static_grid_focus = false;
-        } else if grid && key.is_direction() {
-            self.static_grid_focus = source == KeySource::Dpad;
-        }
-        if grid && self.static_grid_focus {
-            self.lifts.clear();
-            if focus != usize::MAX {
-                self.lifts.push(Lift { index: focus, anim: Anim::still(1.0) });
-            }
-        } else {
-            self.lift_to(focus, now);
-        }
     }
 
     #[cfg(test)]
@@ -2099,14 +2078,9 @@ impl SettingsScreen {
             }
             let checked = !self.reordering && shown.iter().any(|s| s.key == item.key);
             let f = self.lift_of(i, now);
-            let tile_alpha = if tab == Tab::Apps {
-                alpha * app_tile_opacity(f, checked, self.reordering)
-            } else {
-                alpha * if !self.reordering && !checked { 0.75 } else { 1.0 }
-            };
+            let tile_alpha = alpha * grid_tile_opacity(f, checked, self.reordering);
             let is_lifted = lifted == Some(i);
-            let lift = if self.static_grid_focus { 0.0 } else { f };
-            let (bx, by, w, h) = grid_tile_box(x, y, lift, is_lifted);
+            let (bx, by, w, h) = grid_tile_box(x, y, f, is_lifted);
             if alpha > 0.05 {
                 self.pointer_hits.add(PointerTarget::Grid(i), [bx, by, w, h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
             }
@@ -2121,8 +2095,7 @@ impl SettingsScreen {
                 let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_LIFT[k] - SHADOW_REST[k]) * lift);
                 let margin = shadow[0] + shadow[1] + 4.0;
                 // Apply the same opacity to the animated and cached paths.
-                let opacity = if tab == Tab::Apps { tile_alpha } else { 1.0 };
-                Self::tile_uniforms(d, icon, bg, (bx, by, w, h), shadow, lift, matches!(item.look, Look::Channel(..)), opacity);
+                Self::tile_uniforms(d, icon, bg, (bx, by, w, h), shadow, lift, matches!(item.look, Look::Channel(..)), tile_alpha);
                 d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
             }
             if checked {
@@ -2482,34 +2455,41 @@ mod tests {
     }
 
     #[test]
-    fn apps_dpad_and_pointer_share_animated_zoom_and_dimming() {
-        let apps = ["a", "b"].into_iter().map(|id| App {
+    fn all_settings_tile_grids_share_dpad_and_pointer_zoom_and_dimming() {
+        let apps: Vec<App> = ["a", "b"].into_iter().map(|id| App {
             id: id.into(), title: id.into(), icon: Icon::Missing, color: None,
         }).collect();
-        let mut screen = SettingsScreen::new(json!({}), apps, 0);
-        screen.push(Page::Grid(Tab::Apps), 0, 0);
-        screen.update_key_lift(Key::Ok, KeySource::Dpad, 0);
-        assert_eq!(screen.lift_of(0, 0), 1.0);
+        for tab in [Tab::Apps, Tab::Sources, Tab::Channels] {
+            let mut screen = SettingsScreen::new(json!({"sourceIds": [], "liveChannels": []}), apps.clone(), 0);
+            screen.live.lock().unwrap().inputs = Some(["a", "b"].into_iter().map(|id| tv::Input {
+                app_id: id.into(), label: id.into(), icon: "tv.png".into(),
+            }).collect());
+            screen.channels = ["a", "b"].into_iter().map(|id| ChannelTile {
+                id: id.into(), number: "1".into(), name: id.into(), logo: None,
+            }).collect();
+            screen.push(Page::Grid(tab), 0, 0);
+            screen.lift_to(screen.focus_code(), 0);
+            assert_eq!(screen.lift_of(0, 0), 1.0);
 
-        screen.react(Key::Right, 300);
-        screen.update_key_lift(Key::Right, KeySource::Dpad, 300);
-        assert_eq!(screen.grid_index, 1);
-        assert!(!screen.static_grid_focus);
-        let old = screen.lift_of(0, 360);
-        let new = screen.lift_of(1, 360);
-        assert!(old > 0.0 && old < 1.0 && new > 0.0 && new < 1.0);
-        assert!(grid_tile_box(0.0, 0.0, old, false).2 > TILE_W);
-        assert!(app_tile_opacity(old, false, false) < 1.0);
-        assert!(app_tile_opacity(old, false, false) > 0.75);
-        assert_eq!(app_tile_opacity(screen.lift_of(0, 470), false, false), 0.75);
-        assert_eq!(app_tile_opacity(screen.lift_of(1, 470), false, false), 1.0);
-        assert_eq!(app_tile_opacity(old, true, false), 1.0);
-        assert_eq!(app_tile_opacity(old, false, true), 1.0);
+            screen.react(Key::Right, 300);
+            screen.lift_to(screen.focus_code(), 300);
+            assert_eq!(screen.grid_index, 1, "{tab:?}");
+            let old = screen.lift_of(0, 360);
+            let new = screen.lift_of(1, 360);
+            assert!(old > 0.0 && old < 1.0 && new > 0.0 && new < 1.0);
+            assert!(grid_tile_box(0.0, 0.0, old, false).2 > TILE_W);
+            assert!(grid_tile_opacity(old, false, false) < 1.0);
+            assert!(grid_tile_opacity(old, false, false) > 0.75);
+            assert_eq!(grid_tile_opacity(screen.lift_of(0, 470), false, false), 0.75);
+            assert_eq!(grid_tile_opacity(screen.lift_of(1, 470), false, false), 1.0);
+            assert_eq!(grid_tile_opacity(old, true, false), 1.0);
+            assert_eq!(grid_tile_opacity(old, false, true), 1.0);
 
-        screen.pointer_hits.add(PointerTarget::Grid(0), [0.0, 0.0, 100.0, 100.0], None);
-        assert!(screen.point(50.0, 50.0, 500));
-        assert!((screen.lift_of(1, 560) - old).abs() < 1e-6);
-        assert!((screen.lift_of(0, 560) - new).abs() < 1e-6);
+            screen.pointer_hits.add(PointerTarget::Grid(0), [0.0, 0.0, 100.0, 100.0], None);
+            assert!(screen.point(50.0, 50.0, 500));
+            assert!((screen.lift_of(1, 560) - old).abs() < 1e-6);
+            assert!((screen.lift_of(0, 560) - new).abs() < 1e-6);
+        }
     }
 
     #[test]
