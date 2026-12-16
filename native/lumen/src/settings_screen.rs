@@ -58,7 +58,6 @@ const GRID_VIEW_H: f32 = 720.0;
 const GRID_PAD: f32 = 16.0;
 const GRID_GAP: f32 = 40.0;
 const GRID_STEP: f32 = TILE_H + 22.0 + 18.0 * 2.4 + GRID_GAP;
-const GRID_END_ROOM: f32 = 30.0;
 const LIFT: f32 = 1.14;
 const LIFTED: f32 = 1.2;
 const MOVING_RISE: f32 = 6.0;
@@ -470,19 +469,38 @@ fn grey_of(colour: [f32; 3]) -> [f32; 3] {
 fn padded_glyph(icon: &Decoded, size: usize, share: f32, brighten: f32) -> Decoded {
     let mut rgba = vec![0u8; size * size * 4];
     let inner = (size as f32 * share) as usize;
-    let scale = inner as f32 / icon.w.max(icon.h) as f32;
-    let (dw, dh) = ((icon.w as f32 * scale) as usize, (icon.h as f32 * scale) as usize);
+    let scale = inner.max(1) as f32 / icon.w.max(icon.h) as f32;
+    let (dw, dh) = (((icon.w as f32 * scale).round() as usize).max(1), ((icon.h as f32 * scale).round() as usize).max(1));
     let (left, top) = ((size - dw) / 2, (size - dh) / 2);
+    let (sx, sy) = (icon.w as f32 / dw as f32, icon.h as f32 / dh as f32);
     for y in 0..dh {
         for x in 0..dw {
-            let (sx, sy) = (((x as f32 + 0.5) / scale) as usize, ((y as f32 + 0.5) / scale) as usize);
-            let from = (sy.min(icon.h as usize - 1) * icon.w as usize + sx.min(icon.w as usize - 1)) * 4;
-            let to = ((top + y) * size + left + x) * 4;
-            let a = icon.rgba[from + 3] as f32 / 255.0;
-            for c in 0..3 {
-                rgba[to + c] = ((icon.rgba[from + c] as f32 * brighten).min(255.0) * a) as u8;
+            // Average coverage over the destination pixel rather than
+            // discarding source pixels along diagonal and curved outlines.
+            let (x0, x1) = (x as f32 * sx, (x + 1) as f32 * sx);
+            let (y0, y1) = (y as f32 * sy, (y + 1) as f32 * sy);
+            let mut coverage = 0.0;
+            let mut ink = [0.0; 3];
+            for py in y0.floor() as usize..(y1.ceil() as usize).min(icon.h as usize) {
+                let wy = (y1.min(py as f32 + 1.0) - y0.max(py as f32)).max(0.0);
+                for px in x0.floor() as usize..(x1.ceil() as usize).min(icon.w as usize) {
+                    let wx = (x1.min(px as f32 + 1.0) - x0.max(px as f32)).max(0.0);
+                    let from = (py * icon.w as usize + px) * 4;
+                    let a = icon.rgba[from + 3] as f32 * wx * wy;
+                    coverage += a;
+                    for c in 0..3 {
+                        ink[c] += icon.rgba[from + c] as f32 * a;
+                    }
+                }
             }
-            rgba[to + 3] = icon.rgba[from + 3];
+            if coverage > 0.0 {
+                let to = ((top + y) * size + left + x) * 4;
+                // The tile shader premultiplies once, after sampling.
+                for c in 0..3 {
+                    rgba[to + c] = (ink[c] * brighten / coverage).clamp(0.0, 255.0).round() as u8;
+                }
+                rgba[to + 3] = (coverage / (sx * sy)).clamp(0.0, 255.0).round() as u8;
+            }
         }
     }
     Decoded { rgba, w: size as i32, h: size as i32 }
@@ -1210,7 +1228,7 @@ impl SettingsScreen {
         }
         let ms = self.ms(260.0);
         let grid = match self.page() {
-            Page::Grid(tab) => Some((self.grid_list(tab).0.len(), (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, GRID_END_ROOM))),
+            Page::Grid(tab) => Some((self.grid_list(tab).0.len(), (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, 0.0))),
             Page::Wallpaper => Some((self.wp_list(self.wp_shown).len(), (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0))),
             _ => None,
         };
@@ -1232,7 +1250,7 @@ impl SettingsScreen {
     fn settle_grid(&mut self, now: u32, at_once: bool) {
         let offset = self.grid_scroll.to_value();
         let target = match self.page() {
-            Page::Grid(tab) => grid_offset(self.grid_list(tab).0.len(), self.grid_index, offset, (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, GRID_END_ROOM)),
+            Page::Grid(tab) => grid_offset(self.grid_list(tab).0.len(), self.grid_index, offset, (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, 0.0)),
             Page::Wallpaper => grid_offset(self.wp_list(self.wp_shown).len(), self.wp_index, offset, (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0)),
             _ => return,
         };
@@ -2625,6 +2643,17 @@ mod tests {
     }
 
     #[test]
+    fn source_icon_downsampling_preserves_thin_stroke_coverage_and_straight_colour() {
+        let source = Decoded { w: 2, h: 2, rgba: vec![
+            80, 100, 120, 255, 255, 1, 1, 0,
+            255, 1, 1, 0, 255, 1, 1, 0,
+        ] };
+        let small = padded_glyph(&source, 1, 1.0, 2.0);
+        assert_eq!((small.w, small.h), (1, 1));
+        assert_eq!(small.rgba, [160, 200, 240, 64]);
+    }
+
+    #[test]
     fn descriptions_fit_below_the_fixed_settings_icon() {
         assert_eq!(description_line_height(0), DESCRIPTION_LINE);
         assert_eq!(description_line_height(1), DESCRIPTION_LINE);
@@ -2677,7 +2706,7 @@ mod tests {
 
     #[test]
     fn settings_grids_stay_still_for_visible_rows_and_shift_just_enough_for_more() {
-        let apps = (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, GRID_END_ROOM);
+        let apps = (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, 0.0);
         assert_eq!(grid_offset(12, 11, 0.0, apps), 0.0);
         assert_eq!(grid_offset(60, 11, 0.0, apps), 0.0); // Middle of the viewport.
         assert_eq!(grid_offset(60, 17, 0.0, apps), 0.0);
@@ -2685,11 +2714,35 @@ mod tests {
         assert_eq!(lower, 4.0 * GRID_STEP - GRID_GAP - GRID_VIEW_H);
         assert_eq!(grid_offset(60, 12, lower, apps), lower);
         assert_eq!(grid_offset(60, 0, lower, apps), 0.0);
-        assert_eq!(grid_offset(60, 59, lower, apps), 10.0 * GRID_STEP - GRID_GAP - GRID_VIEW_H + GRID_END_ROOM);
+        assert_eq!(grid_offset(60, 59, lower, apps), 10.0 * GRID_STEP - GRID_GAP - GRID_VIEW_H);
 
         let wallpaper = (WP_COLUMNS, WP_ROW_STEP, WP_ROW_STEP - WP_ROW_END, WP_VIEW_H, 0.0);
         assert_eq!(grid_offset(40, 7, 0.0, wallpaper), 0.0);
         assert_eq!(grid_offset(40, 8, 0.0, wallpaper), 2.0 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H);
+    }
+
+    #[test]
+    fn four_settings_rows_return_to_the_top_with_one_wheel_step_from_the_end() {
+        for tab in [Tab::Apps, Tab::Sources, Tab::Channels] {
+            let apps = (0..24).map(|id| App {
+                id: id.to_string(), title: id.to_string(), icon: Icon::Missing, color: None,
+            }).collect();
+            let mut screen = SettingsScreen::new(json!({}), apps, 0);
+            screen.live.lock().unwrap().inputs = Some((0..24).map(|id| tv::Input {
+                app_id: id.to_string(), label: id.to_string(), icon: "tv.png".into(),
+            }).collect());
+            screen.channels = (0..24).map(|id| ChannelTile {
+                id: id.to_string(), number: id.to_string(), name: id.to_string(), logo: None,
+            }).collect();
+            screen.push(Page::Grid(tab), 0, 0);
+            assert!(screen.wheel(1, 400));
+            let end = screen.grid_scroll.to_value();
+            assert!((end - (4.0 * GRID_STEP - GRID_GAP - GRID_VIEW_H)).abs() < 0.001);
+            assert!(!screen.wheel(1, 700), "{tab:?} should not creep at the end");
+            assert!(screen.wheel(-1, 1000));
+            assert_eq!(screen.grid_scroll.to_value(), 0.0);
+            assert!(GRID_PAD + 3.0 * GRID_STEP >= GRID_VIEW_H + 2.0 * GRID_PAD);
+        }
     }
 
     #[test]
