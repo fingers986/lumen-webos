@@ -21,4 +21,35 @@ app=$(luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{
   ''|com.samrenfrew.lumen|com.samrenfrew.lumen.*|com.webos.app.home) exec luna-send -n 1 $LAUNCH "{\"id\":\"$HOME_ID\"}" </dev/null >/dev/null 2>&1 ;;
 esac
 printf '%s' "$app" | grep -qE '^[A-Za-z0-9._-]+$' || app=""
+
+# HDMI trial: warm Native without delaying Overlay or opening a visible window.
+overlay_native_preload() (
+  [ ! -e /var/lib/homehook/no-boot-preload ] || exit 0
+  mkdir /tmp/lumen-overlay-preload.lock 2>/dev/null || exit 0
+  trap 'rmdir /tmp/lumen-overlay-preload.lock' EXIT
+  trial_log=/tmp/lumen-overlay-preload.log
+  trial_run=$(timeout 1 luna-send -n 1 luna://com.webos.applicationManager/running '{}') || exit 0
+  case "$trial_run" in *'"returnValue":true'*) ;; *) exit 0 ;; esac
+  case "$trial_run" in *'"id":"'"$HOME_ID"'"'*) exit 0 ;; esac
+  trial_front=$(timeout 1 luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{}') || exit 0
+  case "$trial_front" in
+    *'"appId":"'"$app"'"'*|*'"appId":"'"$OVERLAY"'"'*) ;;
+    *) exit 0 ;;
+  esac
+  read -r trial_up trial_unused < /proc/uptime
+  printf '%s request uptime=%s from=%s\n' "$(date +%T)" "$trial_up" "$app" >> "$trial_log"
+  trial_reply=$(timeout 3 luna-send -a com.webos.service.preloadmanager -n 1 "$LAUNCH" \
+    "{\"id\":\"$HOME_ID\",\"preload\":\"partial\",\"noSplash\":true,\"launchHidden\":true,\"params\":{}}" 2>&1)
+  trial_rc=$?
+  trial_after=$(timeout 1 luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{}')
+  trial_running=$(timeout 1 luna-send -n 1 luna://com.webos.applicationManager/running '{}')
+  case "$trial_running" in *'"id":"'"$HOME_ID"'"'*) trial_native=yes ;; *) trial_native=no ;; esac
+  printf '%s reply rc=%s %s; native running=%s; foreground=%s\n' \
+    "$(date +%T)" "$trial_rc" "$trial_reply" "$trial_native" "$trial_after" >> "$trial_log"
+)
+if [ "$up" = 0 ]; then
+  case "$app" in
+    com.webos.app.hdmi[1-4]) overlay_native_preload </dev/null >/dev/null 2>&1 & ;;
+  esac
+fi
 exec luna-send -n 1 $LAUNCH "{\"id\":\"$OVERLAY\",\"params\":{\"mode\":\"dock\",\"app\":\"$app\"}}" </dev/null >/dev/null 2>&1
