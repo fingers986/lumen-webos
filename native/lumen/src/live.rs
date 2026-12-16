@@ -298,14 +298,38 @@ impl crate::App {
     }
 
     pub fn watch(&mut self, channel_id: String) {
+        self.watch_channel(channel_id, None);
+    }
+
+    pub(crate) fn watch_from_overlay_guide(&mut self, channel_id: String, ticket: Arc<()>) {
+        self.watch_channel(channel_id, Some(ticket));
+    }
+
+    fn watch_channel(&mut self, channel_id: String, guide_ticket: Option<Arc<()>>) {
         note!("watch {}", channel_id);
         let name = self.live.channels.iter().find(|c| c.id == channel_id).map_or_else(|| "the channel".to_string(), |c| c.name.clone());
         let asked = channel_id.clone();
         livetv::open_channel(&asked, move |opened| {
-            if let Err(why) = opened {
+            if let Err(why) = &opened {
                 note!("watch {}: {}", channel_id, why);
-                post(move |app| app.home.toast(&format!("Couldn't open {name}"), true, crate::ticks()));
             }
+            if opened.is_ok() && guide_ticket.is_none() {
+                return;
+            }
+            post(move |app| {
+                let from_guide = guide_ticket.is_some();
+                if let Some(ticket) = guide_ticket {
+                    if !app.over_live_tv || !app.guide.as_mut().is_some_and(|guide| guide.finish_watch(&ticket)) {
+                        return;
+                    }
+                }
+                if opened.is_err() {
+                    app.home.toast(&format!("Couldn't open {name}"), true, crate::ticks());
+                    app.redraw = true;
+                } else if from_guide {
+                    app.close_guide();
+                }
+            });
         });
     }
 }
