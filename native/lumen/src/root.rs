@@ -559,21 +559,23 @@ fn selectable_sound_outputs(catalogue: &Value, configs: &Value, arc_with_tv: boo
     let arc = has("system.arcPort");
     let wow = has("com.webos.service.wowplay.supportWowCast");
     let bt = "system.supportBluetoothFeatures";
+    // Keep the order shown by LG Quick Settings on the G3. Other models'
+    // additional choices retain their capability checks below.
     let rows = [
         ("tv_speaker", true),
-        ("bt_soundbar", includes(bt, "btsound")),
         ("wow_cast", wow),
-        ("wisa_speaker", has("tv.model.supportWiSA")),
-        ("mobile_phone", true),
         ("external_optical", optical),
+        ("tv_external_speaker", optical),
         ("external_arc", arc),
+        ("bt_soundbar", includes(bt, "btsound")),
+        ("tv_speaker_bluetooth", includes(bt, "bluetoothPlusTvSpeaker")),
+        ("mobile_phone", true),
+        ("wisa_speaker", has("tv.model.supportWiSA")),
         ("lineout", headphones && has("tv.model.supportAudioLineOut")),
         ("headphone", headphones),
         ("usb_speaker", includes("profile.list", "usbSoundOutput")),
-        ("tv_speaker_bluetooth", includes(bt, "bluetoothPlusTvSpeaker")),
         ("flex_connector", has("com.webos.service.wowplay.supportDolbyAtmosFlexConnect")),
         ("tv_speaker_wow_cast", wow && wow_with_tv),
-        ("tv_external_speaker", optical),
         ("tv_speaker_external_arc", arc && arc_with_tv),
         ("tv_speaker_headphone", headphones),
     ];
@@ -999,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn sound_output_menu_matches_g3_capabilities_and_hides_backend_aliases() {
+    fn sound_output_menu_matches_g3_quick_settings_order_and_hides_backend_aliases() {
         let codes = ["tv_speaker","tv_speakerbar","external_optical","external_arc","bt_soundbar",
             "wisa_speaker","mobile_phone","lineout","headphone","bt_audio","tv_external_speaker",
             "tv_speaker_headphone","tv_speaker_bluetooth","tv_speakerbar_headphone",
@@ -1017,8 +1019,8 @@ mod tests {
             "com.webos.service.wowplay.supportDolbyAtmosFlexConnect":false
         });
         let outputs = selectable_sound_outputs(&catalogue, &configs, false, false).unwrap();
-        assert_eq!(outputs, ["tv_speaker", "bt_soundbar", "wow_cast", "wisa_speaker", "mobile_phone",
-            "external_optical", "external_arc", "tv_speaker_bluetooth", "tv_external_speaker"]);
+        assert_eq!(outputs, ["tv_speaker", "wow_cast", "external_optical", "tv_external_speaker",
+            "external_arc", "bt_soundbar", "tv_speaker_bluetooth", "mobile_phone", "wisa_speaker"]);
         assert!(sound_output_payload(&outputs, "bt_audio").is_err());
         let connected = selectable_sound_outputs(&catalogue, &configs, true, true).unwrap();
         assert_eq!(connected.len(), 11);
