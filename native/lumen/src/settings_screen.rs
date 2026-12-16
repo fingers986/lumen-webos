@@ -1953,7 +1953,10 @@ impl SettingsScreen {
         let p = &d.p.tile;
         p.bind(0, c"u_icon", icon.tex);
         p.set1(c"u_tile_opacity", opacity);
-        p.set1(c"u_reflect", 0.0);
+        // Apps, Sources and Channels use Home's flat-tile lighting, both
+        // in the cached resting frame and throughout the focus animation.
+        // The light moves with focus; the tile itself stays flat.
+        p.set1(c"u_reflect", 1.0);
         p.set1(c"u_pointer_light", 0.0);
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", TILE_RADIUS * w / TILE_W);
