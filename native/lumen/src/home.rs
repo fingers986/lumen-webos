@@ -665,6 +665,52 @@ impl ReorderVisual {
     }
 }
 
+pub(crate) enum PanelScene {
+    Controls { submenu: bool },
+    Inputs,
+}
+
+#[derive(Default)]
+struct BackdropCapture {
+    copied: Tex,
+    softened: [Tex; 2],
+}
+
+impl BackdropCapture {
+    fn sample(&mut self, d: &Draw, rect: [f32; 4]) -> Option<GlassScene> {
+        let uv = d.gfx.capture_screen(&mut self.copied, rect)?;
+        let scene = (self.copied, uv);
+        Some(d.soften_panel_scene(scene, &mut self.softened).unwrap_or(scene))
+    }
+
+    fn clear(&mut self, d: &Draw) {
+        d.gfx.free(&mut self.copied);
+        for tex in &mut self.softened {
+            d.gfx.free(tex);
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.copied.bytes() + self.softened.iter().map(Tex::bytes).sum::<usize>()
+    }
+}
+
+fn glass_crop([x, y, w, h]: [f32; 4], bending: f32, magnify: f32) -> [f32; 4] {
+    // Leave room for the lens and filter, then bucket moving bounds to avoid
+    // reallocating a capture texture for every pixel of an animation.
+    let lens = 24.0 + bending.abs();
+    let pad_x = lens + w * 0.5 * magnify.abs();
+    let pad_y = lens + h * 0.5 * magnify.abs();
+    let down = |value: f32| (value / 32.0).floor() * 32.0;
+    let up = |value: f32| (value / 32.0).ceil() * 32.0;
+    let (left, top) = (down(x - pad_x), down(y - pad_y));
+    [left, top, up(x + w + pad_x) - left, up(y + h + pad_y) - top]
+}
+
+fn glass_crop_for(d: &Draw, rect: [f32; 4], bend: f32) -> [f32; 4] {
+    glass_crop(rect, d.bend() * bend * d.look.side_bend.max(1.0), d.magnify())
+}
+
 pub struct Home {
     tiles: Vec<Tile>,
     icon_backgrounds: HashMap<String, (Option<[f32; 3]>, Option<VerticalGradient>)>,
@@ -685,9 +731,10 @@ pub struct Home {
     moving: Option<String>,
     reorder_visual: Option<ReorderVisual>,
     menu: Menu,
-    menu_backdrop: Tex,
-    panel_grid_backdrop: Tex,
-    panel_grid_filter: [Tex; 2],
+    menu_backdrop: BackdropCapture,
+    folder_backdrop: BackdropCapture,
+    guide_backdrop: BackdropCapture,
+    panel_backdrop: BackdropCapture,
     folder: Option<(String, Vec<Tile>)>,
     folder_index: usize,
     folder_scroll: Anim,
@@ -1005,9 +1052,10 @@ impl Home {
             moving: None,
             reorder_visual: None,
             menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
-            menu_backdrop: Tex::default(),
-            panel_grid_backdrop: Tex::default(),
-            panel_grid_filter: [Tex::default(); 2],
+            menu_backdrop: BackdropCapture::default(),
+            folder_backdrop: BackdropCapture::default(),
+            guide_backdrop: BackdropCapture::default(),
+            panel_backdrop: BackdropCapture::default(),
             folder: None,
             folder_index: 0,
             folder_scroll: Anim::still(0.0),
@@ -1139,36 +1187,27 @@ impl Home {
         !self.dock && self.lab.is_none() && (self.viewport_lower() || self.drop.at(now) > 0.0)
     }
 
-    fn panel_scene_roles(&self, now: u32, controls: bool, submenu: bool) -> (bool, bool) {
-        if !controls || self.dock || self.lab.is_some() {
+    fn panel_scene_roles(&self, now: u32, panel: Option<PanelScene>) -> (bool, bool) {
+        if self.dock || self.lab.is_some() {
             return (false, false);
         }
-        (self.panel_shows_app_grid(now), submenu)
+        match panel {
+            Some(PanelScene::Controls { submenu }) => (self.panel_shows_app_grid(now), submenu),
+            Some(PanelScene::Inputs) => (true, false),
+            None => (false, false),
+        }
     }
 
-    pub(crate) fn panel_glass_scenes(&mut self, d: &Draw, now: u32, controls: bool, submenu: bool) -> (Option<GlassScene>, Option<GlassScene>) {
-        let (parent, list) = self.panel_scene_roles(now, controls, submenu);
+    pub(crate) fn panel_glass_scenes(&mut self, d: &Draw, now: u32, panel: Option<PanelScene>) -> (Option<GlassScene>, Option<GlassScene>) {
+        let (parent, list) = self.panel_scene_roles(now, panel);
         if !parent && !list {
-            self.release_panel_grid_scene(d);
+            self.panel_backdrop.clear(d);
             return (None, None);
         }
-        // The right half covers the control rows, their opening path and menu
-        // glass with room for lens distortion. Copy from the Home framebuffer
-        // before the panel draws itself. This does not reach other webOS apps.
-        let Some(uv) = d.gfx.capture_screen(&mut self.panel_grid_backdrop, [DESIGN_W * 0.5, 0.0, DESIGN_W * 0.5, DESIGN_H]) else {
-            return (None, None);
-        };
-        let scene = d.soften_panel_scene(self.panel_grid_backdrop, &mut self.panel_grid_filter).map(|filtered| (filtered, uv));
-        // On the upper Home, only the submenu opts into this source. Reuse
-        // one capture on the grid, where the parent already needs it too.
+        // The right half covers both panels, their opening path and Control
+        // Center's menu. Capture before either panel can draw over Home.
+        let scene = self.panel_backdrop.sample(d, [DESIGN_W * 0.5, 0.0, DESIGN_W * 0.5, DESIGN_H]);
         (scene.filter(|_| parent), scene.filter(|_| list))
-    }
-
-    fn release_panel_grid_scene(&mut self, d: &Draw) {
-        d.gfx.free(&mut self.panel_grid_backdrop);
-        for texture in &mut self.panel_grid_filter {
-            d.gfx.free(texture);
-        }
     }
 
     pub(crate) fn glass_home_veil_at(&self, now: u32) -> Option<(Tex, Tex, f32)> {
@@ -1190,8 +1229,8 @@ impl Home {
     }
 
     pub fn backdrop_bytes(&self) -> usize {
-        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes() + self.menu_backdrop.bytes() + self.panel_grid_backdrop.bytes()
-            + self.panel_grid_filter.iter().map(Tex::bytes).sum::<usize>()
+        self.sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes()
+            + self.menu_backdrop.bytes() + self.folder_backdrop.bytes() + self.guide_backdrop.bytes() + self.panel_backdrop.bytes()
     }
 
     pub fn look_changed(&mut self, d: &mut Draw) {
@@ -2443,8 +2482,10 @@ impl Home {
         self.tile_hover = TileHover::Navigation;
         self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.idle_print_scene);
-        d.gfx.free(&mut self.menu_backdrop);
-        self.release_panel_grid_scene(d);
+        self.menu_backdrop.clear(d);
+        self.folder_backdrop.clear(d);
+        self.guide_backdrop.clear(d);
+        self.panel_backdrop.clear(d);
         d.let_go(|key| !key.starts_with("icon:"));
     }
 
@@ -3006,24 +3047,26 @@ impl Home {
         }
     }
 
-    fn draw_menu(&mut self, d: &mut Draw, alpha: f32) {
+    fn draw_menu(&mut self, d: &mut Draw, alpha: f32, now: u32) {
         if self.zone != Zone::Menu || alpha <= 0.0 {
-            d.gfx.free(&mut self.menu_backdrop);
+            self.menu_backdrop.clear(d);
             return;
         }
         let items = self.current_menu();
         if items.is_empty() {
+            self.menu_backdrop.clear(d);
             return;
         }
         let (left, top) = menu_place(self.menu.anchor, items.len());
-        // Sample the composed Home, including its dimming and any open folder,
-        // once before any of the buttons are drawn. Pad for lens refraction.
-        let pad = 24.0 + 0.5 * d.bend().abs()
-            + (MENU_W * MENU_LIFT * 0.5) * d.magnify().abs();
-        let uv = d.gfx.capture_screen(&mut self.menu_backdrop, [
-            left - pad, top - pad, MENU_W + 2.0 * pad, items.len() as f32 * MENU_ITEM_STEP + 2.0 * pad,
-        ]);
-        for (i, item) in items.iter().enumerate() {
+        let (depth, bend) = (d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
+        let (extra_x, extra_y) = (MENU_W * (MENU_LIFT - 1.0), MENU_ITEM_H * (MENU_LIFT - 1.0));
+        let rect = [left - extra_x / 2.0, top - extra_y / 2.0, MENU_W + extra_x,
+            (items.len() - 1) as f32 * MENU_ITEM_STEP + MENU_ITEM_H + extra_y];
+        // Like the Control Center list, soften the visible scene before the
+        // first row draws, including a folder when the menu was opened there.
+        let scene = self.menu_backdrop.sample(d, glass_crop_for(d, rect, bend));
+        let (fade, veil) = (self.glass_wallpaper_fade_at(now), self.glass_home_veil_at(now));
+        d.with_home_glass(fade, veil, scene, true, |d| for (i, item) in items.iter().enumerate() {
             let focused = i == self.menu.index;
             let scale = if focused { MENU_LIFT } else { 1.0 };
             let (w, h) = (MENU_W * scale, MENU_ITEM_H * scale);
@@ -3032,11 +3075,7 @@ impl Home {
             let glass = Glass { x: cx - w / 2.0, y: cy - h / 2.0, w, h, radius: h / 2.0, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha };
             self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
                 rect: [glass.x, glass.y, glass.w, glass.h], radius: glass.radius, tilt: None, turn: 0.0 });
-            if let Some(uv) = uv {
-                d.glass_over(&glass, self.menu_backdrop, uv);
-            } else {
-                d.glass(&glass);
-            }
+            d.glass_bent(&glass, depth, bend);
             let glyph = match item {
                 MenuItem::Uninstall => TRASH,
                 MenuItem::Remove => MINUS,
@@ -3051,7 +3090,7 @@ impl Home {
             if let Some(text) = d.text(label, if warn { &MENU_WARN } else { &MENU_NAME }) {
                 text.draw_scaled(d, x + (34.0 + 14.0) * scale, cy + 8.0 * scale, scale, alpha);
             }
-        }
+        });
     }
 
     fn folder_tile_centre(&self, name: &str, now: u32) -> (f32, f32) {
@@ -3064,6 +3103,7 @@ impl Home {
         let open = self.zone == Zone::Folder || (self.zone == Zone::Menu && self.menu.from_folder);
         let Some((name, mut inside)) = self.folder.take() else {
             self.folder_motion = FolderMotion::shut();
+            self.folder_backdrop.clear(d);
             return;
         };
         if open != self.folder_motion.open {
@@ -3077,6 +3117,7 @@ impl Home {
         let m = &self.folder_motion;
         let shown = m.shown(now);
         if shown <= 0.002 {
+            self.folder_backdrop.clear(d);
             self.folder = Some((name, inside));
             return;
         }
@@ -3092,7 +3133,9 @@ impl Home {
         let (sx, sy) = (now_box.w / panel.w, now_box.h / panel.h);
         let map = |x: f32, y: f32| (now_box.cx + (x - panel.cx) * sx, now_box.cy + (y - panel.cy) * sy);
         let radius = (34.0 + 10.0 * shown.clamp(0.0, 1.0)).min(now_box.h / 2.0);
-        d.glass(&Glass { x: now_box.cx - now_box.w / 2.0, y: now_box.cy - now_box.h / 2.0, w: now_box.w, h: now_box.h, radius, blur: 1.0, sheen: 1.0, rim: 1.0, alpha });
+        let glass = Glass { x: now_box.cx - now_box.w / 2.0, y: now_box.cy - now_box.h / 2.0, w: now_box.w, h: now_box.h, radius, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
+        let scene = self.folder_backdrop.sample(d, glass_crop_for(d, [glass.x, glass.y, glass.w, glass.h], 1.0));
+        self.draw_local_glass(d, &glass, scene, now);
         let ink = m.ink(now);
         let ink_scale = (sx + sy) / 2.0;
         if let Some(title) = d.text(&name, &FOLDER_TITLE) {
@@ -3152,6 +3195,11 @@ impl Home {
             d.clip(None);
         }
         self.folder = Some((name, inside));
+    }
+
+    fn draw_local_glass(&self, d: &mut Draw, glass: &Glass, scene: Option<GlassScene>, now: u32) {
+        let (fade, veil) = (self.glass_wallpaper_fade_at(now), self.glass_home_veil_at(now));
+        d.with_home_glass(fade, veil, scene, false, |d| d.glass(glass));
     }
 
     fn dim(&self, d: &Draw, alpha: f32) {
@@ -3273,6 +3321,7 @@ impl Home {
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         }
         if idle >= 1.0 {
+            self.guide_backdrop.clear(d);
             self.draw_status(d, home_alpha, clock_alpha, asleep, idle);
             return self.draw_toast(d, now);
         }
@@ -3324,7 +3373,7 @@ impl Home {
             }
         }
         self.draw_folder(d, now);
-        self.draw_menu(d, panel_alpha);
+        self.draw_menu(d, panel_alpha, now);
         self.draw_toast(d, now);
     }
 
@@ -3407,13 +3456,12 @@ impl Home {
     }
 
     fn draw_live(&mut self, d: &mut Draw, now: u32) {
-        if self.live.is_empty() {
-            return;
-        }
         let top = self.live_top() + self.row_offset(self.row_count(), now);
-        if top - LIVE_TITLE_H > DESIGN_H {
+        if self.live.is_empty() || top - LIVE_TITLE_H > DESIGN_H {
+            self.guide_backdrop.clear(d);
             return;
         }
+        let mut guide_drawn = false;
         let lit = self.live_focused() || !self.engaged;
         if let Some(title) = d.text("Live TV", &ROW_TITLE) {
             title.draw(d, ROWS_EDGE, top - LIVE_TITLE_ABOVE, if lit { 1.0 } else { 0.72 });
@@ -3434,7 +3482,14 @@ impl Home {
                     rect: [x, y, w, h], radius: TILE_RADIUS * scale, tilt: None, turn: 0.0 });
             }
             if self.live[at].shown.id == GUIDE_TILE {
-                d.glass(&Glass { x, y, w, h, radius: TILE_RADIUS * scale, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha: 1.0 });
+                let glass = Glass { x, y, w, h, radius: TILE_RADIUS * scale, blur: f, sheen: 1.0 + 1.6 * f, rim: 1.0 + 0.6 * f, alpha: 1.0 };
+                guide_drawn = y < DESIGN_H && y + h > 0.0;
+                let scene = if guide_drawn {
+                    self.guide_backdrop.sample(d, glass_crop_for(d, [x, y, w, h], 1.0))
+                } else {
+                    None
+                };
+                self.draw_local_glass(d, &glass, scene, now);
                 let g = TILE_H * 0.58 * scale;
                 let icon = d.glyph(GUIDE_GLYPH, (TILE_H * 0.58) as i32, 1.6);
                 d.inked_picture(icon, x + w / 2.0 - g / 2.0, y + h / 2.0 - g / 2.0, g, g, [INK_ON_PHOTO[0], INK_ON_PHOTO[1], INK_ON_PHOTO[2], 1.0]);
@@ -3472,6 +3527,9 @@ impl Home {
             if f > 0.0 {
                 self.draw_live_info(d, &shown, left, top + TILE_H + LIVE_INFO_GAP, f);
             }
+        }
+        if !guide_drawn {
+            self.guide_backdrop.clear(d);
         }
     }
 
@@ -3902,16 +3960,35 @@ mod tests {
     #[test]
     fn opening_and_closing_a_submenu_never_switches_the_parent_glass_source() {
         let mut home = hover_home(false, 0);
-        assert_eq!(home.panel_scene_roles(0, true, false), (false, false));
-        assert_eq!(home.panel_scene_roles(0, true, true), (false, true));
-        assert_eq!(home.panel_scene_roles(0, true, false), (false, false));
-        assert_eq!(home.panel_scene_roles(0, false, true), (false, false));
+        let controls = |submenu| Some(PanelScene::Controls { submenu });
+        assert_eq!(home.panel_scene_roles(0, controls(false)), (false, false));
+        assert_eq!(home.panel_scene_roles(0, controls(true)), (false, true));
+        assert_eq!(home.panel_scene_roles(0, controls(false)), (false, false));
+        assert_eq!(home.panel_scene_roles(0, None), (false, false));
         home.drop.set(1.0);
-        assert_eq!(home.panel_scene_roles(0, true, false), (true, false));
-        assert_eq!(home.panel_scene_roles(0, true, true), (true, true));
-        assert_eq!(home.panel_scene_roles(0, true, false), (true, false));
+        assert_eq!(home.panel_scene_roles(0, controls(false)), (true, false));
+        assert_eq!(home.panel_scene_roles(0, controls(true)), (true, true));
+        assert_eq!(home.panel_scene_roles(0, controls(false)), (true, false));
         home.dock = true;
-        assert_eq!(home.panel_scene_roles(0, true, true), (false, false));
+        assert_eq!(home.panel_scene_roles(0, controls(true)), (false, false));
+    }
+
+    #[test]
+    fn inputs_always_sample_the_visible_home_but_never_the_standalone_dock() {
+        let mut home = hover_home(false, 0);
+        assert_eq!(home.panel_scene_roles(0, Some(PanelScene::Inputs)), (true, false));
+        home.drop.set(1.0);
+        assert_eq!(home.panel_scene_roles(0, Some(PanelScene::Inputs)), (true, false));
+        home.dock = true;
+        assert_eq!(home.panel_scene_roles(0, Some(PanelScene::Inputs)), (false, false));
+    }
+
+    #[test]
+    fn local_glass_crop_includes_the_lens_margins_on_both_axes() {
+        let (x, y, w, h) = (1200.0, 810.0, 400.0, 72.0);
+        let [left, top, width, height] = glass_crop([x, y, w, h], 50.0, 0.1);
+        assert!(left <= x - 94.0 && left + width >= x + w + 94.0);
+        assert!(top <= y - 77.6 && top + height >= y + h + 77.6);
     }
 
     #[test]

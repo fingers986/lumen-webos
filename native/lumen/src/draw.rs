@@ -168,14 +168,14 @@ fn rgba_of(loaded: *mut SDL_Surface) -> Option<Decoded> {
     }
 }
 
-fn panel_blur_steps(liquid: bool, liquid_blur: f32, w: i32, h: i32) -> (f32, f32) {
+fn panel_blur_steps(liquid: bool, liquid_blur: f32, w: i32, h: i32, uv: [f32; 4]) -> (f32, f32) {
     if liquid {
         // Match the Liquid wallpaper kernel's reach in half-resolution pixels.
         (liquid_blur / w as f32, liquid_blur / h as f32)
     } else {
         // The ordinary glass keeps its existing, stronger screen-space blur.
         const STEP_PX: f32 = 3.5;
-        (STEP_PX / (DESIGN_W * 0.5), STEP_PX / DESIGN_H)
+        (STEP_PX * uv[0].abs() / DESIGN_W, STEP_PX * uv[1].abs() / DESIGN_H)
     }
 }
 
@@ -606,14 +606,14 @@ impl Draw {
         self.gfx.quad(&self.p.blur, 0.0, 0.0, DESIGN_W, DESIGN_H);
     }
 
-    pub(crate) fn soften_panel_scene(&self, scene: Tex, filter: &mut [Tex; 2]) -> Option<Tex> {
+    pub(crate) fn soften_panel_scene(&self, (scene, uv): GlassScene, filter: &mut [Tex; 2]) -> Option<GlassScene> {
         if scene.tex == 0 {
             return None;
         }
         let (w, h) = ((scene.w / 2).max(1), (scene.h / 2).max(1));
-        let (x_step, y_step) = panel_blur_steps(self.liquid, self.look.liquid_blur, w, h);
+        let (x_step, y_step) = panel_blur_steps(self.liquid, self.look.liquid_blur, w, h, uv);
         if x_step == 0.0 && y_step == 0.0 {
-            return Some(scene);
+            return Some((scene, uv));
         }
         for target in filter.iter_mut() {
             if target.tex == 0 || (target.w, target.h) != (w, h) {
@@ -624,14 +624,13 @@ impl Draw {
                 return None;
             }
         }
-        // The source is half the screen wide and full height. Both
-        // passes preserve its UV orientation and leave the main target intact.
+        // Both passes preserve the crop's UV mapping and leave the main target intact.
         unsafe { glDisable(GL_BLEND) };
         self.draw_blur_pass(scene, &filter[0], (x_step, 0.0), 1.0);
         self.draw_blur_pass(filter[0], &filter[1], (0.0, y_step), 1.0);
         self.gfx.into_screen();
         unsafe { glEnable(GL_BLEND) };
-        Some(filter[1])
+        Some((filter[1], uv))
     }
 
     pub fn blurred(&self, from: Tex, halvings: i32, passes: i32, reach: f32, mul: f32) -> Tex {
@@ -703,14 +702,23 @@ mod panel_blur_tests {
     fn captured_liquid_glass_uses_the_wallpaper_blur_setting_instead_of_frosted_blur() {
         let look = Look::defaults();
         let (w, h) = (480, 540);
-        let liquid = panel_blur_steps(true, look.liquid_blur, w, h);
-        let ordinary = panel_blur_steps(false, look.liquid_blur, w, h);
+        let right_half = [2.0, -1.0, -1.0, 1.0];
+        let liquid = panel_blur_steps(true, look.liquid_blur, w, h, right_half);
+        let ordinary = panel_blur_steps(false, look.liquid_blur, w, h, right_half);
         // A right-half capture samples at the same pixel spacing as the full
         // wallpaper's half-resolution texture.
         assert_eq!(liquid, (0.1 / w as f32, 0.1 / h as f32));
         assert!(liquid.0 < ordinary.0 / 10.0 && liquid.1 < ordinary.1 / 10.0);
         assert_eq!(ordinary, (3.5 / (DESIGN_W * 0.5), 3.5 / DESIGN_H));
-        assert_eq!(panel_blur_steps(true, 0.0, w, h), (0.0, 0.0));
-        assert_eq!(panel_blur_steps(false, 0.0, w, h), ordinary);
+        assert_eq!(panel_blur_steps(true, 0.0, w, h, right_half), (0.0, 0.0));
+        assert_eq!(panel_blur_steps(false, 0.0, w, h, right_half), ordinary);
+    }
+
+    #[test]
+    fn ordinary_scene_blur_keeps_the_same_design_space_reach_across_crops() {
+        let uv = [4.0, -3.0, -0.5, 1.5];
+        let (x, y) = panel_blur_steps(false, 0.1, 240, 180, uv);
+        assert_eq!(x * DESIGN_W / uv[0].abs(), 3.5);
+        assert_eq!(y * DESIGN_H / uv[1].abs(), 3.5);
     }
 }
