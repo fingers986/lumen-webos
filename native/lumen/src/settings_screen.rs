@@ -1,4 +1,4 @@
-use crate::anim::{Anim, ButtonPress, EASE_OUT, EASE_SCROLL};
+use crate::anim::{tile_reorder_angle, Anim, ButtonPress, TileTap, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
 use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Style};
 use crate::ffi::*;
@@ -62,8 +62,8 @@ const GRID_PAD: f32 = 16.0;
 const GRID_GAP: f32 = 40.0;
 const GRID_STEP: f32 = TILE_H + 22.0 + 18.0 * 2.4 + GRID_GAP;
 const LIFT: f32 = 1.14;
-const LIFTED: f32 = 1.2;
-const MOVING_RISE: f32 = 6.0;
+const GRID_MOVE_MS: f32 = 260.0;
+const GRID_SWAY_STOP_MS: u32 = 190;
 const LIFT_ROOM: f32 = 22.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_LIFT: [f32; 3] = [26.0, 40.0, 0.46];
@@ -175,6 +175,26 @@ enum Zone {
 struct Held {
     index: usize,
     original: Vec<String>,
+    key: String,
+    since: u32,
+}
+
+struct Unwobble {
+    key: String,
+    since: u32,
+    angle: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TilePressTarget {
+    Grid(Tab, u64),
+    Wallpaper(u64),
+}
+
+fn tile_key(id: &str) -> u64 {
+    let mut hash = DefaultHasher::new();
+    id.hash(&mut hash);
+    hash.finish()
 }
 
 #[derive(Clone)]
@@ -384,6 +404,9 @@ pub struct SettingsScreen {
     scroll: Anim,
     lifts: Vec<Lift>,
     grid_scroll: Anim,
+    grid_moves: HashMap<String, [Anim; 2]>,
+    grid_unwobble: Option<Unwobble>,
+    tile_tap: TileTap<TilePressTarget>,
     pill_x: Anim,
     pill_w: Anim,
     pill_alpha: Anim,
@@ -401,17 +424,21 @@ fn scaled_tile_box((x, y): (f32, f32), (width, height): (f32, f32), scale: f32) 
     (x + width / 2.0 - w / 2.0, y + height / 2.0 - h / 2.0, w, h)
 }
 
-fn grid_tile_box(x: f32, y: f32, focus: f32, moving: bool) -> (f32, f32, f32, f32) {
-    let (scale, rise) = if moving { (LIFTED, MOVING_RISE) } else { (1.0 + (LIFT - 1.0) * focus, 0.0) };
-    scaled_tile_box((x, y - rise), (TILE_W, TILE_H), scale)
+fn grid_cell_origin(i: usize) -> (f32, f32) {
+    (GRID_LEFT + (i % GRID_COLUMNS) as f32 * (TILE_W + TILE_GAP),
+        CONTENT_TOP + GRID_PAD + (i / GRID_COLUMNS) as f32 * GRID_STEP)
+}
+
+fn grid_tile_box(x: f32, y: f32, focus: f32, press: f32) -> (f32, f32, f32, f32) {
+    scaled_tile_box((x, y), (TILE_W, TILE_H), (1.0 + (LIFT - 1.0) * focus) * press)
 }
 
 fn grid_tile_opacity(focus: f32, checked: bool, reordering: bool) -> f32 {
     if checked || reordering { 1.0 } else { 0.75 + 0.25 * focus.clamp(0.0, 1.0) }
 }
 
-fn wallpaper_tile_box(x: f32, y: f32, focus: f32) -> (f32, f32, f32, f32) {
-    scaled_tile_box((x, y), (WP_THUMB_W, WP_THUMB_H), 1.0 + 0.1 * focus)
+fn wallpaper_tile_box(x: f32, y: f32, focus: f32, press: f32) -> (f32, f32, f32, f32) {
+    scaled_tile_box((x, y), (WP_THUMB_W, WP_THUMB_H), (1.0 + 0.1 * focus) * press)
 }
 
 fn baseline(top: f32, line: f32, px: f32) -> f32 {
@@ -640,6 +667,9 @@ impl SettingsScreen {
             scroll: Anim::still(0.0),
             lifts: vec![Lift { index: 0, anim: Anim::still(1.0) }],
             grid_scroll: Anim::still(0.0),
+            grid_moves: HashMap::new(),
+            grid_unwobble: None,
+            tile_tap: TileTap::new(),
             pill_x: Anim::still(-1.0),
             pill_w: Anim::still(0.0),
             pill_alpha: Anim::still(0.22),
@@ -706,6 +736,61 @@ impl SettingsScreen {
             NATIVE_DIR.to_string()
         } else {
             self.app_dir.clone()
+        }
+    }
+
+    fn tap_tile(&mut self, target: TilePressTarget, now: u32) {
+        if !self.reduce_motion { self.tile_tap.trigger(target, now); }
+    }
+
+    fn tile_press_scale(&self, target: TilePressTarget, now: u32) -> f32 {
+        if self.reduce_motion { 1.0 } else { self.tile_tap.scale_for(target, now) }
+    }
+
+    fn grid_tile_pos(&self, i: usize, key: &str, now: u32) -> (f32, f32) {
+        let slide = self.grid_moves.get(key).filter(|_| !self.reduce_motion);
+        let [dx, dy] = slide.map_or([0.0, 0.0], |a| a.map(|a| a.at(now)));
+        let (x, y) = grid_cell_origin(i);
+        (x + dx, y + dy - self.grid_scroll.at(now))
+    }
+
+    fn unwind_grid_hold(&mut self, held: &Held, now: u32) {
+        self.grid_unwobble = (!self.reduce_motion).then(|| Unwobble {
+            key: held.key.clone(), since: now, angle: tile_reorder_angle(now.wrapping_sub(held.since)),
+        });
+    }
+
+    fn grid_tile_turn(&self, key: &str, now: u32) -> f32 {
+        if self.reduce_motion { return 0.0; }
+        if let Some(held) = self.held.as_ref().filter(|h| h.key == key) {
+            return tile_reorder_angle(now.wrapping_sub(held.since));
+        }
+        self.grid_unwobble.as_ref().filter(|h| h.key == key).map_or(0.0, |h| {
+            let t = (now.wrapping_sub(h.since) as f32 / GRID_SWAY_STOP_MS as f32).clamp(0.0, 1.0);
+            h.angle * (1.0 - t).powi(3)
+        })
+    }
+
+    fn animate_grid_order(&mut self, tab: Tab, before: &[String], now: u32) {
+        let (after, _) = self.grid_list(tab);
+        let positions: HashMap<&str, usize> = after.iter().enumerate().map(|(i, item)| (item.key.as_str(), i)).collect();
+        let old_lifts = std::mem::take(&mut self.lifts);
+        self.lifts = old_lifts.into_iter().filter_map(|mut lift| {
+            lift.index = *positions.get(before.get(lift.index)?.as_str())?;
+            Some(lift)
+        }).collect();
+        let old_moves = std::mem::take(&mut self.grid_moves);
+        if self.reduce_motion { return; }
+        for (from, key) in before.iter().enumerate() {
+            let Some(&to) = positions.get(key.as_str()) else { continue };
+            let (x0, y0) = grid_cell_origin(from);
+            let (x1, y1) = grid_cell_origin(to);
+            let [dx, dy] = old_moves.get(key).map_or([0.0, 0.0], |a| a.map(|a| a.at(now)));
+            let (dx, dy) = (x0 + dx - x1, y0 + dy - y1);
+            if dx == 0.0 && dy == 0.0 { continue; }
+            let mut move_xy = [Anim::still(dx), Anim::still(dy)];
+            for a in &mut move_xy { a.go(0.0, GRID_MOVE_MS, &EASE_SCROLL, now); }
+            self.grid_moves.insert(key.clone(), move_xy);
         }
     }
 
@@ -1006,6 +1091,9 @@ impl SettingsScreen {
 
     fn entered(&mut self, next: Page, direction: f32, now: u32) {
         let page = self.page();
+        self.tile_tap.clear();
+        self.grid_moves.clear();
+        self.grid_unwobble = None;
         let travelling_list = list_transition(page, next);
         if !travelling_list {
             self.description = None;
@@ -1258,7 +1346,7 @@ impl SettingsScreen {
         }
     }
 
-    fn move_held(&mut self, tab: Tab, to: isize) -> Outcome {
+    fn move_held(&mut self, tab: Tab, to: isize, now: u32) -> Outcome {
         let Some(held) = &self.held else { return Outcome::Stay };
         let (_, shown) = self.tab_items(tab);
         if shown.is_empty() {
@@ -1283,12 +1371,15 @@ impl SettingsScreen {
                 if keys.contains(&id) { next.next().unwrap_or(id) } else { id }
             }).collect()
         } else { moved };
-        self.changed(vec![(Self::order_key(tab).into(), json!(order))])
+        let outcome = self.changed(vec![(Self::order_key(tab).into(), json!(order))]);
+        self.animate_grid_order(tab, &keys, now);
+        outcome
     }
 
-    fn activate_grid(&mut self, tab: Tab) -> Outcome {
+    fn activate_grid(&mut self, tab: Tab, now: u32) -> Outcome {
         let (items, shown) = self.grid_list(tab);
         let Some(item) = items.get(self.grid_index) else { return Outcome::Stay };
+        self.tap_tile(TilePressTarget::Grid(tab, tile_key(&item.key)), now);
         if !self.reordering {
             let ids: Vec<String> = match tab {
                 Tab::Apps => self.strings("appIds").unwrap_or_default(),
@@ -1297,15 +1388,17 @@ impl SettingsScreen {
             };
             return self.changed(vec![(Self::order_key(tab).into(), json!(opts::toggled(&ids, &item.key)))]);
         }
-        if self.held.take().is_some() {
+        if let Some(held) = self.held.take() {
+            self.unwind_grid_hold(&held, now);
             return Outcome::Stay;
         }
+        self.grid_unwobble = None;
         let original = if tab == Tab::Apps {
             self.strings("appIds").unwrap_or_default()
         } else {
             shown.iter().map(|i| i.key.clone()).collect()
         };
-        self.held = Some(Held { index: self.grid_index, original });
+        self.held = Some(Held { index: self.grid_index, original, key: item.key.clone(), since: now });
         Outcome::Stay
     }
 
@@ -1349,10 +1442,11 @@ impl SettingsScreen {
     }
 
     pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<PointerTarget> {
-        if self.held.is_some() {
-            return None;
+        let hit = self.pointer_hits.at(x, y)?;
+        if let Some(held) = self.held.as_ref() {
+            return (hit == PointerTarget::Grid(held.index)).then_some(hit);
         }
-        self.pointer_hits.at(x, y)
+        Some(hit)
     }
 
     pub fn point(&mut self, x: f32, y: f32, now: u32) -> bool {
@@ -1396,8 +1490,9 @@ impl SettingsScreen {
     }
 
     fn accepts_key(&self, key: Key, source: KeySource) -> bool {
-        // Pointer clicks cannot move a picked-up tile; only D-pad navigation can.
-        self.held.is_none() || source == KeySource::Dpad || !(key.is_direction() || key == Key::Ok)
+        // Only the picked tile is a valid pointer hit while reordering:
+        // clicking it drops it, but pointer navigation cannot move it.
+        self.held.is_none() || source == KeySource::Dpad || !key.is_direction()
     }
 
     pub fn key(&mut self, d: &Draw, key: Key, source: KeySource, now: u32) -> Outcome {
@@ -1424,8 +1519,12 @@ impl SettingsScreen {
         let page = self.page();
         if key == Key::Back {
             if let (Some(held), Page::Grid(tab)) = (self.held.take(), page) {
-                self.grid_index = held.index;
-                return self.changed(vec![(Self::order_key(tab).into(), json!(held.original))]);
+                let before: Vec<_> = self.grid_list(tab).0.into_iter().map(|item| item.key).collect();
+                self.unwind_grid_hold(&held, now);
+                let outcome = self.changed(vec![(Self::order_key(tab).into(), json!(held.original))]);
+                self.grid_index = self.grid_list(tab).0.iter().position(|item| item.key == held.key).unwrap_or(held.index);
+                self.animate_grid_order(tab, &before, now);
+                return outcome;
             }
             if let (true, Page::Grid(tab)) = (self.reordering, page) {
                 self.set_mode(tab, false);
@@ -1491,11 +1590,11 @@ impl SettingsScreen {
                 self.button_lift.go(1.0, self.ms(160.0), &EASE_OUT, now);
                 return Outcome::Stay;
             }
-            return self.activate_grid(tab);
+            return self.activate_grid(tab, now);
         }
         if let Some(held) = self.held.as_ref() {
             let to = crate::home::moved(held.index, key, count, cols, cols);
-            return self.move_held(tab, to as isize);
+            return self.move_held(tab, to as isize, now);
         }
         if self.zone == Zone::Button {
             if key == Key::Down && count > 0 {
@@ -1556,7 +1655,11 @@ impl SettingsScreen {
             Key::Ok => {
                 if let Some(entry) = list.get(i) {
                     let key = entry.key.clone();
-                    return self.pick_wallpaper(&key);
+                    let outcome = self.pick_wallpaper(&key);
+                    if matches!(outcome, Outcome::Setting(..) | Outcome::Settings(..)) {
+                        self.tap_tile(TilePressTarget::Wallpaper(tile_key(&key)), now);
+                    }
+                    return outcome;
                 }
             }
             Key::Up if i < WP_COLUMNS => {
@@ -1665,6 +1768,9 @@ impl SettingsScreen {
         let anims = [&self.enter, &self.scroll, &self.grid_scroll, &self.pill_x, &self.pill_w, &self.pill_alpha, &self.button_lift];
         anims.iter().any(|a| a.busy(now))
             || self.press_active(now)
+            || (!self.reduce_motion && (self.tile_tap.active(now) || self.held.is_some()
+                || self.grid_unwobble.as_ref().is_some_and(|h| now.wrapping_sub(h.since) < GRID_SWAY_STOP_MS)
+                || self.grid_moves.values().any(|v| v.iter().any(|a| a.busy(now)))))
             || self.description.as_ref().is_some_and(|fade| fade.progress.busy(now))
             || self.lifts.iter().any(|l| l.anim.busy(now))
             || (self.page() == Page::Wallpaper && self.wp_shown != self.wp_cat)
@@ -1824,7 +1930,7 @@ impl SettingsScreen {
             self.settle_grid(now, true);
         }
         let prepared = match self.page() {
-            Page::Grid(tab) => Some(self.prepare_tiles(d, tab)),
+            Page::Grid(tab) => Some(self.prepare_tiles(d, tab, now)),
             _ => None,
         };
         d.gfx.into_screen();
@@ -2179,12 +2285,12 @@ impl SettingsScreen {
         p.set4(c"u_tilt", 0.0, 0.0, 0.0, 0.0);
     }
 
-    fn prepare_tiles(&mut self, d: &mut Draw, tab: Tab) -> Vec<Option<(Tex, Tex, Option<[f32; 3]>)>> {
+    fn prepare_tiles(&mut self, d: &mut Draw, tab: Tab, now: u32) -> Vec<Option<(Tex, Tex, Option<[f32; 3]>)>> {
         let (items, shown) = self.grid_list(tab);
-        let offset = self.grid_scroll.to_value();
+        self.grid_moves.retain(|_, slide| slide.iter().any(|a| a.busy(now)));
         let mut out = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
-            let y = CONTENT_TOP + GRID_PAD + (i / GRID_COLUMNS) as f32 * GRID_STEP - offset;
+            let (_, y) = self.grid_tile_pos(i, &item.key, now);
             let near = y + TILE_H + 300.0 >= CONTENT_TOP && y - 300.0 <= CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD;
             if !near && (i as isize - self.grid_index as isize).unsigned_abs() > GRID_COLUMNS * 4 {
                 out.push(None);
@@ -2243,33 +2349,31 @@ impl SettingsScreen {
         for i in order {
             let Some(Some((resting, icon, bg))) = pictures.get(i).copied() else { continue };
             let item = &items[i];
-            let (col, row) = (i % GRID_COLUMNS, i / GRID_COLUMNS);
-            let x = GRID_LEFT + col as f32 * (TILE_W + TILE_GAP) + dx;
-            let y = CONTENT_TOP + GRID_PAD + row as f32 * GRID_STEP - offset;
+            let (x, y) = self.grid_tile_pos(i, &item.key, now);
+            let x = x + dx;
             if y + TILE_H + 80.0 < CONTENT_TOP || y - 80.0 > CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD {
                 continue;
             }
             let checked = !self.reordering && shown.iter().any(|s| s.key == item.key);
             let f = self.lift_of(i, now);
             let tile_alpha = alpha * grid_tile_opacity(f, checked, self.reordering);
-            let is_lifted = lifted == Some(i);
-            let (bx, by, w, h) = grid_tile_box(x, y, f, is_lifted);
+            let picked = lifted == Some(i);
+            let f = if picked { 1.0 } else { f };
+            let scale = self.tile_press_scale(TilePressTarget::Grid(tab, tile_key(&item.key)), now);
+            let turn = self.grid_tile_turn(&item.key, now);
+            let (bx, by, w, h) = grid_tile_box(x, y, f, scale);
             if alpha > 0.05 {
                 self.pointer_hits.add(PointerTarget::Grid(i), [bx, by, w, h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
             }
-            if f <= 0.0 && !is_lifted {
+            if f <= 0.0 && turn == 0.0 && scale == 1.0 {
                 d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN, tile_alpha);
             } else {
-                if is_lifted {
-                    let ring = Self::shape(d, "set:ring", TILE_W * LIFTED + 10.0, TILE_H * LIFTED + 10.0, TILE_RADIUS * LIFTED + 5.0, SHAPE_MARGIN, ShapeLook { fill: [0.933, 0.933, 0.933, 1.0], rim: 0.0, shadow: Some((18.0, 40.0, 0.7)) });
-                    d.picture(ring, bx - 5.0 - SHAPE_MARGIN, by - 5.0 - SHAPE_MARGIN, w + 10.0 + 2.0 * SHAPE_MARGIN, h + 10.0 + 2.0 * SHAPE_MARGIN, alpha);
-                }
-                let lift = if is_lifted { 1.0 } else { f };
-                let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_LIFT[k] - SHADOW_REST[k]) * lift);
+                let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_LIFT[k] - SHADOW_REST[k]) * f);
                 let margin = shadow[0] + shadow[1] + 4.0;
-                // Apply the same opacity to the animated and cached paths.
-                Self::tile_uniforms(d, icon, bg, (bx, by, w, h), shadow, lift, matches!(item.look, Look::Channel(..)), tile_alpha);
+                Self::tile_uniforms(d, icon, bg, (bx, by, w, h), shadow, f, matches!(item.look, Look::Channel(..)), tile_alpha);
+                d.p.tile.set1(c"u_turn", turn);
                 d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
+                d.p.tile.set1(c"u_turn", 0.0);
             }
             if checked {
                 let badge = Self::shape(d, "set:badge", 34.0, 34.0, 17.0, 0.0, ShapeLook { fill: [0.933, 0.933, 0.933, 1.0], rim: 0.0, shadow: None });
@@ -2388,8 +2492,9 @@ impl SettingsScreen {
                 continue;
             }
             let f = self.lift_of(i, now);
-            let scale = 1.0 + 0.1 * f;
-            let (tx, ty, w, h) = wallpaper_tile_box(x, y, f);
+            let press = self.tile_press_scale(TilePressTarget::Wallpaper(tile_key(&entry.key)), now);
+            let scale = (1.0 + 0.1 * f) * press;
+            let (tx, ty, w, h) = wallpaper_tile_box(x, y, f, press);
             if alpha > 0.05 {
                 self.pointer_hits.add(PointerTarget::Wallpaper(i), [tx, ty, w, h], Some([top - 20.0, top + WP_VIEW_H]));
             }
@@ -2500,7 +2605,7 @@ mod tests {
     }
 
     #[test]
-    fn reorder_button_and_wallpaper_tabs_press_but_their_tiles_do_not() {
+    fn reorder_and_category_buttons_have_independent_press_feedback() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
         screen.push(Page::Grid(Tab::Sources), 0, 1);
         screen.react(Key::Ok, 240);
@@ -2769,7 +2874,7 @@ mod tests {
             let old = screen.lift_of(0, 360);
             let new = screen.lift_of(1, 360);
             assert!(old > 0.0 && old < 1.0 && new > 0.0 && new < 1.0);
-            assert!(grid_tile_box(0.0, 0.0, old, false).2 > TILE_W);
+            assert!(grid_tile_box(0.0, 0.0, old, 1.0).2 > TILE_W);
             assert!(grid_tile_opacity(old, false, false) < 1.0);
             assert!(grid_tile_opacity(old, false, false) > 0.75);
             assert_eq!(grid_tile_opacity(screen.lift_of(0, 470), false, false), 0.75);
@@ -2785,6 +2890,71 @@ mod tests {
     }
 
     #[test]
+    fn confirming_grid_tiles_presses_only_the_chosen_tile_with_either_input() {
+        let apps: Vec<App> = ["a", "b"].into_iter().map(|id| App {
+            id: id.into(), title: id.into(), icon: Icon::Missing, color: None,
+        }).collect();
+        for tab in [Tab::Apps, Tab::Sources, Tab::Channels] {
+            let mut screen = SettingsScreen::new(json!({"appIds": [], "sourceIds": [], "liveChannels": []}), apps.clone(), 0);
+            screen.live.lock().unwrap().inputs = Some(["a", "b"].into_iter().map(|id| tv::Input {
+                app_id: id.into(), label: id.into(), icon: "tv.png".into(),
+            }).collect());
+            screen.channels = ["a", "b"].into_iter().map(|id| ChannelTile {
+                id: id.into(), number: "1".into(), name: id.into(), logo: None,
+            }).collect();
+            screen.push(Page::Grid(tab), 0, 0);
+            for (i, input) in [KeySource::Dpad, KeySource::Animated].into_iter().enumerate() {
+                let now = 500 + i as u32 * 500;
+                let key = screen.grid_list(tab).0[screen.grid_index].key.clone();
+                assert!(matches!(screen.react_from(Key::Ok, input, now), Outcome::Setting(..)));
+                let target = TilePressTarget::Grid(tab, tile_key(&key));
+                assert!(screen.tile_press_scale(target, now + 42) < 1.0);
+                assert_eq!(screen.tile_press_scale(target, now + 450), 1.0);
+                assert_eq!(screen.tile_press_scale(TilePressTarget::Grid(tab, tile_key("other")), now), 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn wallpaper_confirmation_bounces_on_select_and_deselect_not_on_setup_toast() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.push(Page::Wallpaper, 0, 0);
+        screen.zone = Zone::Content;
+        let key = screen.wp_list(0)[0].key.clone();
+        let target = TilePressTarget::Wallpaper(tile_key(&key));
+        for (i, input) in [KeySource::Dpad, KeySource::Animated].into_iter().enumerate() {
+            let now = 500 + i as u32 * 500;
+            assert!(matches!(screen.react_from(Key::Ok, input, now), Outcome::Setting(..)));
+            assert!(screen.tile_press_scale(target, now + 42) < 1.0);
+        }
+        assert_eq!(screen.tile_press_scale(TilePressTarget::Wallpaper(tile_key("immich:setup")), 1500), 1.0);
+    }
+
+    #[test]
+    fn settings_reorder_keeps_a_displaced_tile_continuous_across_rows_and_back() {
+        let ids = ["a","b","c","d","e","f","g","h","i","j","k","l"];
+        let apps = ids.into_iter().map(|id| App {
+            id: id.into(), title: id.into(), icon: Icon::Missing, color: None,
+        }).collect();
+        let mut screen = SettingsScreen::new(json!({"appIds": ids}), apps, 0);
+        screen.push(Page::Grid(Tab::Apps), 0, 0);
+        screen.set_mode(Tab::Apps, true);
+        screen.grid_index = 10;
+        screen.activate_grid(Tab::Apps, 100);
+        screen.move_held(Tab::Apps, 1, 200);
+        assert_eq!(screen.grid_tile_pos(6, "f", 200), grid_cell_origin(5));
+        let between = screen.grid_tile_pos(6, "f", 260);
+        assert_ne!(between, grid_cell_origin(5));
+        assert_ne!(between, grid_cell_origin(6));
+        assert_eq!(screen.grid_tile_pos(11, "l", 260), grid_cell_origin(11));
+        screen.react(Key::Back, 260);
+        let reverse = screen.grid_tile_pos(5, "f", 260);
+        assert!((reverse.0 - between.0).abs() < 0.002 && (reverse.1 - between.1).abs() < 0.002);
+        assert_eq!(screen.grid_tile_pos(5, "f", 800), grid_cell_origin(5));
+        assert_eq!(screen.grid_index, 10);
+    }
+
+    #[test]
     fn settings_app_reorder_and_cancel_keep_the_home_folder_slot() {
         let apps = ["a", "b"].into_iter().map(|id| App {
             id: id.into(), title: id.into(), icon: Icon::Missing, color: None,
@@ -2793,8 +2963,8 @@ mod tests {
         screen.push(Page::Grid(Tab::Apps), 0, 0);
         screen.set_mode(Tab::Apps, true);
         screen.grid_index = 0;
-        assert_eq!(screen.activate_grid(Tab::Apps), Outcome::Stay);
-        assert_eq!(screen.move_held(Tab::Apps, 1), Outcome::Setting("appIds".into(), json!(["b","folder:Tools","a"])));
+        assert_eq!(screen.activate_grid(Tab::Apps, 0), Outcome::Stay);
+        assert_eq!(screen.move_held(Tab::Apps, 50, 25), Outcome::Setting("appIds".into(), json!(["b","folder:Tools","a"])));
         assert_eq!(screen.react(Key::Back, 100), Outcome::Setting("appIds".into(), json!(["a","folder:Tools","b"])));
     }
 
@@ -2814,7 +2984,7 @@ mod tests {
     }
 
     #[test]
-    fn picked_up_tile_blocks_cursor_and_wheel_but_not_remote_controls() {
+    fn picked_up_tile_accepts_cursor_drop_but_not_cursor_retargeting() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
         screen.pointer_hits.add(PointerTarget::Grid(0), [0.0, 0.0, 80.0, 80.0], None);
         screen.pointer_hits.add(PointerTarget::Grid(1), [100.0, 0.0, 80.0, 80.0], None);
@@ -2823,12 +2993,14 @@ mod tests {
         assert!(screen.accepts_key(Key::Ok, KeySource::Animated));
         assert!(screen.accepts_key(Key::Down, KeySource::Animated));
 
-        screen.held = Some(Held { index: 0, original: vec!["test".into()] });
-        assert!(screen.pointer_hit(20.0, 20.0).is_none());
+        screen.held = Some(Held { index: 0, original: vec!["test".into()], key: "test".into(), since: 0 });
+        assert_eq!(screen.pointer_hit(20.0, 20.0), Some(PointerTarget::Grid(0)));
         assert!(screen.pointer_hit(120.0, 20.0).is_none());
         assert!(!screen.point(120.0, 20.0, 0));
         assert_eq!(screen.grid_index, 0);
-        for key in [Key::Up, Key::Down, Key::Left, Key::Right, Key::Ok] {
+        assert!(screen.accepts_key(Key::Ok, KeySource::Animated));
+        assert!(screen.accepts_key(Key::Ok, KeySource::Dpad));
+        for key in [Key::Up, Key::Down, Key::Left, Key::Right] {
             assert!(!screen.accepts_key(key, KeySource::Animated));
             assert!(screen.accepts_key(key, KeySource::Dpad));
         }
@@ -2873,7 +3045,7 @@ mod tests {
         assert_eq!(screen.zone, Zone::Content);
         assert!(screen.wheel(-1, 2));
         assert_eq!(screen.grid_scroll.to_value(), 0.0);
-        screen.held = Some(Held { index: 1, original: Vec::new() });
+        screen.held = Some(Held { index: 1, original: Vec::new(), key: "test".into(), since: 0 });
         assert!(!screen.wheel(1, 3));
         assert_eq!(screen.held.as_ref().unwrap().index, 1);
     }
@@ -2899,7 +3071,7 @@ mod tests {
         let title_end = WP_GRID_TOP + 2.0 * WP_ROW_STEP + WP_ROW_END;
         assert!(header_bottom < actual_clip_top);
         assert!(title_end < actual_clip_bottom && actual_clip_bottom < DESIGN_H);
-        let (_, fourth_top, _, _) = wallpaper_tile_box(0.0, WP_GRID_TOP + 3.0 * WP_ROW_STEP, 1.0);
+        let (_, fourth_top, _, _) = wallpaper_tile_box(0.0, WP_GRID_TOP + 3.0 * WP_ROW_STEP, 1.0, 1.0);
         assert!(fourth_top >= actual_clip_bottom);
         assert_eq!(wallpaper_visible_indices(0.0, 24), 0..3 * WP_COLUMNS);
     }
@@ -2996,22 +3168,22 @@ mod tests {
         let (left, top) = (GRID_LEFT, CONTENT_TOP + GRID_PAD);
         let (cx, cy) = (left + TILE_W / 2.0, top + TILE_H / 2.0);
         for focus in [0.0, 0.5, 1.0] {
-            let (x, y, w, h) = grid_tile_box(left, top, focus, false);
+            let (x, y, w, h) = grid_tile_box(left, top, focus, 1.0);
             assert!((x + w / 2.0 - cx).abs() < 0.001);
             assert!((y + h / 2.0 - cy).abs() < 0.001);
             assert!(y + h < top + TILE_H + 22.0, "the zoom stays clear of the label area");
         }
-        let (x, y, w, h) = grid_tile_box(left, top, 1.0, true);
+        let (x, y, w, h) = grid_tile_box(left, top, 1.0, 1.0);
         assert!((x + w / 2.0 - cx).abs() < 0.001);
-        assert!((y + h / 2.0 - (cy - MOVING_RISE)).abs() < 0.001);
-        assert!((h - TILE_H * LIFTED).abs() < 0.001);
+        assert!((y + h / 2.0 - cy).abs() < 0.001);
+        assert!((h - TILE_H * LIFT).abs() < 0.001);
     }
 
     #[test]
     fn wallpaper_tiles_zoom_in_place_and_leave_room_before_the_title() {
         let (left, top) = (GRID_LEFT, CONTENT_TOP);
         for focus in [0.0, 0.5, 1.0] {
-            let (x, y, w, h) = wallpaper_tile_box(left, top, focus);
+            let (x, y, w, h) = wallpaper_tile_box(left, top, focus, 1.0);
             assert!((x + w / 2.0 - (left + WP_THUMB_W / 2.0)).abs() < 0.001);
             assert!((y + h / 2.0 - (top + WP_THUMB_H / 2.0)).abs() < 0.001);
             assert!(top + WP_THUMB_H + WP_TITLE_GAP - (y + h) > 3.0);

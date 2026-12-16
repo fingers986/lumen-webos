@@ -1,4 +1,4 @@
-use crate::anim::{Anim, ButtonPress, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL};
+use crate::anim::{tile_release_scale, tile_reorder_angle, Anim, ButtonPress, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL, TILE_DIP, TILE_RELEASE_MS};
 use crate::tile_motion::{Axis, TileMotion};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
@@ -49,8 +49,8 @@ const LIFT_APP: f32 = 1.20;
 const LIFT_SECONDARY: f32 = 1.14;
 const REORDER_IN_MS: u32 = 150;
 const REORDER_OUT_MS: u32 = 170;
+#[cfg(test)]
 const WOBBLE_PERIOD_MS: u32 = 520;
-const WOBBLE_RAMP_MS: u32 = 100;
 const FREE_TILT_RETURN_MS: f32 = 160.0;
 const POINTER_RETURN_SHRINK_LEFT: f32 = 0.40;
 const TILT_ENTER_MS: f32 = 100.0;
@@ -102,8 +102,6 @@ const MENU_GAP_HOME: f32 = TILE_GAP - TILE_W * (LIFT_APP - 1.0) / 2.0;
 const MENU_GAP_FOLDER: f32 = FOLDER_TILE_GAP - FOLDER_TILE_W * (LIFT_SECONDARY - 1.0) / 2.0;
 const MENU_EDGE_X: f32 = 96.0;
 const MENU_EDGE_Y: f32 = 64.0;
-const TILE_PRESS_DIP: f32 = 0.95;
-const TILE_POP_MS: u32 = 350;
 const FOLDER_PANEL_W: f32 = 760.0;
 const FOLDER_PANEL_TOP: f32 = 250.0;
 const FOLDER_TILE_W: f32 = 200.0;
@@ -398,20 +396,10 @@ struct TilePress {
 impl TilePress {
     fn scale(&self, now: u32) -> f32 {
         if let Some((released, from)) = self.pop {
-            let ms = now.wrapping_sub(released);
-            if ms >= TILE_POP_MS {
-                return 1.0;
-            }
-            // Underdamped release, like the PlxNative card press. The Home dip is
-            // shallower by design: it remains well above the unfocused tile size.
-            let t = ms as f32 / 1000.0;
-            let decay = 8.30;
-            let omega = 16.47;
-            return 1.0 + (from - 1.0) * (-decay * t).exp()
-                * ((omega * t).cos() + (decay / omega) * (omega * t).sin());
+            return tile_release_scale(from, now.wrapping_sub(released));
         }
         let t = now.wrapping_sub(self.began) as f32 * (620.0f32).sqrt() / 1000.0;
-        TILE_PRESS_DIP + (1.0 - TILE_PRESS_DIP) * (1.0 + t) * (-t).exp()
+        TILE_DIP + (1.0 - TILE_DIP) * (1.0 + t) * (-t).exp()
     }
 
     fn at_focus(&self, focus: f32, now: u32) -> f32 {
@@ -419,7 +407,7 @@ impl TilePress {
     }
 
     fn active(&self, now: u32) -> bool {
-        self.pop.map_or_else(|| now.wrapping_sub(self.began) < 280, |(at, _)| now.wrapping_sub(at) < TILE_POP_MS)
+        self.pop.map_or_else(|| now.wrapping_sub(self.began) < 280, |(at, _)| now.wrapping_sub(at) < TILE_RELEASE_MS)
     }
 }
 
@@ -738,9 +726,7 @@ impl ReorderVisual {
         let mix = self.from_mix + (1.0 - self.from_mix) * t;
         // Start swaying immediately, ramping the angle without moving or
         // resizing the already focused tile.
-        let phase = (elapsed % WOBBLE_PERIOD_MS) as f32 / WOBBLE_PERIOD_MS as f32 * std::f32::consts::TAU;
-        let angle = self.from_angle * (1.0 - t)
-            + 1.5_f32.to_radians() * Self::smooth(elapsed as f32 / WOBBLE_RAMP_MS as f32) * phase.sin();
+        let angle = self.from_angle * (1.0 - t) + tile_reorder_angle(elapsed);
         (mix, angle)
     }
 
@@ -4460,7 +4446,7 @@ mod tests {
         let gap = 22.0;
         assert!((MENU_GAP_HOME - gap).abs() < 0.001);
         assert!((MENU_GAP_FOLDER - 10.0).abs() < 0.001);
-        let press = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_PRESS_DIP)), launching: false };
+        let press = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_DIP)), launching: false };
         let h = menu_height(3);
         for now in [300, 340, 400, 475, 600, 650] {
             let f = press.scale(now);
@@ -4647,7 +4633,7 @@ mod tests {
         assert!(!home.cancel_tile_launch("b"));
         assert!(home.cancel_tile_launch("a"));
         assert!(home.tile_press.is_none());
-        let pressed = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_PRESS_DIP)), launching: false };
+        let pressed = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_DIP)), launching: false };
         assert!(pressed.scale(475) > 1.009, "hold overshoots regular focus size");
         assert_eq!(pressed.scale(650), 1.0);
     }

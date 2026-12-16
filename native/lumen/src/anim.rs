@@ -49,6 +49,48 @@ impl<T: Copy + PartialEq> ButtonPress<T> {
     }
 }
 
+// Shared Home press release and Settings tile confirmation. A Settings
+// tile commits immediately: the pulse only paints the input feedback.
+pub(crate) const TILE_RELEASE_MS: u32 = 350;
+pub(crate) const TILE_DIP: f32 = 0.95;
+
+pub(crate) fn tile_release_scale(from: f32, ms: u32) -> f32 {
+    if ms >= TILE_RELEASE_MS { return 1.0; }
+    let t = ms as f32 / 1000.0;
+    let (decay, omega) = (8.30_f32, 16.47_f32);
+    1.0 + (from - 1.0) * (-decay * t).exp() *
+        ((omega * t).cos() + (decay / omega) * (omega * t).sin())
+}
+
+pub(crate) fn tile_reorder_angle(age: u32) -> f32 {
+    const PERIOD: u32 = 520;
+    let phase = (age % PERIOD) as f32 / PERIOD as f32 * std::f32::consts::TAU;
+    let u = (age as f32 / 100.0).clamp(0.0, 1.0);
+    1.5_f32.to_radians() * (u * u * (3.0 - 2.0 * u)) * phase.sin()
+}
+
+pub(crate) struct TileTap<T> {
+    last: Option<(T, u32)>,
+}
+
+impl<T: Copy + PartialEq> TileTap<T> {
+    const IN_MS: u32 = 62;
+    pub(crate) const fn new() -> Self { Self { last: None } }
+    pub(crate) fn clear(&mut self) { self.last = None; }
+    pub(crate) fn trigger(&mut self, target: T, now: u32) { self.last = Some((target, now)); }
+    pub(crate) fn active(&self, now: u32) -> bool {
+        self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < Self::IN_MS + TILE_RELEASE_MS)
+    }
+    pub(crate) fn scale_for(&self, target: T, now: u32) -> f32 {
+        let Some((_, at)) = self.last.filter(|&(key, _)| key == target) else { return 1.0 };
+        let age = now.wrapping_sub(at);
+        if age < Self::IN_MS {
+            return 1.0 + (TILE_DIP - 1.0) * eased(&EASE_OUT, age as f32 / Self::IN_MS as f32);
+        }
+        tile_release_scale(TILE_DIP, age - Self::IN_MS)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Anim {
     from: f32,
