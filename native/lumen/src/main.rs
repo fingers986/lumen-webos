@@ -191,6 +191,19 @@ fn preview_app_order(order: &[String], visible: &HashSet<String>, id: &str, by: 
     }).collect())
 }
 
+fn is_saver_dismiss_input(event: &SDL_Event) -> bool {
+    unsafe {
+        match event.kind {
+            SDL_KEYDOWN | SDL_MOUSEBUTTONDOWN => true,
+            SDL_MOUSEMOTION => event.motion.xrel != 0 || event.motion.yrel != 0,
+            SDL_MOUSEWHEEL => event.wheel.x != 0 || event.wheel.y != 0,
+            // Ignore focus notifications, synthetic zero movement and release of
+            // the button that may have opened the screensaver.
+            _ => false,
+        }
+    }
+}
+
 // Count only uninterrupted time on an eligible Home, independent of the screensaver.
 fn home_idle_left(since: &mut Option<u32>, eligible: bool, now: u32) -> Option<u32> {
     if !eligible {
@@ -2167,6 +2180,26 @@ fn run() -> i32 {
         let mut e = SDL_Event { padding: [0; 7] };
         let mut waited = unsafe { if wait_ms > 0 { SDL_WaitEventTimeout(&mut e, wait_ms as c_int) } else { SDL_PollEvent(&mut e) } };
         while waited != 0 {
+            if !app.hidden && (app.saver.is_some() || app.saver_at.is_some()) && is_saver_dismiss_input(&e) {
+                // Consume the wake input instead of passing it to a photo or Home.
+                app.touched_at = ticks();
+                app.pointer_entry_pending = false;
+                app.pointer_press = None;
+                app.held_since = None;
+                app.hold_context = None;
+                if app.saver.is_some() {
+                    // OK uses the normal saver fade-out without stepping photos.
+                    app.saver_key(Key::Ok);
+                } else {
+                    app.close_saver();
+                    app.redraw = true;
+                }
+                if !app.running {
+                    break;
+                }
+                waited = unsafe { SDL_PollEvent(&mut e) };
+                continue;
+            }
             match unsafe { e.kind } {
                 SDL_QUIT => {
                     note!("close: quit");
@@ -2362,6 +2395,32 @@ mod tests {
 
         let defaults = Settings::defaults();
         assert_eq!(append_installed_apps(&apps(&["a", "b"]), &apps(&["new", "b", "a"]), &defaults).unwrap(), ["a", "b", "lumen:settings", "com.palm.app.settings", "lumen:inputs", "new"]);
+    }
+
+    #[test]
+    fn saver_dismisses_on_remote_press_pointer_movement_or_scroll() {
+        let mut event = SDL_Event { padding: [0; 7] };
+        for kind in [SDL_KEYDOWN, SDL_MOUSEBUTTONDOWN] {
+            event.kind = kind;
+            assert!(is_saver_dismiss_input(&event));
+        }
+        for kind in [SDL_KEYUP, SDL_MOUSEBUTTONUP, SDL_WINDOWEVENT, SDL_MOUSEMOTION, SDL_MOUSEWHEEL] {
+            event.kind = kind;
+            assert!(!is_saver_dismiss_input(&event));
+        }
+        event.kind = SDL_MOUSEMOTION;
+        unsafe { event.motion.yrel = -1; }
+        assert!(is_saver_dismiss_input(&event));
+
+        let mut wheel = SDL_Event { padding: [0; 7] };
+        wheel.kind = SDL_MOUSEWHEEL;
+        unsafe { wheel.wheel.x = 1; }
+        assert!(is_saver_dismiss_input(&wheel));
+        unsafe {
+            wheel.wheel.x = 0;
+            wheel.wheel.y = -1;
+        }
+        assert!(is_saver_dismiss_input(&wheel));
     }
 
     #[test]
