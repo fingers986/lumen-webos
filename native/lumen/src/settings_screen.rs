@@ -1305,16 +1305,10 @@ impl SettingsScreen {
             Key::Up if focus > 0 => self.set_focus(focus - 1, now),
             Key::Down if focus < last => self.set_focus(focus + 1, now),
             Key::Left if source == KeySource::Dpad && matches!(self.page(), Page::Group(_) | Page::Choice(_)) => return self.pop(now),
-            Key::Right if source == KeySource::Dpad => {
-                match list.acts.get(focus) {
-                    Some(Activate::Push(page @ Page::Group(_), at)) => self.push(*page, *at, now),
-                    Some(Activate::Option(id)) if self.options().iter().any(|o| {
-                        o.id == *id && !o.flips() && matches!(&o.kind, Kind::List { labels, .. } if !labels.is_empty())
-                    }) => return self.activate_option(id, now),
-                    _ => {}
-                }
-            }
-            Key::Ok => {
+            // Right follows any navigation row. Destination pages handle
+            // their own arrows; Right does not apply a leaf value or action.
+            Key::Ok | Key::Right if key == Key::Ok || (source == KeySource::Dpad
+                && list.rows.get(focus).is_some_and(|row| row.chevron)) => {
                 if let Page::Choice(id) = self.page() {
                     let all = self.options();
                     let Some(o) = all.iter().find(|o| o.id == id).cloned() else { return Outcome::Stay };
@@ -2254,7 +2248,7 @@ mod tests {
     }
 
     #[test]
-    fn dpad_right_and_left_navigate_only_inline_settings_lists() {
+    fn dpad_right_opens_inline_lists_and_left_returns_without_applying_values() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
         focus_row(&mut screen, "Wallpaper", 1);
         let parent_focus = screen.focus();
@@ -2286,37 +2280,56 @@ mod tests {
     }
 
     #[test]
-    fn full_pages_require_ok_to_open_and_keep_their_own_horizontal_controls() {
+    fn right_opens_dedicated_pages_from_settings_but_their_arrows_do_not_pop() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
-        focus_row(&mut screen, "Apps", 1);
-        screen.react(Key::Right, 2);
-        assert_eq!(screen.page(), Page::Root);
-        screen.react(Key::Ok, 3);
-        assert_eq!(screen.page(), Page::Grid(Tab::Apps));
-        assert!(screen.departing.is_none());
-        screen.react(Key::Left, 4);
-        assert_eq!(screen.page(), Page::Grid(Tab::Apps));
-        screen.react(Key::Back, 5);
-        assert_eq!(screen.page(), Page::Root);
+        screen.channels.push(ChannelTile { id: "test".into(), number: "1".into(), name: "Test".into(), logo: None });
+        for (name, tab) in [("Apps", Tab::Apps), ("Sources", Tab::Sources), ("Channels", Tab::Channels)] {
+            focus_row(&mut screen, name, 1);
+            let selected = screen.focus();
+            screen.react(Key::Right, 2);
+            assert_eq!(screen.page(), Page::Grid(tab));
+            assert!(screen.departing.is_none());
+            screen.react(Key::Left, 3);
+            screen.react(Key::Right, 4);
+            assert_eq!(screen.page(), Page::Grid(tab));
+            screen.react(Key::Back, 5);
+            assert_eq!((screen.page(), screen.focus()), (Page::Root, selected));
+        }
 
         screen.pictures = WALLPAPER_CATEGORIES.iter().enumerate().map(|(i, cat)| Picture {
             id: i.to_string(), url: String::new(), title: format!("Picture {i}"), category: cat.to_string(),
         }).collect();
         focus_row(&mut screen, "Wallpaper", 6);
-        screen.react(Key::Ok, 7);
+        screen.react(Key::Right, 7);
         focus_row(&mut screen, "Choose wallpaper", 8);
         screen.react(Key::Right, 9);
-        assert_eq!(screen.page(), Page::Group(Group::Wallpaper));
-        screen.react(Key::Ok, 10);
         assert_eq!(screen.page(), Page::Wallpaper);
         assert!(screen.departing.is_none());
-        screen.react(Key::Right, 11);
+        screen.react(Key::Right, 10);
         assert_eq!(screen.wp_cat, 1);
-        screen.react(Key::Left, 12);
+        screen.react(Key::Left, 11);
         assert_eq!(screen.wp_cat, 0);
         assert_eq!(screen.page(), Page::Wallpaper);
-        screen.react(Key::Back, 13);
+        screen.react(Key::Back, 12);
         assert_eq!(screen.page(), Page::Group(Group::Wallpaper));
+
+        screen.react(Key::Left, 13);
+        focus_row(&mut screen, "Immich", 14);
+        screen.react(Key::Right, 15);
+        for (label, id) in [("Server address", "immich-url"), ("API key", "immich-key")] {
+            focus_row(&mut screen, label, 16);
+            screen.react(Key::Right, 17);
+            assert_eq!(screen.page(), Page::Text(id));
+            assert!(screen.departing.is_none());
+            assert_eq!(screen.key_at, (1, 0));
+            screen.react(Key::Right, 18);
+            assert_eq!(screen.key_at, (1, 1));
+            screen.react(Key::Left, 19);
+            assert_eq!(screen.key_at, (1, 0));
+            assert_eq!(screen.page(), Page::Text(id));
+            screen.react(Key::Back, 20);
+            assert_eq!(screen.page(), Page::Group(Group::Photos));
+        }
     }
 
     #[test]
