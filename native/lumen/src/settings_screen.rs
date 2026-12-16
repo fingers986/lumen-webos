@@ -213,6 +213,52 @@ struct ListPage {
     acts: Vec<Activate>,
 }
 
+// The left description always changes in place, with at most one string
+// visible. Preserve the painted alpha when interrupted by rapid navigation.
+struct DescriptionFade {
+    from: String,
+    target: String,
+    from_alpha: f32,
+    target_start_alpha: f32,
+    progress: Anim,
+}
+
+impl DescriptionFade {
+    fn steady(text: &str) -> Self {
+        Self { from: String::new(), target: text.into(), from_alpha: 0.0, target_start_alpha: 0.0, progress: Anim::still(1.0) }
+    }
+
+    fn visible(&self, now: u32) -> (&str, f32) {
+        let t = self.progress.at(now);
+        if t < 0.5 {
+            (&self.from, self.from_alpha * (1.0 - 2.0 * t))
+        } else {
+            (&self.target, self.target_start_alpha + (1.0 - self.target_start_alpha) * (2.0 * t - 1.0))
+        }
+    }
+
+    fn retarget(&mut self, text: &str, ms: f32, now: u32) {
+        if ms <= 0.0 {
+            *self = Self::steady(text);
+        } else if self.target != text {
+            let progress = self.progress.at(now);
+            let (shown, alpha) = self.visible(now);
+            if progress < 0.5 && shown != text {
+                // Only the destination changes: don't restart a fade-out.
+                self.target = text.into();
+                return;
+            }
+            let same = shown == text;
+            self.from = if same { String::new() } else { shown.into() };
+            self.target = text.into();
+            self.from_alpha = alpha;
+            self.target_start_alpha = if same { alpha } else { 0.0 };
+            self.progress = Anim::still(if same { 0.5 } else { 0.0 });
+            self.progress.go(1.0, ms * if same { 0.5 } else { 1.0 }, &EASE_OUT, now);
+        }
+    }
+}
+
 struct DepartingList {
     page: Page,
     list: ListPage,
@@ -286,6 +332,7 @@ pub struct SettingsScreen {
     generation: u32,
     enter: Anim,
     departing: Option<DepartingList>,
+    description: Option<DescriptionFade>,
     scroll: Anim,
     lifts: Vec<Lift>,
     static_grid_focus: bool,
@@ -532,6 +579,7 @@ impl SettingsScreen {
             generation: 0,
             enter,
             departing: None,
+            description: Some(DescriptionFade::steady("")),
             scroll: Anim::still(0.0),
             lifts: vec![Lift { index: 0, anim: Anim::still(1.0) }],
             static_grid_focus: false,
@@ -861,6 +909,9 @@ impl SettingsScreen {
 
     fn entered(&mut self, next: Page, direction: f32, now: u32) {
         let page = self.page();
+        if !list_transition(page, next) {
+            self.description = None;
+        }
         let start = if self.departing.as_ref().is_some_and(|old| old.page == next) {
             1.0 - self.enter.at(now)
         } else {
@@ -887,8 +938,16 @@ impl SettingsScreen {
         self.settle_scroll(now, false);
     }
 
+    fn track_description(&mut self, list: &ListPage, now: u32) {
+        let text = list.descriptions.get(self.focus()).map(String::as_str).unwrap_or("");
+        let ms = if self.reduce_motion { 0.0 } else { self.ms(220.0) };
+        self.description.get_or_insert_with(|| DescriptionFade::steady(text)).retarget(text, ms, now);
+    }
+
     fn settle_scroll(&mut self, now: u32, at_once: bool) {
-        let Some(count) = self.list_page().map(|l| l.rows.len()) else { return };
+        let Some(list) = self.list_page() else { return };
+        self.track_description(&list, now);
+        let count = list.rows.len();
         let Some(entry) = self.stack.last_mut() else { return };
         // Keep one row ahead during navigation; returning to a page restores its viewport.
         entry.scroll_top = row_window(count, entry.focus, entry.scroll_top, usize::from(!at_once));
@@ -1490,7 +1549,10 @@ impl SettingsScreen {
 
     pub fn moving(&self, now: u32) -> bool {
         let anims = [&self.enter, &self.scroll, &self.grid_scroll, &self.pill_x, &self.pill_w, &self.pill_alpha, &self.button_lift];
-        anims.iter().any(|a| a.busy(now)) || self.lifts.iter().any(|l| l.anim.busy(now)) || (self.page() == Page::Wallpaper && self.wp_shown != self.wp_cat)
+        anims.iter().any(|a| a.busy(now))
+            || self.description.as_ref().is_some_and(|fade| fade.progress.busy(now))
+            || self.lifts.iter().any(|l| l.anim.busy(now))
+            || (self.page() == Page::Wallpaper && self.wp_shown != self.wp_cat)
     }
 
     pub fn where_now(&mut self) -> Value {
@@ -1726,17 +1788,18 @@ impl SettingsScreen {
 
     fn draw_list(&mut self, d: &mut Draw, list: &ListPage, alpha: f32, now: u32) {
         let focus = self.focus();
-        fn desc(list: &ListPage, focus: usize) -> &str {
-            list.descriptions.get(focus).map(String::as_str).unwrap_or("")
-        }
-        let description = desc(list, focus);
+        // Also track live text changes that don't go through row navigation.
+        self.track_description(list, now);
+        let fade = self.description.take().expect("tracked description");
+        let (text, opacity) = fade.visible(now);
+        self.draw_description(d, text, 0.0, opacity * if self.departing.is_some() { 1.0 } else { alpha });
+        self.description = Some(fade);
         if let Some(old) = self.departing.take() {
             let [outgoing, incoming] = list_motion(alpha, old.direction);
             self.draw_side_plate(d, 0.0, 1.0);
             // Fade through the change at the same coordinates; never slide or double-print text.
             let old_alpha = (1.0 - 2.0 * alpha).max(0.0);
             let new_alpha = (2.0 * alpha - 1.0).max(0.0);
-            let old_desc = desc(&old.list, old.focus);
             if old.list.title == list.title {
                 self.draw_title(d, &list.title, 0.0, 1.0);
             } else {
@@ -1749,8 +1812,6 @@ impl SettingsScreen {
                 self.draw_side_icon(d, old.list.glyph, 0.0, old_alpha);
                 self.draw_side_icon(d, list.glyph, 0.0, new_alpha);
             }
-            self.draw_description(d, old_desc, 0.0, old_alpha);
-            self.draw_description(d, description, 0.0, new_alpha);
             // Keep the child list on top in both directions and during a quick reversal.
             if old.direction > 0.0 {
                 self.draw_rows(d, &old.list, old.focus, old.offset, outgoing, Some(old.lift), now);
@@ -1761,7 +1822,7 @@ impl SettingsScreen {
             }
             self.departing = Some(old);
         } else {
-            self.draw_side(d, &list.title, list.glyph, description, 0.0, alpha);
+            self.draw_side(d, &list.title, list.glyph, "", 0.0, alpha);
             self.draw_rows(d, list, focus, self.scroll.at(now), (0.0, alpha), None, now);
         }
     }
@@ -2543,6 +2604,44 @@ mod tests {
         assert_eq!(screen.wp_index, third_row);
         assert_eq!(screen.grid_scroll.to_value(), 0.0);
         assert_eq!(wallpaper_visible_indices(screen.grid_scroll.at(1), 24), before);
+    }
+
+    #[test]
+    fn description_changes_fade_in_place_and_keep_identical_text_steady() {
+        let mut fade = DescriptionFade::steady("First");
+        fade.retarget("First", 220.0, 0);
+        assert!(!fade.progress.busy(0));
+        fade.retarget("Second", 220.0, 10);
+        assert_eq!(fade.visible(10), ("First", 1.0));
+        let (text, alpha) = fade.visible(40);
+        assert_eq!(text, "First");
+        assert!(alpha > 0.0 && alpha < 1.0);
+        fade.retarget("Third", 220.0, 40);
+        assert_eq!(fade.visible(40), ("First", alpha));
+        let (text, alpha) = fade.visible(125);
+        assert_eq!(text, "Third");
+        assert!(alpha > 0.0 && alpha < 1.0);
+        assert_eq!(fade.visible(230), ("Third", 1.0));
+        fade.retarget("", 220.0, 250);
+        assert_eq!(fade.visible(470), ("", 1.0));
+    }
+
+    #[test]
+    fn description_reverses_without_an_opacity_jump_and_honors_reduce_motion() {
+        let mut fade = DescriptionFade::steady("First");
+        fade.retarget("Second", 220.0, 0);
+        let alpha = fade.visible(20).1;
+        fade.retarget("First", 220.0, 20);
+        assert_eq!(fade.visible(20), ("First", alpha));
+        assert_eq!(fade.visible(130), ("First", 1.0));
+        fade.retarget("Second", 220.0, 150);
+        let alpha = fade.visible(275).1;
+        assert_eq!(fade.visible(275).0, "Second");
+        fade.retarget("Third", 220.0, 275);
+        assert_eq!(fade.visible(275), ("Second", alpha));
+        fade.retarget("Fourth", 0.0, 285);
+        assert_eq!(fade.visible(285), ("Fourth", 1.0));
+        assert!(!fade.progress.busy(285));
     }
 
     #[test]
