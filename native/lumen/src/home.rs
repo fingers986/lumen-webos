@@ -95,7 +95,10 @@ const MENU_W: f32 = 400.0;
 const MENU_ITEM_H: f32 = 58.0;
 const MENU_ITEM_STEP: f32 = 58.0;
 const MENU_PAD: f32 = 14.0;
-const MENU_GAP: f32 = 24.0;
+// Fixed optical spacing: focus grows about centre, so only half the
+// width growth consumes the ordinary tile-to-tile gap.
+const MENU_GAP_HOME: f32 = TILE_GAP - TILE_W * (LIFT_APP - 1.0) / 2.0;
+const MENU_GAP_FOLDER: f32 = FOLDER_TILE_GAP - FOLDER_TILE_W * (LIFT_SECONDARY - 1.0) / 2.0;
 const MENU_EDGE_X: f32 = 96.0;
 const MENU_EDGE_Y: f32 = 64.0;
 const TILE_PRESS_DIP: f32 = 0.95;
@@ -310,6 +313,64 @@ impl PointerArea {
     }
 }
 
+const MENU_PAGE_X: f32 = MENU_W * 0.22;
+const MENU_PAGE_OUT_MS: f32 = 140.0;
+const MENU_PAGE_IN_MS: f32 = 220.0;
+const MENU_PAGE_GATE: f32 = 0.10;
+const MENU_PAGE_SETTLE_MS: u32 = 420;
+
+#[derive(Clone, Copy, Default)]
+struct MenuPagePose {
+    dx: f32,
+    alpha: f32,
+}
+
+struct MenuPageMotion {
+    since: u32,
+    from: [MenuPagePose; 2],
+    from_height: f32,
+    to_height: f32,
+    to_sub: bool,
+}
+
+impl MenuPageMotion {
+    fn active(&self, now: u32) -> bool {
+        now.wrapping_sub(self.since) < MENU_PAGE_SETTLE_MS
+    }
+
+    fn spring(now_ms: f32) -> f32 {
+        if now_ms >= MENU_PAGE_SETTLE_MS as f32 { return 1.0; }
+        let t = 300.0_f32.sqrt() * now_ms / 1000.0;
+        1.0 - (1.0 + t) * (-t).exp()
+    }
+
+    fn height(&self, now: u32) -> f32 {
+        self.from_height + (self.to_height - self.from_height)
+            * Self::spring(now.wrapping_sub(self.since) as f32)
+    }
+
+    fn poses(&self, now: u32) -> [MenuPagePose; 2] {
+        let age = now.wrapping_sub(self.since) as f32;
+        let live = usize::from(self.to_sub);
+        let old = self.from[1 - live];
+        let gate = (old.alpha - MENU_PAGE_GATE).max(0.0) * MENU_PAGE_OUT_MS;
+        let direction = if self.to_sub { 1.0 } else { -1.0 };
+        let eased = Self::spring(age);
+        std::array::from_fn(|j| {
+            let from = self.from[j];
+            if j == live {
+                let alpha = (from.alpha + (age - gate).max(0.0) / MENU_PAGE_IN_MS).clamp(0.0, 1.0);
+                MenuPagePose { dx: from.dx * (1.0 - eased), alpha }
+            } else {
+                MenuPagePose {
+                    dx: from.dx + (-direction * MENU_PAGE_X - from.dx) * eased,
+                    alpha: (from.alpha - age / MENU_PAGE_OUT_MS).max(0.0),
+                }
+            }
+        })
+    }
+}
+
 struct Menu {
     pointer_app: Option<String>,
     from_folder: bool,
@@ -318,6 +379,7 @@ struct Menu {
     index: usize,
     anchor: Option<[f32; 4]>,
     opened_at: Option<u32>,
+    slide: Option<MenuPageMotion>,
 }
 
 // A tap never starts the return spring; only a confirmed menu hold does.
@@ -787,7 +849,6 @@ pub struct Home {
     shine_x: Anim,
     shine_alpha: Anim,
     status_alpha: Anim,
-    panel_alpha: Anim,
     clock: (String, String, String),
     pub weather: Option<Weather>,
     pub weather_line: bool,
@@ -988,15 +1049,31 @@ fn menu_height(count: usize) -> f32 {
     (count.max(1) - 1) as f32 * MENU_ITEM_STEP + MENU_ITEM_H + 2.0 * MENU_PAD
 }
 
-fn menu_place(anchor: Option<[f32; 4]>, count: usize) -> (f32, f32) {
+fn menu_place(anchor: Option<[f32; 4]>, gap: f32, count: usize) -> (f32, f32) {
     let Some([x, y, w, _]) = anchor else { return ((DESIGN_W - MENU_W) / 2.0, 300.0) };
     // Same placement rule as PlxNative's item menu: right if it fits, left
     // otherwise, align the top to the tile and keep the whole panel in frame.
     let safe_right = DESIGN_W - MENU_EDGE_X - MENU_W;
-    let right = x + w + MENU_GAP;
-    let left = if right <= safe_right { right } else { x - MENU_GAP - MENU_W };
+    let right = x + w + gap;
+    let left = if right <= safe_right { right } else { x - gap - MENU_W };
     (left.clamp(MENU_EDGE_X, safe_right),
         y.clamp(MENU_EDGE_Y, DESIGN_H - MENU_EDGE_Y - menu_height(count)))
+}
+
+// Apply the very same press-release spring to the panel and its opener.
+// The adjoining edge moves with the tile, not independently along a slide.
+fn menu_bounce_box(anchor: Option<[f32; 4]>, gap: f32, reserved_rows: usize, height: f32, scale: f32) -> [f32; 4] {
+    let (left, top) = menu_place(anchor, gap, reserved_rows);
+    let (w, h) = (MENU_W * scale, height * scale);
+    let (x, y) = anchor.map_or((left + (MENU_W - w) * 0.5, top), |[x, _, tw, th]| {
+        let change = scale - 1.0;
+        let beside_right = left >= x + tw;
+        let x = if beside_right { left + tw * 0.5 * change }
+            else { left + MENU_W - w - tw * 0.5 * change };
+        (x, top - th * 0.5 * change)
+    });
+    [x.clamp(MENU_EDGE_X, DESIGN_W - MENU_EDGE_X - w),
+        y.clamp(MENU_EDGE_Y, DESIGN_H - MENU_EDGE_Y - h), w, h]
 }
 
 fn hour_text(t: &str, twenty_four_hour: bool) -> String {
@@ -1008,10 +1085,13 @@ fn hour_text(t: &str, twenty_four_hour: bool) -> String {
     }
 }
 
-fn scaled_into(dst: &mut [u8], dst_w: usize, (x0, y0, w, h): (usize, usize, usize, usize), src: &Decoded, radius: f32) {
+fn scaled_into(dst: &mut [u8], dst_w: usize, (x0, y0, w, h): (usize, usize, usize, usize),
+    src: &Decoded, radius: f32, contain: bool)
+{
     let (sw, sh) = (src.w as f32, src.h as f32);
-    let cover = (w as f32 / sw).max(h as f32 / sh);
-    let (ox, oy) = ((sw * cover - w as f32) / 2.0, (sh * cover - h as f32) / 2.0);
+    let (sx, sy) = (w as f32 / sw, h as f32 / sh);
+    let scale = if contain { sx.min(sy) } else { sx.max(sy) };
+    let (ox, oy) = ((sw * scale - w as f32) / 2.0, (sh * scale - h as f32) / 2.0);
     for y in 0..h {
         for x in 0..w {
             let dx = (x as f32 + 0.5 - w as f32 / 2.0).abs() - (w as f32 / 2.0 - radius);
@@ -1021,8 +1101,9 @@ fn scaled_into(dst: &mut [u8], dst_w: usize, (x0, y0, w, h): (usize, usize, usiz
             if cover_a <= 0.0 {
                 continue;
             }
-            let sx = (((x as f32 + ox) / cover) as i32).clamp(0, src.w - 1) as usize;
-            let sy = (((y as f32 + oy) / cover) as i32).clamp(0, src.h - 1) as usize;
+            let (sx, sy) = ((x as f32 + ox + 0.5) / scale, (y as f32 + oy + 0.5) / scale);
+            if contain && (sx < 0.0 || sy < 0.0 || sx >= sw || sy >= sh) { continue; }
+            let (sx, sy) = ((sx as i32).clamp(0, src.w - 1) as usize, (sy as i32).clamp(0, src.h - 1) as usize);
             let s = &src.rgba[(sy * src.w as usize + sx) * 4..][..4];
             let d = &mut dst[((y0 + y) * dst_w + x0 + x) * 4..][..4];
             let a = s[3] as f32 / 255.0 * cover_a;
@@ -1062,10 +1143,27 @@ fn folder_picture(inside: &[Shown]) -> Decoded {
         let x = left + if at % 2 == 1 { area_w - mini_w } else { 0.0 };
         let y = top + if at >= 2 { area_h - mini_h } else { 0.0 };
         let mini = (x as usize, y as usize, mini_w as usize, mini_h as usize);
-        let plate = Decoded { rgba: vec![255, 255, 255, 36], w: 1, h: 1 };
-        scaled_into(&mut rgba, w, mini, &plate, 10.0);
-        if let Some(icon) = app.icon_file.as_deref().and_then(decoded) {
-            scaled_into(&mut rgba, w, mini, &icon, 10.0);
+        let icon = app.icon_file.as_deref().and_then(decoded);
+        let colour = icon.as_ref().and_then(|icon| background_of(&icon.rgba, icon.w as usize, icon.h as usize)).or(app.color);
+        let gradient = icon.as_ref().and_then(|icon| vertical_icon_gradient(&icon.rgba, icon.w as usize, icon.h as usize));
+        let paint = |y: usize| {
+            let f = (y as f32 + 0.5) / mini.3 as f32;
+            let colour = gradient.map(|[top, bottom]| std::array::from_fn(|i| top[i] + (bottom[i] - top[i]) * f)).or(colour);
+            colour.map_or([255, 255, 255, 36], |[r, g, b]| {
+                [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8, 255]
+            })
+        };
+        // The plate spans the mini card, but only fit the artwork. Cover on
+        // the app PNG cut the top/bottom and made logos swell in the preview.
+        let mut rgba_plate = Vec::with_capacity(mini.2 * mini.3 * 4);
+        for y in 0..mini.3 {
+            let row = paint(y);
+            for _ in 0..mini.2 { rgba_plate.extend_from_slice(&row); }
+        }
+        let plate = Decoded { rgba: rgba_plate, w: mini.2 as i32, h: mini.3 as i32 };
+        scaled_into(&mut rgba, w, mini, &plate, 10.0, false);
+        if let Some(icon) = icon {
+            scaled_into(&mut rgba, w, mini, &icon, 10.0, true);
         }
     }
     Decoded { rgba, w: w as i32, h: h as i32 }
@@ -1092,7 +1190,7 @@ impl Home {
             button_press: ButtonPress::default(),
             moving: None,
             reorder_visual: None,
-            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, opened_at: None },
+            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, opened_at: None, slide: None },
             folder_targets: FOLDER_PRESETS.map(str::to_owned),
             tile_press: None,
             menu_backdrop: BackdropCapture::default(),
@@ -1128,7 +1226,6 @@ impl Home {
             shine_x: Anim::still(tile_centre(0)),
             shine_alpha: Anim::still(0.0),
             status_alpha: Anim::still(1.0),
-            panel_alpha: Anim::still(0.0),
             clock: Default::default(),
             weather: None,
             weather_line: true,
@@ -1523,7 +1620,6 @@ impl Home {
         for (at, pill) in self.top.iter_mut().enumerate() {
             pill.set(if self.engaged && self.zone == Zone::Top && at == self.top_index { 1.0 } else { 0.0 });
         }
-        self.panel_alpha.set(if matches!(self.zone, Zone::Menu | Zone::Folder) { 1.0 } else { 0.0 });
     }
 
     pub fn set_clock(&mut self, time: String, period: String, date: String) -> bool {
@@ -1597,7 +1693,6 @@ impl Home {
         let row = self.place_of(self.focus).0;
         let shift = if lower { self.shift_for(row, was_shift) } else { 0.0 };
         self.animate_viewport(look, shift, was_lower, was_shift, now);
-        self.animate_panel(now);
     }
 
     pub(crate) fn wheel(&mut self, rows: i32, look: &crate::look::Look, now: u32) -> bool {
@@ -1666,10 +1761,6 @@ impl Home {
             self.shift.go(shift, self.ms(look.scroll_ms), &EASE_SCROLL, now);
             self.peel_rows(self.ms(look.scroll_ms), 0.0, 0.0, &EASE_SCROLL, now);
         }
-    }
-
-    fn animate_panel(&mut self, now: u32) {
-        self.panel_alpha.go(if matches!(self.zone, Zone::Menu | Zone::Folder) { 1.0 } else { 0.0 }, self.ms(200.0), &EASE_OUT, now);
     }
 
     fn start_move(&mut self, key: Key, now: u32) {
@@ -1769,7 +1860,7 @@ impl Home {
                 [x, y, w, h]
             }));
         let pointer_app = (!from_folder).then(|| self.tiles.get(self.focus).map(|tile| tile.app.id.clone())).flatten();
-        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, opened_at: Some(now) };
+        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, opened_at: Some(now), slide: None };
         self.zone = Zone::Menu;
     }
 
@@ -1802,7 +1893,6 @@ impl Home {
         let had_pointer_menu = self.menu.pointer_app.take().is_some();
         if self.zone == Zone::Menu && (was_reordering || had_pointer_menu) {
             self.zone = Zone::Rows;
-            self.panel_alpha.set(0.0);
         }
         if was_reordering || had_pointer_menu {
             self.pointer_areas.clear();
@@ -1821,7 +1911,7 @@ impl Home {
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         let was_in_rows = self.in_rows().then_some(self.focus);
         let reveal_only = self.resume_tile_navigation(&key);
-        let action = if reveal_only { None } else { self.react(key) };
+        let action = if reveal_only { None } else { self.react_at(key, now) };
         if source == KeySource::Dpad && key.is_direction() && self.zone == Zone::Folder {
             self.follow_folder_focus(self.ms(d.look.scroll_ms), now);
         }
@@ -1913,7 +2003,10 @@ impl Home {
         if row == self.pulled_row { self.row_pull.at(now) } else { 0.0 }
     }
 
-    fn react(&mut self, key: Key) -> Option<Action> {
+    #[cfg(test)]
+    fn react(&mut self, key: Key) -> Option<Action> { self.react_at(key, 0) }
+
+    fn react_at(&mut self, key: Key, now: u32) -> Option<Action> {
         if let Key::Digit(n) = key {
             if self.moving.is_some() || !matches!(self.zone, Zone::Rows | Zone::Top) || n == 0 || n > 6 || n > self.bar_count {
                 return None;
@@ -1941,7 +2034,7 @@ impl Home {
                 self.focus_changed = true;
                 None
             }
-            Zone::Menu => self.menu_key(key),
+            Zone::Menu => self.menu_key(key, now),
             Zone::Folder => {
                 let count = self.folder.as_ref().map_or(0, |(_, inside)| inside.len());
                 match key {
@@ -2055,7 +2148,29 @@ impl Home {
         None
     }
 
-    fn menu_key(&mut self, key: Key) -> Option<Action> {
+    fn move_menu_page(&mut self, to_sub: bool, now: u32) {
+        let from_height = self.menu.slide.as_ref().map_or_else(
+            || menu_height(self.current_menu().len()), |motion| motion.height(now));
+        let from_sub = self.menu.folders;
+        let mut from = self.menu.slide.as_ref().map_or_else(|| {
+            let mut poses = [MenuPagePose::default(); 2];
+            poses[usize::from(from_sub)].alpha = 1.0;
+            poses
+        }, |motion| motion.poses(now));
+        let live = &mut from[usize::from(to_sub)];
+        if live.alpha <= 0.01 && !self.menu.slide.as_ref().is_some_and(|motion| motion.active(now)) {
+            live.dx = if to_sub { MENU_PAGE_X } else { -MENU_PAGE_X };
+        }
+        self.menu.folders = to_sub;
+        self.menu.index = if to_sub { 0 } else { 1 };
+        self.menu.confirm = false;
+        self.menu.slide = (!self.reduce_motion).then(|| MenuPageMotion {
+            since: now, from, from_height, to_height: menu_height(self.current_menu().len()), to_sub,
+        });
+        self.pointer_areas.clear();
+    }
+
+    fn menu_key(&mut self, key: Key, now: u32) -> Option<Action> {
         let items = self.current_menu();
         let last = items.len().saturating_sub(1);
         match key {
@@ -2068,13 +2183,11 @@ impl Home {
                 self.menu.confirm = false;
             }
             Key::Left if self.menu.folders => {
-                self.menu.folders = false;
-                self.menu.index = 1;
+                self.move_menu_page(false, now);
             }
             Key::Back => {
                 if self.menu.folders {
-                    self.menu.folders = false;
-                    self.menu.index = 1;
+                    self.move_menu_page(false, now);
                 } else {
                     self.menu.pointer_app = None;
                     self.tile_press = None;
@@ -2082,8 +2195,7 @@ impl Home {
                 }
             }
             Key::Right if items.get(self.menu.index) == Some(&MenuItem::AddToFolder) => {
-                self.menu.folders = true;
-                self.menu.index = 0;
+                self.move_menu_page(true, now);
             }
             Key::Ok => {
                 let pick = *items.get(self.menu.index)?;
@@ -2093,8 +2205,7 @@ impl Home {
                     return id.map(Action::FolderOut);
                 }
                 if pick == MenuItem::AddToFolder {
-                    self.menu.folders = true;
-                    self.menu.index = 0;
+                    self.move_menu_page(true, now);
                     return None;
                 }
                 if pick == MenuItem::Uninstall && !self.menu.confirm {
@@ -2347,7 +2458,7 @@ impl Home {
         }
         self.focus_at_pointer(Some(target));
         let zone = self.zone;
-        let action = self.react(Key::Ok);
+        let action = self.react_at(Key::Ok, now);
         self.update_reorder_visual(now);
         if self.zone != zone {
             self.pointer_areas.clear();
@@ -2355,7 +2466,6 @@ impl Home {
         }
         self.focus_changed = false;
         self.animate_focus(d, now);
-        self.animate_panel(now);
         action
     }
 
@@ -2385,7 +2495,6 @@ impl Home {
         self.pointer_areas.clear();
         self.clear_pointer_tilt();
         self.animate_focus(d, now);
-        self.animate_panel(now);
         true
     }
 
@@ -2552,7 +2661,7 @@ impl Home {
     }
 
     pub fn moving(&self, now: u32) -> bool {
-        let anims = [&self.wallpaper_fade, &self.shift, &self.sleep, &self.idle_wallpaper, &self.veil_fade, &self.drop, &self.shine_x, &self.shine_alpha, &self.status_alpha, &self.panel_alpha];
+        let anims = [&self.wallpaper_fade, &self.shift, &self.sleep, &self.idle_wallpaper, &self.veil_fade, &self.drop, &self.shine_x, &self.shine_alpha, &self.status_alpha];
         anims.iter().any(|a| a.busy(now))
             || self.folder_scroll.busy(now)
             || self.rows_at.iter().any(|a| a.busy(now))
@@ -2568,6 +2677,8 @@ impl Home {
             || self.top.iter().any(|b| b.busy(now))
             || (!self.reduce_motion && self.button_press.active(now))
             || self.tile_press.as_ref().is_some_and(|press| press.active(now))
+            || (self.zone == Zone::Menu && (self.menu.slide.as_ref().is_some_and(|m| m.active(now))
+                || (!self.reduce_motion && self.menu.opened_at.is_some_and(|at| now.wrapping_sub(at) < 180))))
             || self.folder_motion.busy(now)
             || (!self.reduce_motion && self.reorder_visual.as_ref().is_some_and(|v| v.active(now)))
             || self.toast.is_some()
@@ -3220,8 +3331,8 @@ impl Home {
         }
     }
 
-    fn draw_menu(&mut self, d: &mut Draw, alpha: f32, now: u32) {
-        if self.zone != Zone::Menu || alpha <= 0.0 {
+    fn draw_menu(&mut self, d: &mut Draw, now: u32) {
+        if self.zone != Zone::Menu {
             self.menu_backdrop.clear(d);
             return;
         }
@@ -3233,32 +3344,69 @@ impl Home {
         // The tallest possible page determines the safe top once: the
         // panel never flips sides or jumps when Move to… is opened.
         let pages = if self.menu.from_folder || items.contains(&MenuItem::Rename) { items.len() } else { FOLDER_PRESETS.len() + 1 };
-        let (left, top) = menu_place(self.menu.anchor, pages);
-        let h = menu_height(items.len());
+        let motion = self.menu.slide.as_ref().filter(|m| m.active(now));
+        let height = motion.map_or_else(|| menu_height(items.len()), |m| m.height(now));
         let elapsed = self.menu.opened_at.map_or(200, |at| now.wrapping_sub(at));
         let t = if self.reduce_motion { 1.0 } else { (elapsed as f32 / 180.0).clamp(0.0, 1.0) };
-        let reveal = 1.0 - (1.0 - t).powi(3);
-        let inward = self.menu.anchor.map_or(0.0, |a| if left >= a[0] { 1.0 } else { -1.0 });
-        let left = left - inward * 12.0 * (1.0 - reveal);
-        let alpha = alpha * reveal;
+        let alpha = 1.0 - (1.0 - t).powi(3);
+        let scale = self.tile_press.as_ref().filter(|_| !self.reduce_motion)
+            .filter(|p| p.pop.is_some_and(|(at, _)| self.menu.opened_at == Some(at)))
+            .map_or(1.0, |p| p.scale(now));
+        let gap = if self.menu.from_folder { MENU_GAP_FOLDER } else { MENU_GAP_HOME };
+        let [x, y, w, h] = menu_bounce_box(self.menu.anchor, gap, pages, height, scale);
         let (depth, bend) = (d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
-        let panel = Glass { x: left, y: top, w: MENU_W, h, radius: 42.0, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
-        let scene = self.menu_backdrop.sample_context(d, glass_crop_for(d, [left, top, MENU_W, h], bend));
+        let panel = Glass { x, y, w, h, radius: 42.0 * scale, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
+        // The same scene soften used by folders lets menu text win over
+        // app logos behind the panel. Keep the shared Liquid shader/finish;
+        // in particular do not override brightness or bend for this menu.
+        let scene = self.menu_backdrop.sample_context(d, glass_crop_for(d, [x, y, w, h], bend));
         let (fade, veil) = (self.glass_wallpaper_fade_at(now), self.glass_home_veil_at(now));
-        d.with_home_glass(fade, veil, scene, true, |d| {
-            let brightness = std::mem::replace(&mut d.look.brighten, 0.76);
-            d.glass_bent(&panel, depth, bend);
-            d.look.brighten = brightness;
+        // Same tint and bounded refraction as the Control Center's
+        // submenus over the app grid. Bounded sampling prevents folded
+        // strips even when logos or dock tile edges sit under this card.
+        d.with_grid_control_glass(scene.is_some(), |d| {
+            d.with_home_glass(fade, veil, scene, true, |d| d.glass_bent(&panel, depth, bend));
         });
+        if let Some(motion) = motion {
+            let poses = motion.poses(now);
+            let old = usize::from(!self.menu.folders);
+            let live = usize::from(self.menu.folders);
+            let inset = 10.0 * scale;
+            d.clip(Some((x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset)));
+            if poses[old].alpha > 0.01 {
+                let can_uninstall = self.menu_app().is_some_and(crate::root::can_uninstall);
+                let outgoing = menu_items(false, old == 1, can_uninstall);
+                self.draw_menu_rows(d, &outgoing, x + poses[old].dx * scale, y, scale,
+                    alpha * poses[old].alpha, None, false, now);
+            }
+            if poses[live].alpha > 0.01 {
+                self.draw_menu_rows(d, &items, x + poses[live].dx * scale, y, scale,
+                    alpha * poses[live].alpha, Some(self.menu.index), false, now);
+            }
+            d.clip(None);
+        } else {
+            self.draw_menu_rows(d, &items, x, y, scale, alpha, Some(self.menu.index), true, now);
+        }
+    }
+
+    fn draw_menu_rows(&mut self, d: &mut Draw, items: &[MenuItem], left: f32, top: f32, panel_scale: f32,
+        alpha: f32, selected: Option<usize>, interactive: bool, now: u32)
+    {
         for (i, item) in items.iter().enumerate() {
-            let focused = i == self.menu.index;
-            let press = self.pointer_region(PointerRegion::Menu(i, *item)).filter(|_| !self.reduce_motion)
-                .map_or(1.0, |target| self.button_press.scale_for(target, now));
-            let (w, h) = ((MENU_W - 2.0 * MENU_PAD) * press, MENU_ITEM_H * press);
-            let (cx, cy) = (left + MENU_W / 2.0, top + MENU_PAD + i as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0);
+            let focused = Some(i) == selected;
+            let press = if interactive {
+                self.pointer_region(PointerRegion::Menu(i, *item)).filter(|_| !self.reduce_motion)
+                    .map_or(1.0, |target| self.button_press.scale_for(target, now))
+            } else { 1.0 };
+            let scale = panel_scale * press;
+            let (w, h) = ((MENU_W - 2.0 * MENU_PAD) * scale, MENU_ITEM_H * scale);
+            let (cx, cy) = (left + MENU_W / 2.0 * panel_scale,
+                top + (MENU_PAD + i as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0) * panel_scale);
             let (x, y) = (cx - w / 2.0, cy - h / 2.0);
-            self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
-                rect: [x, y, w, h], radius: h / 2.0, tilt: None, turn: 0.0 });
+            if interactive && alpha > 0.05 {
+                self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
+                    rect: [x, y, w, h], radius: h / 2.0, tilt: None, turn: 0.0 });
+            }
             if focused {
                 d.fill(x, y, w, h, h / 2.0, [0.98, 0.98, 0.99, alpha]);
             }
@@ -3276,19 +3424,19 @@ impl Home {
                 _ => Some(FOLDER),
             };
             let ink = [style.ink[0], style.ink[1], style.ink[2], alpha];
-            let content = x + 15.0;
+            let content = x + 15.0 * scale;
             if let Some(path) = glyph {
                 let icon = d.glyph(path, 32, 1.8);
-                d.inked_picture(icon, content, cy - 16.0, 32.0, 32.0, ink);
+                d.inked_picture(icon, content, cy - 16.0 * scale, 32.0 * scale, 32.0 * scale, ink);
             }
             if *item == MenuItem::AddToFolder {
                 let icon = d.glyph(MENU_NEXT, 24, 1.8);
-                d.inked_picture(icon, x + w - 31.0, cy - 12.0, 24.0, 24.0, ink);
+                d.inked_picture(icon, x + w - 31.0 * scale, cy - 12.0 * scale, 24.0 * scale, 24.0 * scale, ink);
             }
             let label = self.menu_label(*item);
             if let Some(text) = d.text(label, style) {
-                let ink_scale = press.min((w - 92.0) / text.advance.max(1.0));
-                text.draw_scaled(d, content + 46.0, cy + 8.0 * ink_scale, ink_scale, alpha);
+                let ink_scale = scale.min((w - 92.0 * scale) / text.advance.max(1.0));
+                text.draw_scaled(d, content + 46.0 * scale, cy + 8.0 * ink_scale, ink_scale, alpha);
             }
         }
     }
@@ -3396,6 +3544,11 @@ impl Home {
             Self::tile_uniforms(d, tile, icon, (bx, by, w, h), 24.0 * scale * ink_scale, shadow, f);
             let (iw, ih) = Self::folder_icon_box(icon, w, h);
             d.p.tile.set2(c"u_icon_fit", iw, ih);
+            if !open {
+                // Fade the whole painted tile, not only its label. At the
+                // end of the close, only the real mini preview remains visible.
+                d.p.tile.set1(c"u_tile_opacity", v.clamp(0.0, 1.0) * alpha);
+            }
             d.p.tile.set1(c"u_turn", 0.0);
             d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
             if !self.hide_names {
@@ -3492,7 +3645,6 @@ impl Home {
         let asleep = self.sleep.at(now);
         let clock_alpha = self.status_alpha.at(now);
         let home_alpha = clock_alpha * (1.0 - (asleep * 2.0).min(1.0));
-        let panel_alpha = self.panel_alpha.at(now);
 
         let mut pictures: Vec<Option<(Tex, Tex)>> = Vec::with_capacity(self.tiles.len());
         for at in 0..self.tiles.len() {
@@ -3602,7 +3754,7 @@ impl Home {
             }
         }
         self.draw_folder(d, now);
-        self.draw_menu(d, panel_alpha, now);
+        self.draw_menu(d, now);
     }
 
     fn dock_bar_y(&self, now: u32) -> f32 {
@@ -4052,11 +4204,75 @@ mod tests {
     }
 
     #[test]
+    fn menu_and_tile_share_the_hold_spring_and_keep_the_neighbour_gap() {
+        let tile = [400.0, 300.0, 288.0, 172.8];
+        let gap = 22.0;
+        assert!((MENU_GAP_HOME - gap).abs() < 0.001);
+        assert!((MENU_GAP_FOLDER - 10.0).abs() < 0.001);
+        let press = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_PRESS_DIP)), launching: false };
+        let h = menu_height(3);
+        for now in [300, 340, 400, 475, 600, 650] {
+            let f = press.scale(now);
+            let [x, y, w, height] = menu_bounce_box(Some(tile), gap, 4, h, f);
+            assert!((x - (tile[0] + tile[2] * (1.0 + f) / 2.0) - gap).abs() < 0.001);
+            assert!((y - (tile[1] + tile[3] * (1.0 - f) / 2.0)).abs() < 0.001);
+            assert!((w / MENU_W - f).abs() < 0.001 && (height / h - f).abs() < 0.001);
+        }
+        let rightmost_tile = [1550.0, 340.0, 288.0, 172.8];
+        let [x, _, w, _] = menu_bounce_box(Some(rightmost_tile), gap, 4, h, 1.0);
+        assert!((rightmost_tile[0] - x - w - gap).abs() < 0.001);
+    }
+
+    #[test]
+    fn move_menu_slides_each_page_in_its_own_direction_with_no_readable_overlap() {
+        let mut home = Home::new();
+        home.tiles = vec![Tile { gradient: None, app: app("a"), bg: None, focus: Anim::still(1.0), motion: TileMotion::still(1.0) }];
+        home.engaged = true;
+        home.open_menu_at(false, 30);
+        assert_eq!(home.react_at(Key::Down, 310), None);
+        assert_eq!(home.react_at(Key::Right, 320), None);
+        let push = home.menu.slide.as_ref().unwrap();
+        let first = push.poses(320);
+        let mid = push.poses(425);
+        assert!(first[1].dx > 0.0 && mid[0].dx < 0.0);
+        assert_eq!(mid[1].alpha, 0.0);
+        for now in 320..740 {
+            let pose = push.poses(now);
+            assert!(pose[0].alpha <= 0.101 || pose[1].alpha <= 0.101);
+        }
+        let height = push.height(425);
+        assert_eq!(home.react_at(Key::Left, 425), None);
+        let pop = home.menu.slide.as_ref().unwrap();
+        let reversed = pop.poses(425);
+        assert_eq!([mid[0].dx, mid[1].dx], [reversed[0].dx, reversed[1].dx]);
+        assert_eq!(height, pop.height(425));
+        assert_eq!(home.menu.index, 1);
+        assert!(!home.menu.folders);
+        assert!(pop.poses(550)[1].dx > 0.0);
+        assert_eq!(pop.poses(845)[0].alpha, 1.0);
+    }
+
+    #[test]
+    fn closed_folder_mini_tiles_fit_square_artwork_without_cropping_it() {
+        let mut pixels = Decoded { rgba: vec![0; 40 * 40 * 4], w: 40, h: 40 };
+        // Mark the last few source rows, which a cover crop of a wide
+        // thumbnail would remove. The empty side remains the tile's plate.
+        for colour in pixels.rgba.chunks_exact_mut(4).skip(35 * 40) {
+            colour.copy_from_slice(&[255, 60, 30, 255]);
+        }
+        let mut dst = vec![0; 80 * 40 * 4];
+        scaled_into(&mut dst, 80, (0, 0, 80, 40), &pixels, 4.0, true);
+        let pix = |x: usize, y: usize| &dst[(y * 80 + x) * 4..][..4];
+        assert_eq!(pix(40, 37), &[255, 60, 30, 255]);
+        assert_eq!(pix(5, 37), &[0, 0, 0, 0]);
+    }
+
+    #[test]
     fn menu_is_beside_the_tile_and_uses_the_tallest_page_to_fit() {
-        assert_eq!(menu_place(Some([400.0, 300.0, 288.0, 172.8]), 4), (712.0, 300.0));
-        assert_eq!(menu_place(Some([1550.0, 990.0, 288.0, 172.8]), 4),
+        assert_eq!(menu_place(Some([400.0, 300.0, 288.0, 172.8]), 24.0, 4), (712.0, 300.0));
+        assert_eq!(menu_place(Some([1550.0, 990.0, 288.0, 172.8]), 24.0, 4),
             (1126.0, DESIGN_H - MENU_EDGE_Y - menu_height(4)));
-        assert_eq!(menu_place(Some([125.0, 10.0, 288.0, 172.8]), 4).1, MENU_EDGE_Y);
+        assert_eq!(menu_place(Some([125.0, 10.0, 288.0, 172.8]), 24.0, 4).1, MENU_EDGE_Y);
     }
 
     #[test]
