@@ -28,10 +28,18 @@ pub fn from_tv(input_status: &Value, has_tuner: bool) -> Vec<Input> {
     let live_tv = has_tuner.then(|| Input { app_id: LIVE_TV_APP.into(), label: "Live TV".into(), icon: LIVE_TV_ICON.into() });
     live_tv
         .into_iter()
-        .chain(devices.into_iter().map(|d| Input {
-            app_id: d["appId"].as_str().unwrap_or("").to_string(),
-            label: d["label"].as_str().unwrap_or("").to_string(),
-            icon: d["icon"].as_str().filter(|name| plain_icon_name(name)).unwrap_or(STAND_IN_ICON).to_string(),
+        .chain(devices.into_iter().map(|d| {
+            let app_id = d["appId"].as_str().unwrap_or("");
+            let icon = if app_id == crate::APP_ID {
+                LIVE_TV_ICON
+            } else {
+                d["icon"].as_str().filter(|name| plain_icon_name(name)).unwrap_or(STAND_IN_ICON)
+            };
+            Input {
+                app_id: app_id.to_string(),
+                label: d["label"].as_str().unwrap_or("").to_string(),
+                icon: icon.to_string(),
+            }
         }))
         .collect()
 }
@@ -76,6 +84,21 @@ mod tests {
         let names: Vec<(&str, &str)> = read.iter().map(|i| (i.label.as_str(), i.icon.as_str())).collect();
         assert_eq!(names, [("Live TV", "tv.png"), ("Chromecast", "HDMI_1.png"), ("Odd", "hdmigeneric.png"), ("HDMI 3", "HDMI_3.png")]);
         assert_eq!(from_tv(&status, false)[0].label, "Chromecast");
+    }
+
+    #[test]
+    fn lumen_home_input_reuses_the_tv_icon_without_renaming_or_changing_other_inputs() {
+        let input = json!({"devices": [
+            {"appId": crate::APP_ID, "id": "MVPD_IP-com.samrenfrew.lumen.native", "label": "Home", "port": 1,
+             "icon": "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native/icon.png"},
+            {"appId": "com.webos.app.hdmi3", "id": "HDMI_3", "label": "PC", "port": 3, "icon": "pc.png"},
+            {"appId": "example.app", "id": "MVPD_IP-example.app", "label": "Other", "port": 4, "icon": "hdmigeneric.png"}
+        ]});
+        let inputs = from_tv(&input, true);
+        assert_eq!(inputs[0].icon, "tv.png");
+        assert_eq!((&*inputs[1].app_id, &*inputs[1].label, &*inputs[1].icon), (crate::APP_ID, "Home", "tv.png"));
+        assert_eq!((&*inputs[2].label, &*inputs[2].icon), ("PC", "pc.png"));
+        assert_eq!((&*inputs[3].label, &*inputs[3].icon), ("Other", "hdmigeneric.png"));
     }
 
     #[test]
