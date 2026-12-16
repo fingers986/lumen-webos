@@ -258,6 +258,8 @@ pub const TILE_FRAGMENT: &str = r#"uniform sampler2D u_icon;
 uniform vec4 u_box;
 uniform float u_radius;
 uniform vec4 u_bg;
+uniform vec4 u_gradient_top;
+uniform vec3 u_gradient_bottom;
 uniform vec3 u_shadow;
 uniform float u_focus;
 uniform float u_wide;
@@ -301,6 +303,10 @@ void main() {
   float shadow = u_shadow.z * (1.0 - smoothstep(-0.6 * u_shadow.y, u_shadow.y, rr(p - vec2(0.0, u_shadow.x), hs, u_radius)));
   if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow); return; }
   vec4 face = vec4(u_bg.rgb * u_bg.a, u_bg.a);
+  if (u_gradient_top.a > 0.5) {
+    float v = clamp(p.y / u_box.w + 0.5, 0.0, 1.0);
+    face = vec4(mix(u_gradient_top.rgb, u_gradient_bottom, v), 1.0);
+  }
   if (u_wide > 0.5) {
     vec4 icon = texture2D(u_icon, p / u_box.zw + 0.5);
     face = vec4(icon.rgb, 1.0);

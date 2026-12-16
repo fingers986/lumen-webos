@@ -1822,6 +1822,8 @@ impl SettingsScreen {
         p.set1(c"u_radius", TILE_RADIUS * w / TILE_W);
         let [r, g, b, a] = tile_backdrop(bg, focus);
         p.set4(c"u_bg", r, g, b, a);
+        // Settings uses the same program, but keeps its existing tile background.
+        p.set4(c"u_gradient_top", 0.0, 0.0, 0.0, 0.0);
         p.set3(c"u_shadow", shadow);
         p.set1(c"u_focus", focus);
         p.set1(c"u_wide", if wide { 1.0 } else { 0.0 });

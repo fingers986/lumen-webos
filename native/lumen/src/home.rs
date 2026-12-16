@@ -1,6 +1,6 @@
 use crate::anim::{Anim, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL};
 use crate::tile_motion::{Axis, TileMotion};
-use crate::apps::{background_of, tile_backdrop};
+use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
 use crate::draw::{decoded, Decoded, Draw, Glass, Plate, Shape, Style};
 use crate::ffi::*;
@@ -319,6 +319,7 @@ struct Menu {
 struct Tile {
     app: Shown,
     bg: Option<[f32; 3]>,
+    gradient: Option<VerticalGradient>,
     focus: Anim,
     motion: TileMotion,
 }
@@ -660,7 +661,7 @@ impl ReorderVisual {
 
 pub struct Home {
     tiles: Vec<Tile>,
-    icon_backgrounds: HashMap<String, Option<[f32; 3]>>,
+    icon_backgrounds: HashMap<String, (Option<[f32; 3]>, Option<VerticalGradient>)>,
     pointer_tilt: Option<HoverTilt>,
     pointer_approach: Option<(usize, [f32; 4])>,
     directional_tilt: Option<DirectionalTilt>,
@@ -1168,7 +1169,7 @@ impl Home {
         self.pointer_areas.clear();
         self.cols = cols;
         self.bar_count = bar_count;
-        self.tiles = apps.into_iter().map(|app| Tile { bg: app.color.or_else(|| app.inside.is_some().then_some(FOLDER_COLOUR)), app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        self.tiles = apps.into_iter().map(|app| Tile { gradient: None, bg: app.color.or_else(|| app.inside.is_some().then_some(FOLDER_COLOUR)), app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         let kept = focused_id.and_then(|id| self.tiles.iter().position(|tile| tile.app.id == id));
         let near = || {
             let (row, col) = old_place;
@@ -1192,7 +1193,7 @@ impl Home {
     }
 
     fn folder_tiles(tile: &Tile) -> Vec<Tile> {
-        tile.app.inside.clone().unwrap_or_default().into_iter().map(|app| Tile { bg: app.color, app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect()
+        tile.app.inside.clone().unwrap_or_default().into_iter().map(|app| Tile { gradient: None, bg: app.color, app, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect()
     }
 
     fn focused_tile(&self) -> bool {
@@ -2419,12 +2420,13 @@ impl Home {
         Decoded { rgba, w: size as i32, h: size as i32 }
     }
 
-    fn icon_of(d: &mut Draw, tile: &mut Tile, backgrounds: &mut HashMap<String, Option<[f32; 3]>>) -> Tex {
+    fn icon_of(d: &mut Draw, tile: &mut Tile, backgrounds: &mut HashMap<String, (Option<[f32; 3]>, Option<VerticalGradient>)>) -> Tex {
         let key = icon_key(&tile.app.id);
         if let Some(icon) = d.pictures.find(&key) {
             // A reopened folder makes fresh Tiles while reusing its textures.
-            if let Some(bg) = backgrounds.get(&tile.app.id) {
-                tile.bg = *bg;
+            if let Some(&(bg, gradient)) = backgrounds.get(&tile.app.id) {
+                tile.bg = bg;
+                tile.gradient = gradient;
             }
             return icon;
         }
@@ -2435,7 +2437,8 @@ impl Home {
         } else {
             let from_file = tile.app.icon_file.as_deref().and_then(decoded);
             tile.bg = from_file.as_ref().and_then(|icon| background_of(&icon.rgba, icon.w as usize, icon.h as usize)).or(tile.app.color);
-            backgrounds.insert(tile.app.id.clone(), tile.bg);
+            tile.gradient = from_file.as_ref().and_then(|icon| vertical_icon_gradient(&icon.rgba, icon.w as usize, icon.h as usize));
+            backgrounds.insert(tile.app.id.clone(), (tile.bg, tile.gradient));
             from_file.unwrap_or_else(|| Self::monogram(d, &tile.app.title))
         };
         let picture = d.gfx.upload_rgba(&icon.rgba, icon.w, icon.h);
@@ -2450,6 +2453,12 @@ impl Home {
         p.set1(c"u_radius", radius);
         let [r, g, b, a] = tile_backdrop(tile.bg, focus);
         p.set4(c"u_bg", r, g, b, a);
+        if let Some([top, bottom]) = tile.gradient {
+            p.set4(c"u_gradient_top", top[0], top[1], top[2], 1.0);
+            p.set3(c"u_gradient_bottom", bottom);
+        } else {
+            p.set4(c"u_gradient_top", 0.0, 0.0, 0.0, 0.0);
+        }
         p.set3(c"u_shadow", shadow);
         p.set1(c"u_focus", focus);
         p.set1(c"u_wide", if tile.app.inside.is_some() || tile.app.id.starts_with(CHANNEL_PREFIX) { 1.0 } else { 0.0 });
@@ -3276,7 +3285,7 @@ impl Home {
                     d.let_go(|key| key == icon_key(&id) || key == tile_key(&id) || key.starts_with(&format!("{}:", tile_key(&id))));
                     let color = (id != GUIDE_TILE).then(|| crate::card::colour_of(&s.name));
                     let title = if id == GUIDE_TILE { "Guide".to_string() } else { s.name.clone() };
-                    Tile { bg: Some(color.unwrap_or(TILE_WITHOUT_COLOUR)), app: Shown { id, title, icon_file: s.logo.clone(), glyph: None, color, inside: None }, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }
+                    Tile { gradient: None, bg: Some(color.unwrap_or(TILE_WITHOUT_COLOUR)), app: Shown { id, title, icon_file: s.logo.clone(), glyph: None, color, inside: None }, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }
                 }
             };
             self.live.push(LiveTile { shown: s, tile });
@@ -3614,7 +3623,7 @@ mod tests {
     #[test]
     fn the_first_key_only_wakes_the_focus_and_up_from_the_bar_reaches_the_top_buttons() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { gradient: None, app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 3;
         assert_eq!(home.react(Key::Ok), None);
         assert!(home.engaged);
@@ -3631,7 +3640,7 @@ mod tests {
     fn opening_an_app_keeps_the_tile_at_its_current_focus_size() {
         for pointer in [false, true] {
             let mut home = Home::new();
-            home.tiles = vec![Tile { app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
+            home.tiles = vec![Tile { gradient: None, app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
             home.bar_count = 1;
             home.engaged = true;
             if pointer {
@@ -3649,7 +3658,7 @@ mod tests {
     #[test]
     fn hold_ok_lifts_an_app_and_the_arrows_ask_to_move_it() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { gradient: None, app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 3;
         home.engaged = true;
         home.moving = Some("b".into());
@@ -3665,7 +3674,7 @@ mod tests {
     #[test]
     fn hold_context_target_distinguishes_reordering_from_a_focused_folder_app() {
         let mut home = Home::new();
-        let tile = |id: &str| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
+        let tile = |id: &str| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
         home.tiles = vec![tile("a"), tile("b")];
         home.engaged = true;
         assert_eq!(home.hold_context_target(), None);
@@ -3694,7 +3703,7 @@ mod tests {
     #[test]
     fn uninstall_takes_a_second_ok() {
         let mut home = Home::new();
-        home.tiles = vec![Tile { app: app("bbc.iplayer.3.0"), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
+        home.tiles = vec![Tile { gradient: None, app: app("bbc.iplayer.3.0"), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
         home.bar_count = 1;
         home.engaged = true;
         home.moving = Some("bbc.iplayer.3.0".into());
@@ -3715,7 +3724,7 @@ mod tests {
     #[test]
     fn the_cursor_lifts_a_tile_before_a_second_hold_opens_its_menu() {
         let mut home = Home::new();
-        home.tiles = ["a", "b"].into_iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b"].into_iter().map(|id| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 2;
         for at in [0, 1] {
             paint_pointer_tile(&mut home, at, 0);
@@ -3752,7 +3761,7 @@ mod tests {
     #[test]
     fn the_pointer_finds_only_painted_tiles_and_never_scrolls_the_home_view() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 6;
         for at in [0, 1, 6] {
             paint_pointer_tile(&mut home, at, 0);
@@ -3778,7 +3787,7 @@ mod tests {
 
     fn hover_home(dock: bool, at: usize) -> Home {
         let mut home = Home::new();
-        home.tiles = (0..12).map(|id| Tile { app: app(&id.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = (0..12).map(|id| Tile { gradient: None, app: app(&id.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 6;
         home.dock = dock;
         home.engaged = true;
@@ -4254,7 +4263,7 @@ mod tests {
     fn tilt_stays_continuous_past_the_resting_edge_of_a_lifted_tile() {
         for (dock, at) in [(false, 0), (false, 6), (true, 0)] {
             let mut home = Home::new();
-            home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+            home.tiles = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|id| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
             home.bar_count = 6;
             home.dock = dock;
             home.engaged = true;
@@ -4308,7 +4317,7 @@ mod tests {
     #[test]
     fn the_pointer_hits_only_the_visible_dock_tiles_and_tracks_app_identity() {
         let mut home = Home::new();
-        home.tiles = ["a", "b"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b"].iter().map(|id| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 2;
         home.dock = true;
         paint_pointer_tile(&mut home, 0, 0);
@@ -4322,7 +4331,7 @@ mod tests {
     #[test]
     fn folder_and_context_pointer_hits_do_not_fall_through_to_the_home_focus() {
         let mut home = Home::new();
-        let make_tile = |id: &str| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
+        let make_tile = |id: &str| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
         home.tiles = vec![make_tile("old")];
         home.bar_count = 1;
         paint_pointer_tile(&mut home, 0, 0);
@@ -4345,7 +4354,7 @@ mod tests {
     #[test]
     fn home_pointer_cannot_retarget_a_dpad_move_and_menu_hits_expire_on_submenu_change() {
         let mut home = Home::new();
-        home.tiles = vec![Tile { app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
+        home.tiles = vec![Tile { gradient: None, app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }];
         home.bar_count = 1;
         home.engaged = true;
         paint_pointer_tile(&mut home, 0, 0);
@@ -4433,7 +4442,7 @@ mod tests {
     fn dpad_focus_lifts_like_cursor_but_never_reuses_its_tilt() {
         fn app_home() -> Home {
             let mut home = Home::new();
-            home.tiles = ["a", "b"].iter().map(|id| Tile { app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+            home.tiles = ["a", "b"].iter().map(|id| Tile { gradient: None, app: app(id), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
             home.bar_count = 2;
             home.engaged = true;
             home.settle(0);
@@ -4458,7 +4467,7 @@ mod tests {
     #[test]
     fn wheel_scrolls_home_rows_without_moving_or_animating_focus() {
         let mut home = Home::new();
-        home.tiles = (0..30).map(|id| Tile { app: app(&id.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = (0..30).map(|id| Tile { gradient: None, app: app(&id.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 6;
         home.cols = 6;
         home.engaged = true;
@@ -4480,7 +4489,7 @@ mod tests {
     #[test]
     fn the_wheel_scrolls_only_overflowing_folder_rows_without_changing_the_selected_app() {
         let mut home = Home::new();
-        let tiles = (0..30).map(|id| Tile { app: app(&id.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        let tiles = (0..30).map(|id| Tile { gradient: None, app: app(&id.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.folder = Some(("Tools".into(), tiles));
         home.zone = Zone::Folder;
         home.folder_index = 2;
@@ -4515,10 +4524,10 @@ mod tests {
     #[test]
     fn down_from_the_last_row_reaches_live_tv_where_ok_opens_the_guide_or_a_channel() {
         let mut home = Home::new();
-        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.tiles = ["a", "b", "c"].iter().map(|id| Tile { gradient: None, app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
         home.bar_count = 3;
         let shown = |id: &str| LiveShown { id: id.into(), number: String::new(), name: id.into(), logo: None, now: None, next: None, loading: false };
-        home.live = [GUIDE_TILE, "1_41_1"].iter().map(|id| LiveTile { shown: shown(id), tile: Tile { app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) } }).collect();
+        home.live = [GUIDE_TILE, "1_41_1"].iter().map(|id| LiveTile { shown: shown(id), tile: Tile { gradient: None, app: app(id), bg: Some([0.0; 3]), focus: Anim::still(0.0), motion: TileMotion::still(0.0) } }).collect();
         home.engaged = true;
         home.react(Key::Right);
         home.react(Key::Down);

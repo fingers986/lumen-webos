@@ -158,6 +158,60 @@ pub fn background_of(rgba: &[u8], w: usize, h: usize) -> Option<[f32; 3]> {
     Some(votes[best?].1.map(|value| f32::from(value) / 255.0))
 }
 
+pub type VerticalGradient = [[f32; 3]; 2];
+
+/// Recognize a smooth, opaque vertical colour ramp shared by both sides.
+/// Rounded transparent edges and artwork in the middle are not samples.
+pub fn vertical_icon_gradient(rgba: &[u8], w: usize, h: usize) -> Option<VerticalGradient> {
+    if w < 32 || h < 32 || rgba.len() < w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    const XS: [usize; 4] = [16, 22, 78, 84];
+    const YS: [usize; 5] = [23, 38, 50, 62, 77];
+    let mut bands = [[0.0; 3]; YS.len()];
+    for (i, y) in YS.into_iter().enumerate() {
+        let py = ((h - 1) * y + 50) / 100;
+        let mut min = [255u8; 3];
+        let mut max = [0u8; 3];
+        let mut sum = [0u32; 3];
+        for x in XS {
+            let px = ((w - 1) * x + 50) / 100;
+            for row in py - 1..=py + 1 {
+                for col in px - 1..=px + 1 {
+                    let at = (row * w + col) * 4;
+                    if rgba[at + 3] < 250 {
+                        return None;
+                    }
+                    for c in 0..3 {
+                        let value = rgba[at + c];
+                        min[c] = min[c].min(value);
+                        max[c] = max[c].max(value);
+                        sum[c] += u32::from(value);
+                    }
+                }
+            }
+        }
+        if (0..3).any(|c| max[c] - min[c] > 3) {
+            return None;
+        }
+        bands[i] = sum.map(|value| value as f32 / 36.0);
+    }
+    let first = bands[0];
+    let last = bands[bands.len() - 1];
+    let delta = std::array::from_fn::<_, 3, _>(|c| last[c] - first[c]);
+    // Subtle edge shading, quantization, and nearly solid colours stay flat.
+    if !delta.iter().any(|d| d.abs() >= 10.0) {
+        return None;
+    }
+    let at = |y: f32, c: usize| first[c] + delta[c] * ((y - 23.0) / 54.0);
+    for (y, band) in YS.into_iter().zip(bands) {
+        if (0..3).any(|c| (band[c] - at(y as f32, c)).abs() > 3.0) {
+            return None;
+        }
+    }
+    Some([0.0, 100.0].map(|y| std::array::from_fn(|c| at(y, c).clamp(0.0, 255.0) / 255.0)))
+}
+
 pub fn tile_backdrop(colour: Option<[f32; 3]>, focus: f32) -> [f32; 4] {
     match colour {
         Some([r, g, b]) => [r, g, b, 1.0],
@@ -169,6 +223,45 @@ pub fn tile_backdrop(colour: Option<[f32; 3]>, focus: f32) -> [f32; 4] {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn detects_mahta_like_vertical_background_behind_the_logo() {
+        let rgba = gradient_icon(|x, y| {
+            if (35..65).contains(&x) && (25..75).contains(&y) {
+                return [255, 20, 120, 255];
+            }
+            let alpha = if (x < 9 || x > 90) && (y < 9 || y > 90) { 96 } else { 255 };
+            [34 - (13 * y / 99) as u8, 41 - (17 * y / 99) as u8, 51 - (22 * y / 99) as u8, alpha]
+        });
+        let [top, bottom] = vertical_icon_gradient(&rgba, 100, 100).unwrap();
+        for c in 0..3 {
+            assert!(top[c] > bottom[c]);
+        }
+        assert!((top[2] * 255.0 - 51.0).abs() < 2.0);
+        assert!((bottom[2] * 255.0 - 29.0).abs() < 2.0);
+    }
+
+    fn gradient_icon(mut pixel: impl FnMut(usize, usize) -> [u8; 4]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(100 * 100 * 4);
+        for y in 0..100 {
+            for x in 0..100 {
+                rgba.extend(pixel(x, y));
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn flat_transparent_and_unreliable_edges_keep_the_existing_backdrop() {
+        let flat = gradient_icon(|x, y| [0, 0, 0, if x < 4 || y < 4 { 128 } else { 255 }]);
+        let transparent = gradient_icon(|_, y| [20, 20, 34 - (y / 4) as u8, 180]);
+        let horizontal = gradient_icon(|x, _| [20, 20, 20 + (x / 3) as u8, 255]);
+        let one_side = gradient_icon(|x, y| [10, 10, if x < 30 { 70 - (y / 3) as u8 } else { 50 }, 255]);
+        let hard_stop = gradient_icon(|_, y| [10, 10, if y < 50 { 75 } else { 15 }, 255]);
+        for image in [flat, transparent, horizontal, one_side, hard_stop] {
+            assert_eq!(vertical_icon_gradient(&image, 100, 100), None);
+        }
+    }
 
     fn known() -> Vec<Known> {
         catalogue("youtube.leanback.v4\tYouTube\tyoutube.leanback.v4.png\t\ncom.webos.app.discovery\tApp Store\t\t#a50034\n")
