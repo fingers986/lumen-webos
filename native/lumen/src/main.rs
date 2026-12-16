@@ -196,10 +196,12 @@ fn wheel_rows(y: i32, direction: u32) -> i32 {
     if direction == SDL_MOUSEWHEEL_FLIPPED { y } else { y.saturating_neg() }
 }
 
-fn is_saver_dismiss_input(event: &SDL_Event) -> bool {
+fn is_saver_dismiss_input(event: &SDL_Event, saver_open: bool) -> bool {
     unsafe {
         match event.kind {
-            SDL_KEYDOWN | SDL_MOUSEBUTTONDOWN => true,
+            // When a saver is already open, let its existing photo controls handle Left/Right.
+            SDL_KEYDOWN => !saver_open || !matches!(event.key.keysym.sym, SDLK_LEFT | SDLK_RIGHT),
+            SDL_MOUSEBUTTONDOWN => true,
             SDL_MOUSEMOTION => event.motion.xrel != 0 || event.motion.yrel != 0,
             SDL_MOUSEWHEEL => event.wheel.x != 0 || event.wheel.y != 0,
             // Ignore focus notifications, synthetic zero movement and release of
@@ -2186,7 +2188,7 @@ fn run() -> i32 {
         let mut e = SDL_Event { padding: [0; 7] };
         let mut waited = unsafe { if wait_ms > 0 { SDL_WaitEventTimeout(&mut e, wait_ms as c_int) } else { SDL_PollEvent(&mut e) } };
         while waited != 0 {
-            if !app.hidden && (app.saver.is_some() || app.saver_at.is_some()) && is_saver_dismiss_input(&e) {
+            if !app.hidden && (app.saver.is_some() || app.saver_at.is_some()) && is_saver_dismiss_input(&e, app.saver.is_some()) {
                 // Only wheel activity also reaches Home; do not click through.
                 let rows = if unsafe { e.kind } == SDL_MOUSEWHEEL {
                     let (y, direction) = unsafe { (e.wheel.y, e.wheel.direction) };
@@ -2422,23 +2424,36 @@ mod tests {
         let mut event = SDL_Event { padding: [0; 7] };
         for kind in [SDL_KEYDOWN, SDL_MOUSEBUTTONDOWN] {
             event.kind = kind;
-            assert!(is_saver_dismiss_input(&event));
+            assert!(is_saver_dismiss_input(&event, true));
         }
         for kind in [SDL_KEYUP, SDL_MOUSEBUTTONUP, SDL_WINDOWEVENT, SDL_MOUSEMOTION, SDL_MOUSEWHEEL] {
             event.kind = kind;
-            assert!(!is_saver_dismiss_input(&event));
+            assert!(!is_saver_dismiss_input(&event, true));
         }
         event.kind = SDL_MOUSEMOTION;
         event.motion.yrel = -1;
-        assert!(is_saver_dismiss_input(&event));
+        assert!(is_saver_dismiss_input(&event, true));
 
         let mut wheel = SDL_Event { padding: [0; 7] };
         wheel.kind = SDL_MOUSEWHEEL;
         wheel.wheel.x = 1;
-        assert!(is_saver_dismiss_input(&wheel));
+        assert!(is_saver_dismiss_input(&wheel, true));
         wheel.wheel.x = 0;
         wheel.wheel.y = -1;
-        assert!(is_saver_dismiss_input(&wheel));
+        assert!(is_saver_dismiss_input(&wheel, true));
+    }
+
+    #[test]
+    fn left_and_right_reach_the_open_savers_photo_controls() {
+        let mut event = SDL_Event { padding: [0; 7] };
+        event.kind = SDL_KEYDOWN;
+        for sym in [SDLK_LEFT, SDLK_RIGHT] {
+            event.key.keysym.sym = sym;
+            assert!(!is_saver_dismiss_input(&event, true));
+            assert!(is_saver_dismiss_input(&event, false));
+        }
+        event.key.keysym.sym = SDLK_UP;
+        assert!(is_saver_dismiss_input(&event, true));
     }
 
     #[test]
