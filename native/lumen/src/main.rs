@@ -191,6 +191,11 @@ fn preview_app_order(order: &[String], visible: &HashSet<String>, id: &str, by: 
     }).collect())
 }
 
+fn wheel_rows(y: i32, direction: u32) -> i32 {
+    // SDL reports positive y as up; a flipped device reverses it.
+    if direction == SDL_MOUSEWHEEL_FLIPPED { y } else { y.saturating_neg() }
+}
+
 fn is_saver_dismiss_input(event: &SDL_Event) -> bool {
     unsafe {
         match event.kind {
@@ -1200,8 +1205,9 @@ impl App {
         self.pointer_press = None;
         let now = ticks();
         self.touched_at = now;
-        if self.wake_idle_dock(now) || self.held_since.is_some()
-            || self.saver.is_some() || self.saver_at.is_some() || self.lab.is_some()
+        // A wheel tick wakes Home's idle view and still scrolls the same tick.
+        self.wake_idle_dock(now);
+        if self.held_since.is_some() || self.saver.is_some() || self.saver_at.is_some() || self.lab.is_some()
         {
             return;
         }
@@ -2181,8 +2187,15 @@ fn run() -> i32 {
         let mut waited = unsafe { if wait_ms > 0 { SDL_WaitEventTimeout(&mut e, wait_ms as c_int) } else { SDL_PollEvent(&mut e) } };
         while waited != 0 {
             if !app.hidden && (app.saver.is_some() || app.saver_at.is_some()) && is_saver_dismiss_input(&e) {
-                // Consume the wake input instead of passing it to a photo or Home.
-                app.touched_at = ticks();
+                // Only wheel activity also reaches Home; do not click through.
+                let rows = if unsafe { e.kind } == SDL_MOUSEWHEEL {
+                    let (y, direction) = unsafe { (e.wheel.y, e.wheel.direction) };
+                    wheel_rows(y, direction)
+                } else {
+                    0
+                };
+                let now = ticks();
+                app.touched_at = now;
                 app.pointer_entry_pending = false;
                 app.pointer_press = None;
                 app.held_since = None;
@@ -2193,6 +2206,14 @@ fn run() -> i32 {
                 } else {
                     app.close_saver();
                     app.redraw = true;
+                }
+                if rows != 0 && !app.on_its_own() && app.screen.is_none()
+                    && app.guide.is_none() && app.lab.is_none() && app.panel.is_none()
+                {
+                    // Start Home's own scroll beneath the fading saver so the
+                    // first tick isn't lost, even when the saver fades out.
+                    app.home.wake(now);
+                    app.redraw |= app.home.wheel(rows, &app.draw.look, now);
                 }
                 if !app.running {
                     break;
@@ -2230,8 +2251,7 @@ fn run() -> i32 {
                 }
                 SDL_MOUSEWHEEL => {
                     let (y, direction) = unsafe { (e.wheel.y, e.wheel.direction) };
-                    // SDL reports positive y as up; a flipped device reverses it.
-                    app.wheel(if direction == SDL_MOUSEWHEEL_FLIPPED { y } else { y.saturating_neg() });
+                    app.wheel(wheel_rows(y, direction));
                 }
                 SDL_KEYUP => {
                     let (sym, scancode) = unsafe { (e.key.keysym.sym, e.key.keysym.scancode) };
@@ -2409,18 +2429,24 @@ mod tests {
             assert!(!is_saver_dismiss_input(&event));
         }
         event.kind = SDL_MOUSEMOTION;
-        unsafe { event.motion.yrel = -1; }
+        event.motion.yrel = -1;
         assert!(is_saver_dismiss_input(&event));
 
         let mut wheel = SDL_Event { padding: [0; 7] };
         wheel.kind = SDL_MOUSEWHEEL;
-        unsafe { wheel.wheel.x = 1; }
+        wheel.wheel.x = 1;
         assert!(is_saver_dismiss_input(&wheel));
-        unsafe {
-            wheel.wheel.x = 0;
-            wheel.wheel.y = -1;
-        }
+        wheel.wheel.x = 0;
+        wheel.wheel.y = -1;
         assert!(is_saver_dismiss_input(&wheel));
+    }
+
+    #[test]
+    fn idle_and_saver_wheels_use_the_same_rows_and_direction() {
+        assert_eq!(wheel_rows(-2, 0), 2);
+        assert_eq!(wheel_rows(2, 0), -2);
+        assert_eq!(wheel_rows(2, SDL_MOUSEWHEEL_FLIPPED), 2);
+        assert_eq!(wheel_rows(0, SDL_MOUSEWHEEL_FLIPPED), 0);
     }
 
     #[test]
