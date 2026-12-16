@@ -1844,7 +1844,11 @@ impl App {
         if let Some(panel) = self.panel.as_mut() {
             let fade = self.home.glass_wallpaper_fade_at(now);
             let veil = self.home.glass_home_veil_at(now);
-            self.draw.with_home_glass(fade, veil, parent_scene, controls, |d| panel.draw_with_submenu_scene(d, now, submenu_scene));
+            // Only the Control Center over the actual app grid needs the
+            // bounded lens. Its submenu draws in this same scoped pass.
+            self.draw.with_grid_control_glass(controls && parent_scene.is_some(), |d| {
+                d.with_home_glass(fade, veil, parent_scene, controls, |d| panel.draw_with_submenu_scene(d, now, submenu_scene));
+            });
         }
         if self.panel.as_ref().is_some_and(|p| p.closed(now)) {
             self.panel = None;

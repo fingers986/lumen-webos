@@ -177,6 +177,7 @@ pub struct Draw {
     glass_wallpaper_fade: Option<(Tex, f32)>,
     glass_home_veil: Option<(Tex, Tex, f32)>,
     glass_home_scene: Option<GlassScene>,
+    grid_control_glass: bool,
     pub veil_backdrop: Tex,
     pub(crate) veil_fade: Option<(Tex, f32)>,
     measures: HashMap<String, (f32, f32, f32)>,
@@ -267,6 +268,7 @@ impl Draw {
             glass_wallpaper_fade: None,
             glass_home_veil: None,
             glass_home_scene: None,
+            grid_control_glass: false,
             veil_backdrop: Tex::default(),
             veil_fade: None,
             measures: HashMap::new(),
@@ -461,6 +463,12 @@ impl Draw {
         self.glass_home_scene = before_scene;
     }
 
+    pub(crate) fn with_grid_control_glass(&mut self, enabled: bool, paint: impl FnOnce(&mut Self)) {
+        let previous = std::mem::replace(&mut self.grid_control_glass, enabled);
+        paint(self);
+        self.grid_control_glass = previous;
+    }
+
     pub fn glass(&self, g: &Glass) {
         self.glass_bent(g, 0.5, 1.0);
     }
@@ -487,6 +495,7 @@ impl Draw {
         }
         p.bind(0, c"u_glass", backdrop.tex);
         p.set2(c"u_depth", depth, bend);
+        p.set1(c"u_grid_control_glass", if self.grid_control_glass && self.liquid { 1.0 } else { 0.0 });
         p.set1(c"u_wall_fade", previous.map_or(1.0, |(_, fade)| fade));
         // Assign every sampler a distinct unit even when its branch is off.
         let (grid, old_grid, amount) = veil.unwrap_or((backdrop, backdrop, 0.0));

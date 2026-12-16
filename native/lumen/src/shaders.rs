@@ -447,6 +447,7 @@ uniform vec4 u_shape;
 uniform vec3 u_light;
 uniform vec2 u_side;
 uniform vec2 u_depth;
+uniform float u_grid_control_glass;
 uniform vec4 u_glass_uv;
 vec3 glass_sample(vec2 uv) {
   vec2 at = uv * u_glass_uv.xy + u_glass_uv.zw;
@@ -488,9 +489,23 @@ void main() {
   else {
     float bezel = min(u_bend.y, u_depth.x * min(hs.x, hs.y));
     float side = abs(n.x);
-    float e = clamp(1.0 + d / (bezel * mix(1.0, u_side.x, side)), 0.0, 1.0);
-    float lift = 1.0 - pow(max(1.0 - pow(e, u_shape.x), 0.0), 1.0 / u_shape.x);
-    vec2 off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.y - p * u_shape.y) / vec2(1920.0, 1080.0);
+    float bevel = bezel * mix(1.0, u_side.x, side);
+    vec2 off;
+    if (u_grid_control_glass > 0.5) {
+      // Keep sampling in order along the normal: smoothstep's slope is at
+      // most 1.5, so 0.55 of the band leaves headroom even with magnification.
+      // The bend must also reach zero before a rounded cap's normal reverses.
+      float band = max(0.0001, min(bevel, r));
+      float e = clamp(1.0 + d / band, 0.0, 1.0);
+      float bend_px = mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.y;
+      float max_bend = 0.55 * band * (1.0 - max(0.0, u_shape.y));
+      float travel = smoothstep(0.0, 1.0, e) * clamp(bend_px, -max_bend, max_bend);
+      off = (-n * travel - p * u_shape.y) / vec2(1920.0, 1080.0);
+    } else {
+      float e = clamp(1.0 + d / bevel, 0.0, 1.0);
+      float lift = 1.0 - pow(max(1.0 - pow(e, u_shape.x), 0.0), 1.0 / u_shape.x);
+      off = (-n * lift * mix(1.0, u_side.y, side) * u_bend.x * u_depth.y * bezel / u_bend.y - p * u_shape.y) / vec2(1920.0, 1080.0);
+    }
     seen = glass_sample(v_uv + off);
   }
   float grey = dot(seen, vec3(0.299, 0.587, 0.114));
