@@ -1201,14 +1201,16 @@ impl App {
     }
 
     fn wheel(&mut self, rows: i32) {
-        if rows == 0 || self.hidden || self.quit_at.is_some() {
+        if self.hidden || self.quit_at.is_some() {
             return;
         }
         self.pointer_press = None;
         let now = ticks();
         self.touched_at = now;
-        // A wheel tick wakes Home's idle view and still scrolls the same tick.
-        self.wake_idle_dock(now);
+        // Consume the wake tick and repeats while the idle view is fading.
+        if self.wake_idle_dock(now) || self.home.idle_wallpaper_in_view(now) || rows == 0 {
+            return;
+        }
         if self.held_since.is_some() || self.saver.is_some() || self.saver_at.is_some() || self.lab.is_some()
         {
             return;
@@ -2189,13 +2191,7 @@ fn run() -> i32 {
         let mut waited = unsafe { if wait_ms > 0 { SDL_WaitEventTimeout(&mut e, wait_ms as c_int) } else { SDL_PollEvent(&mut e) } };
         while waited != 0 {
             if !app.hidden && (app.saver.is_some() || app.saver_at.is_some()) && is_saver_dismiss_input(&e, app.saver.is_some()) {
-                // Only wheel activity also reaches Home; do not click through.
-                let rows = if unsafe { e.kind } == SDL_MOUSEWHEEL {
-                    let (y, direction) = unsafe { (e.wheel.y, e.wheel.direction) };
-                    wheel_rows(y, direction)
-                } else {
-                    0
-                };
+                // Dismissal is consumed here; never scroll or click through.
                 let now = ticks();
                 app.touched_at = now;
                 app.pointer_entry_pending = false;
@@ -2208,14 +2204,6 @@ fn run() -> i32 {
                 } else {
                     app.close_saver();
                     app.redraw = true;
-                }
-                if rows != 0 && !app.on_its_own() && app.screen.is_none()
-                    && app.guide.is_none() && app.lab.is_none() && app.panel.is_none()
-                {
-                    // Start Home's own scroll beneath the fading saver so the
-                    // first tick isn't lost, even when the saver fades out.
-                    app.home.wake(now);
-                    app.redraw |= app.home.wheel(rows, &app.draw.look, now);
                 }
                 if !app.running {
                     break;
@@ -2252,8 +2240,10 @@ fn run() -> i32 {
                     app.pointer_up(x, y, button);
                 }
                 SDL_MOUSEWHEEL => {
-                    let (y, direction) = unsafe { (e.wheel.y, e.wheel.direction) };
-                    app.wheel(wheel_rows(y, direction));
+                    let (x, y, direction) = unsafe { (e.wheel.x, e.wheel.y, e.wheel.direction) };
+                    if x != 0 || y != 0 {
+                        app.wheel(wheel_rows(y, direction));
+                    }
                 }
                 SDL_KEYUP => {
                     let (sym, scancode) = unsafe { (e.key.keysym.sym, e.key.keysym.scancode) };
@@ -2457,7 +2447,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_and_saver_wheels_use_the_same_rows_and_direction() {
+    fn regular_home_wheel_preserves_direction() {
         assert_eq!(wheel_rows(-2, 0), 2);
         assert_eq!(wheel_rows(2, 0), -2);
         assert_eq!(wheel_rows(2, SDL_MOUSEWHEEL_FLIPPED), 2);
