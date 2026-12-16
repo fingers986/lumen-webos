@@ -1,4 +1,4 @@
-use crate::anim::{Anim, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL};
+use crate::anim::{Anim, ButtonPress, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL};
 use crate::tile_motion::{Axis, TileMotion};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
@@ -710,6 +710,7 @@ pub struct Home {
     zone: Zone,
     top_index: usize,
     top: [Spring; 3],
+    button_press: ButtonPress<HomePointerTarget>,
     moving: Option<String>,
     reorder_visual: Option<ReorderVisual>,
     menu: Menu,
@@ -1036,6 +1037,7 @@ impl Home {
             zone: Zone::Rows,
             top_index: 0,
             top: [Spring::still(0.0); 3],
+            button_press: ButtonPress::default(),
             moving: None,
             reorder_visual: None,
             menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None },
@@ -2150,8 +2152,47 @@ impl Home {
             .or_else(|| self.returning_tilts.iter().find(|r| r.tile == at).and_then(|r| r.at(now)))
     }
 
+    pub(crate) fn focused_button_target(&self) -> Option<HomePointerTarget> {
+        if !self.engaged || self.dock || self.lab.is_some() {
+            return None;
+        }
+        let region = match self.zone {
+            Zone::Top => PointerRegion::Top(self.top_index),
+            Zone::Menu => PointerRegion::Menu(self.menu.index, *self.current_menu().get(self.menu.index)?),
+            _ => return None,
+        };
+        self.pointer_region(region)
+    }
+
+    pub(crate) fn start_button_press(&mut self, target: HomePointerTarget, now: u32) -> bool {
+        if self.reduce_motion || !matches!(target.region, PointerRegion::Top(_) | PointerRegion::Menu(..))
+            || self.pointer_region(target.region) != Some(target)
+        {
+            return false;
+        }
+        self.button_press.trigger(target, now);
+        true
+    }
+
+    pub(crate) fn pointer_button_ok(&mut self, d: &Draw, target: HomePointerTarget, now: u32) -> Option<Action> {
+        if self.pointer_region(target.region) != Some(target) {
+            return None;
+        }
+        self.activate_pointer_region(d, target.region, now)
+    }
+
+    pub(crate) fn pulse_shortcut(&mut self, x: f32, y: f32, now: u32) {
+        if let Some(target) = self.pointer_hit(x, y, now).filter(|t| matches!(t.region, PointerRegion::Top(_))) {
+            self.start_button_press(target, now);
+        }
+    }
+
     pub(crate) fn pointer_ok(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> Option<Action> {
         let target = self.pointer_hit(x, y, now)?.region;
+        self.activate_pointer_region(d, target, now)
+    }
+
+    fn activate_pointer_region(&mut self, d: &Draw, target: PointerRegion, now: u32) -> Option<Action> {
         if matches!(target, PointerRegion::Dock(_)) {
             return None;
         }
@@ -2400,6 +2441,7 @@ impl Home {
             || self.live_offset.busy(now)
             || self.preview_loading.is_some()
             || self.top.iter().any(|b| b.busy(now))
+            || (!self.reduce_motion && self.button_press.active(now))
             || self.folder_motion.busy(now)
             || (!self.reduce_motion && self.reorder_visual.as_ref().is_some_and(|v| v.active(now)))
             || self.toast.is_some()
@@ -2453,6 +2495,7 @@ impl Home {
     }
 
     pub fn hidden(&mut self, d: &mut Draw) {
+        self.button_press.clear();
         self.tile_hover = TileHover::Navigation;
         self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.idle_print_scene);
@@ -3008,7 +3051,15 @@ impl Home {
             return;
         }
         let focus: Vec<f32> = (0..TOP_ITEMS.len()).map(|at| self.pill_focus(at, now)).collect();
-        let shapes: Vec<_> = (0..TOP_ITEMS.len()).map(|at| self.top_shape(at, focus[at], alpha)).collect();
+        let shapes: Vec<_> = (0..TOP_ITEMS.len()).map(|at| {
+            let mut shape = self.top_shape(at, focus[at], alpha);
+            if let Some(target) = self.pointer_region(PointerRegion::Top(at)).filter(|_| !self.reduce_motion) {
+                let scale = self.button_press.scale_for(target, now);
+                shape.hw *= scale;
+                shape.hh *= scale;
+            }
+            shape
+        }).collect();
         d.liquid_glass_transition(&shapes, &[], d.look.cc_merge, 3.0, self.glass_wallpaper_fade_at(now));
         for (at, (_, text, glyph)) in TOP_ITEMS.iter().enumerate() {
             let f = focus[at];
@@ -3052,7 +3103,9 @@ impl Home {
         let (fade, veil) = (self.glass_wallpaper_fade_at(now), self.glass_home_veil_at(now));
         d.with_home_glass(fade, veil, scene, true, |d| for (i, item) in items.iter().enumerate() {
             let focused = i == self.menu.index;
-            let scale = if focused { MENU_LIFT } else { 1.0 };
+            let press = self.pointer_region(PointerRegion::Menu(i, *item)).filter(|_| !self.reduce_motion)
+                .map_or(1.0, |target| self.button_press.scale_for(target, now));
+            let scale = (if focused { MENU_LIFT } else { 1.0 }) * press;
             let (w, h) = (MENU_W * scale, MENU_ITEM_H * scale);
             let (cx, cy) = (left + MENU_W / 2.0, top + i as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0);
             let f = if focused { 1.0 } else { 0.0 };
@@ -4659,6 +4712,28 @@ mod tests {
         home.zone = Zone::Rows;
         home.moving = Some("test-app".into());
         assert!(!home.can_hide_idle_dock());
+    }
+
+    #[test]
+    fn only_home_buttons_not_tiles_can_arm_press_feedback() {
+        let mut home = Home::new();
+        home.tiles.push(Tile { gradient: None, app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) });
+        home.bar_count = 1;
+        home.engaged = true;
+        let tile = home.pointer_region(PointerRegion::Tile(0)).unwrap();
+        assert!(home.focused_button_target().is_none());
+        assert!(!home.start_button_press(tile, 0));
+        home.zone = Zone::Top;
+        for at in 0..TOP_ITEMS.len() {
+            home.top_index = at;
+            let button = home.focused_button_target().unwrap();
+            assert_eq!(button.region, PointerRegion::Top(at));
+            assert!(home.start_button_press(button, 100));
+            assert!(home.button_press.scale_for(button, 148) < 1.0);
+            assert_eq!(home.button_press.scale_for(tile, 148), 1.0);
+        }
+        home.reduce_motion = true;
+        assert!(!home.start_button_press(home.focused_button_target().unwrap(), 300));
     }
 
     #[test]

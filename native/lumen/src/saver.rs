@@ -1,3 +1,4 @@
+use crate::anim::ButtonPress;
 use crate::compose::{self, Placed};
 use crate::draw::{Decoded, Draw, Style};
 use crate::ffi::*;
@@ -132,6 +133,7 @@ pub struct Saver {
     ahead: Tex,
     stepped_from: Option<(Tex, u32, u32, u32)>,
     pointer: Option<PhotoPointer>,
+    arrow_press: ButtonPress<Key>,
     swap_at: u32,
     leaving_at: Option<u32>,
     ask_at: Option<u32>,
@@ -250,6 +252,7 @@ impl Saver {
             ahead: Tex::default(),
             stepped_from: None,
             pointer: None,
+            arrow_press: ButtonPress::default(),
             swap_at: 0,
             leaving_at: None,
             ask_at: fetching.then_some(now),
@@ -451,8 +454,15 @@ impl Saver {
         let _ = std::fs::remove_file(showing_flag());
     }
 
+    fn flash_arrow(&mut self, key: Key, now: u32) {
+        if !self.setup.reduce_motion && self.arrow_available(key, now) {
+            self.arrow_press.trigger(key, now);
+        }
+    }
+
     pub fn key(&mut self, d: &mut Draw, key: Key, now: u32) -> Outcome {
         if self.shown.tex != 0 && self.leaving_at.is_none() {
+            self.flash_arrow(key, now);
             match key {
                 Key::Left => self.step_back(d, now),
                 Key::Right => self.step_forward(now, STEP_MS),
@@ -495,7 +505,7 @@ impl Saver {
     pub fn moving(&self, now: u32) -> bool {
         let fading_in = self.shown_at.is_some_and(|at| now.wrapping_sub(at) < self.fade_ms(FADE_IN_MS) + 50);
         let crossfading = !self.gone_back() && self.incoming.tex != 0 && now >= self.swap_at;
-        fading_in || crossfading || self.stepped_from.is_some() || self.leaving_at.is_some()
+        fading_in || crossfading || self.stepped_from.is_some() || self.leaving_at.is_some() || self.arrow_press.active(now)
     }
 
     #[cfg(feature = "dev")]
@@ -541,17 +551,27 @@ impl Saver {
     }
 
     fn draw_photo_arrows(&self, d: &mut Draw, now: u32, alpha: f32) {
-        let Some(pointer) = self.active_pointer(now) else { return };
-        let hovered = self.arrow_at(pointer.x, pointer.y, now);
+        if self.leaving_at.is_some() {
+            return;
+        }
+        let pointer = self.active_pointer(now);
+        let hovered = pointer.and_then(|p| self.arrow_at(p.x, p.y, now));
         for (key, cx, path) in PHOTO_ARROWS {
-            if !self.arrow_available(key, now) {
+            let press = self.arrow_press.sample_for(key, now);
+            let normally_visible = pointer.is_some() && self.arrow_available(key, now);
+            if !normally_visible && press == 0.0 {
                 continue;
             }
+            // Keep the pressed arrow for this pulse even when stepping the
+            // photo swapped the available direction. Hit regions are unchanged.
+            let alpha = alpha * if normally_visible { 1.0 } else { press };
             let strength = if hovered == Some(key) { 0.65 } else { 0.42 };
-            let diameter = ARROW_RADIUS * 2.0;
-            Self::rect(d, (cx - ARROW_RADIUS, ARROW_Y - ARROW_RADIUS, diameter, diameter), ARROW_RADIUS, [0.0; 3], alpha * strength);
+            let scale = self.arrow_press.scale_for(key, now);
+            let radius = ARROW_RADIUS * scale;
+            let glyph_size = 30.0 * scale;
+            Self::rect(d, (cx - radius, ARROW_Y - radius, radius * 2.0, radius * 2.0), radius, [0.0; 3], alpha * strength);
             let glyph = d.glyph(path, 30, 2.4);
-            d.inked_picture(glyph, cx - 15.0, ARROW_Y - 15.0, 30.0, 30.0, [1.0, 1.0, 1.0, alpha]);
+            d.inked_picture(glyph, cx - glyph_size / 2.0, ARROW_Y - glyph_size / 2.0, glyph_size, glyph_size, [1.0, 1.0, 1.0, alpha]);
         }
     }
 
@@ -785,6 +805,22 @@ mod tests {
         assert!(saver.redraw_due(5 + POINTER_IDLE_MS));
         assert!(!saver.redraw_due(6 + POINTER_IDLE_MS));
         assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 6 + POINTER_IDLE_MS), Key::Ok);
+    }
+
+    #[test]
+    fn only_a_valid_photo_step_gets_feedback_and_it_does_not_open_a_cursor_target() {
+        let mut saver = saver_with_photo();
+        saver.previous.tex = 2;
+        saver.flash_arrow(Key::Left, 1000);
+        assert!(!saver.arrow_press.active(1048)); // Reduce Motion
+        saver.setup.reduce_motion = false;
+        saver.flash_arrow(Key::Right, 1050);
+        assert!(!saver.arrow_press.active(1098)); // No newer photo
+        saver.flash_arrow(Key::Left, 1100);
+        assert!(saver.arrow_press.scale_for(Key::Left, 1148) < 1.0);
+        assert_eq!(saver.arrow_press.scale_for(Key::Right, 1148), 1.0);
+        assert_eq!(saver.pointer_key(ARROW_INSET, ARROW_Y, 1148), Key::Ok);
+        assert!(!saver.arrow_press.active(1280));
     }
 
     #[test]

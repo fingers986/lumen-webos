@@ -1,3 +1,4 @@
+use crate::anim::ButtonPress;
 use crate::draw::{Draw, Style};
 use crate::home::Key;
 use crate::look::Look;
@@ -81,6 +82,19 @@ pub enum Outcome {
     Switched(Toggle, bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerTarget {
+    Button(usize),
+    Control(usize),
+    Reveal,
+}
+
+#[derive(Clone, Copy)]
+enum FinishPress {
+    Exit,
+    Hide,
+}
+
 pub struct Lab {
     at: usize,
     button: usize,
@@ -89,6 +103,9 @@ pub struct Lab {
     pub auto_move: bool,
     last_key: (Option<Key>, u32, u32),
     pointer: Option<(f32, f32)>,
+    feedback: ButtonPress<PointerTarget>,
+    finish_press: Option<FinishPress>,
+    reduce_motion: bool,
     auto_at: u32,
     auto_right: bool,
     frames: Vec<(u32, f64)>,
@@ -112,7 +129,11 @@ fn shown(value: f32, step: f32) -> String {
 
 impl Lab {
     pub fn new(now: u32) -> Lab {
-        Lab { at: 1, button: 0, hidden: false, show_focus: false, auto_move: false, last_key: (None, 0, 0), pointer: None, auto_at: now, auto_right: true, frames: Vec::new() }
+        Lab {
+            at: 1, button: 0, hidden: false, show_focus: false, auto_move: false,
+            last_key: (None, 0, 0), pointer: None, feedback: ButtonPress::default(),
+            finish_press: None, reduce_motion: false, auto_at: now, auto_right: true, frames: Vec::new(),
+        }
     }
 
     fn switch_on(&self, toggle: Toggle, liquid: bool) -> bool {
@@ -138,8 +159,27 @@ impl Lab {
         Outcome::Switched(toggle, on)
     }
 
-    fn press(&mut self, button: usize) -> Outcome {
+    pub(crate) fn set_reduce_motion(&mut self, enabled: bool) {
+        self.reduce_motion = enabled;
+        if enabled {
+            self.feedback.clear();
+        }
+    }
+
+    fn flash(&mut self, target: PointerTarget, now: u32) {
+        if !self.reduce_motion {
+            self.feedback.trigger(target, now);
+        }
+    }
+
+    fn press(&mut self, button: usize, now: u32) -> Outcome {
+        self.flash(PointerTarget::Button(button), now);
         match button {
+            0 | 2 if !self.reduce_motion => {
+                // Let the button show its feedback before its panel disappears.
+                self.finish_press = Some(if button == 0 { FinishPress::Exit } else { FinishPress::Hide });
+                Outcome::Stay
+            }
             0 => Outcome::Exit,
             1 => Outcome::Wallpaper,
             2 => {
@@ -147,6 +187,21 @@ impl Lab {
                 Outcome::Stay
             }
             _ => Outcome::Reset,
+        }
+    }
+
+    /// Applies Hide locally; returns true for Exit so the App can close the lab.
+    pub(crate) fn finish_press(&mut self, now: u32) -> bool {
+        if self.feedback.active(now) {
+            return false;
+        }
+        match self.finish_press.take() {
+            Some(FinishPress::Exit) => true,
+            Some(FinishPress::Hide) => {
+                self.hidden = true;
+                false
+            }
+            None => false,
         }
     }
 
@@ -162,6 +217,9 @@ impl Lab {
             self.hidden = false;
             return Outcome::Stay;
         }
+        if self.finish_press.is_some() {
+            return if key == Key::Back { Outcome::Exit } else { Outcome::Stay };
+        }
         let speed = self.speed(key, now);
         let last = CONTROLS.len();
         match key {
@@ -172,9 +230,12 @@ impl Lab {
                 let by = if key == Key::Right { 1 } else { BUTTONS.len() - 1 };
                 self.button = (self.button + by) % BUTTONS.len();
             }
-            Key::Ok if self.at == 0 => return self.press(self.button),
+            Key::Ok if self.at == 0 => return self.press(self.button, now),
             Key::Left | Key::Right | Key::Ok => match CONTROLS[self.at - 1] {
-                Control::Switch(toggle, _) => return self.flip(toggle, liquid),
+                Control::Switch(toggle, _) => {
+                    self.flash(PointerTarget::Control(self.at - 1), now);
+                    return self.flip(toggle, liquid);
+                }
                 Control::Slider { name, min, max, step, .. } => {
                     let now_value = look.get(name).unwrap_or(min);
                     let wanted = match (key, self.pointer.and_then(|(x, y)| self.track_value(x, y))) {
@@ -183,6 +244,7 @@ impl Lab {
                         (Key::Left, _) => now_value - step * speed,
                         _ => now_value + step * speed,
                     };
+                    self.flash(PointerTarget::Control(self.at - 1), now);
                     let value = rounded(wanted.clamp(min, max), step, min).clamp(min, max);
                     return if value == now_value { Outcome::Stay } else { Outcome::Set(name, value) };
                 }
@@ -222,6 +284,30 @@ impl Lab {
         Some(min + (max - min) * ((x - left) / TRACK_W).clamp(0.0, 1.0))
     }
 
+    pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<PointerTarget> {
+        if self.hidden {
+            return Some(PointerTarget::Reveal);
+        }
+        if self.finish_press.is_some() {
+            return None;
+        }
+        if (BUTTONS_Y..BUTTONS_Y + BUTTON_H).contains(&y) {
+            return Self::button_boxes().iter()
+                .position(|(left, w)| x >= *left && x <= left + w).map(PointerTarget::Button);
+        }
+        CONTROLS.iter().enumerate().find_map(|(index, control)| {
+            let (left, top) = Self::row_place(index);
+            let (start, end) = match control {
+                Control::Switch(..) => (left, left + COL_W),
+                Control::Slider { .. } => {
+                    let track = Self::track_x(index);
+                    (track - 20.0, track + TRACK_W + 20.0)
+                }
+            };
+            (x >= start && x <= end && y >= top && y < top + ROW_H).then_some(PointerTarget::Control(index))
+        })
+    }
+
     pub fn point(&mut self, x: f32, y: f32) -> bool {
         self.pointer = Some((x, y));
         if self.hidden {
@@ -255,8 +341,8 @@ impl Lab {
         self.auto_right = !self.auto_right;
     }
 
-    pub fn moving(&self) -> bool {
-        self.auto_move
+    pub fn moving(&self, now: u32) -> bool {
+        self.auto_move || self.finish_press.is_some() || self.feedback.active(now)
     }
 
     pub fn frame_shown(&mut self, now: u32, draw_ms: f64) {
@@ -288,16 +374,19 @@ impl Lab {
         json!({"screen": "glass lab", "focused": [focused], "timing": self.timing()})
     }
 
-    pub fn draw(&mut self, d: &mut Draw, liquid: bool) {
+    pub fn draw(&mut self, d: &mut Draw, liquid: bool, now: u32) {
         if self.hidden {
             return;
         }
         d.fill(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 36.0, [0.0, 0.0, 0.0, 0.58]);
         for (i, (x, w)) in Self::button_boxes().into_iter().enumerate() {
             let focused = self.at == 0 && self.button == i;
-            d.fill(x, BUTTONS_Y, w, BUTTON_H, BUTTON_H / 2.0, if focused { [0.95, 0.95, 0.96, 1.0] } else { [1.0, 1.0, 1.0, 0.14] });
+            let scale = self.feedback.scale_for(PointerTarget::Button(i), now);
+            let (cx, cy) = (x + w / 2.0, BUTTONS_Y + BUTTON_H / 2.0);
+            let (w, h) = (w * scale, BUTTON_H * scale);
+            d.fill(cx - w / 2.0, cy - h / 2.0, w, h, h / 2.0, if focused { [0.95, 0.95, 0.96, 1.0] } else { [1.0, 1.0, 1.0, 0.14] });
             if let Some(text) = d.text(BUTTONS[i], if focused { &BUTTON_ON } else { &BUTTON }) {
-                text.draw(d, x + w / 2.0 - text.advance / 2.0, BUTTONS_Y + 35.0, 1.0);
+                text.draw_scaled(d, cx - text.advance * scale / 2.0, cy + (35.0 - BUTTON_H / 2.0) * scale, scale, 1.0);
             }
         }
         let timing = self.timing();
@@ -315,6 +404,7 @@ impl Lab {
             }
             let middle = top + ROW_H / 2.0;
             let track = Self::track_x(index);
+            let scale = self.feedback.scale_for(PointerTarget::Control(index), now);
             match *control {
                 Control::Slider { name, label, min, max, step } => {
                     if let Some(text) = d.text_fit(label, &NAME, NAME_W) {
@@ -326,7 +416,7 @@ impl Lab {
                     d.fill(track, middle - thick / 2.0, TRACK_W, thick, thick / 2.0, [1.0, 1.0, 1.0, 0.14]);
                     let lit = if focused { 0.95 } else { 0.7 };
                     d.fill(track, middle - thick / 2.0, (TRACK_W * t).max(thick), thick, thick / 2.0, [lit, lit, lit, lit]);
-                    let knob = if focused { 22.0 } else { 16.0 };
+                    let knob = (if focused { 22.0 } else { 16.0 }) * scale;
                     d.fill(track + TRACK_W * t - knob / 2.0, middle - knob / 2.0, knob, knob, knob / 2.0, [lit, lit, lit, lit]);
                     if let Some(text) = d.text(&shown(value, step), &VALUE) {
                         text.draw(d, track + TRACK_W + 24.0, middle + 7.0, 1.0);
@@ -337,10 +427,12 @@ impl Lab {
                         text.draw(d, left, middle + 8.0, 1.0);
                     }
                     let on = self.switch_on(toggle, liquid);
-                    let (w, h) = (60.0, 32.0);
-                    d.fill(track, middle - h / 2.0, w, h, h / 2.0, if on { [0.20, 0.62, 0.36, 1.0] } else { [1.0, 1.0, 1.0, 0.22] });
-                    let knob = h - 6.0;
-                    let kx = if on { track + w - 3.0 - knob } else { track + 3.0 };
+                    let (w, h) = (60.0 * scale, 32.0 * scale);
+                    let x = track + (60.0 - w) / 2.0;
+                    d.fill(x, middle - h / 2.0, w, h, h / 2.0, if on { [0.20, 0.62, 0.36, 1.0] } else { [1.0, 1.0, 1.0, 0.22] });
+                    let inset = 3.0 * scale;
+                    let knob = h - 2.0 * inset;
+                    let kx = if on { x + w - inset - knob } else { x + inset };
                     d.fill(kx, middle - knob / 2.0, knob, knob, knob / 2.0, [0.96, 0.96, 0.97, 1.0]);
                     if let Some(text) = d.text(if on { "On" } else { "Off" }, &VALUE) {
                         text.draw(d, track + TRACK_W + 24.0, middle + 7.0, 1.0);
@@ -369,6 +461,56 @@ mod tests {
                 assert!(GLASS_LOOK.contains(&name), "{name} is not reset by Reset");
             }
         }
+    }
+
+    #[test]
+    fn pointer_hits_controls_instead_of_the_home_behind_the_lab() {
+        let mut lab = Lab::new(0);
+        let look = Look::defaults();
+        let slider = index_of("bend") - 1;
+        let (left, top) = Lab::row_place(slider);
+        let x = Lab::track_x(slider) + TRACK_W;
+        let y = top + ROW_H / 2.0;
+        assert_eq!(lab.pointer_hit(left, y), None);
+        assert_eq!(lab.pointer_hit(x, y), Some(PointerTarget::Control(slider)));
+        lab.point(x, y);
+        assert_eq!(lab.key(Key::Ok, &look, true, 1000), Outcome::Set("bend", 200.0));
+        assert!(lab.feedback.scale_for(PointerTarget::Control(slider), 1048) < 1.0);
+        assert_eq!(lab.feedback.scale_for(PointerTarget::Control(slider + 1), 1048), 1.0);
+        assert_eq!(lab.feedback.scale_for(PointerTarget::Control(slider), 1180), 1.0);
+        assert_eq!(lab.pointer_hit(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn the_panel_can_render_its_exit_or_hide_press_before_disappearing() {
+        let look = Look::defaults();
+        let mut lab = Lab::new(0);
+        lab.at = 0;
+        assert_eq!(lab.key(Key::Ok, &look, false, 1000), Outcome::Stay);
+        assert!(!lab.finish_press(1048) && lab.moving(1048));
+        assert!(lab.finish_press(1180));
+        assert!(!lab.finish_press(1200));
+
+        lab.button = 2;
+        assert_eq!(lab.key(Key::Ok, &look, false, 1300), Outcome::Stay);
+        assert!(!lab.finish_press(1348) && !lab.hidden);
+        assert!(!lab.finish_press(1480) && lab.hidden);
+        assert_eq!(lab.pointer_hit(0.0, 0.0), Some(PointerTarget::Reveal));
+    }
+
+    #[test]
+    fn reduce_motion_clears_feedback_and_does_not_delay_panel_actions() {
+        let look = Look::defaults();
+        let mut lab = Lab::new(0);
+        assert_eq!(lab.key(Key::Ok, &look, false, 1000), Outcome::Switched(Toggle::Liquid, true));
+        assert!(lab.feedback.active(1048));
+        lab.set_reduce_motion(true);
+        assert!(!lab.feedback.active(1048));
+        lab.at = 0;
+        assert_eq!(lab.key(Key::Ok, &look, false, 1200), Outcome::Exit);
+        lab.button = 2;
+        assert_eq!(lab.key(Key::Ok, &look, false, 1300), Outcome::Stay);
+        assert!(lab.hidden);
     }
 
     #[test]
@@ -423,6 +565,6 @@ mod tests {
         let look = Look::defaults();
         lab.at = 3;
         assert_eq!(lab.key(Key::Ok, &look, false, 1000), Outcome::Switched(Toggle::Moving, true));
-        assert!(lab.show_focus && lab.moving());
+        assert!(lab.show_focus && lab.moving(1000));
     }
 }

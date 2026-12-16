@@ -126,7 +126,7 @@ enum PointerClick {
     PanelDismiss,
     Backdrop(Option<side_apps::Side>),
     Saver(Key),
-    Lab,
+    Lab(lab::PointerTarget),
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +319,9 @@ pub struct App {
     held_since: Option<RemoteHold>,
     hold_context: Option<(bool, String)>,
     pointer_press: Option<PointerPress>,
+    pending_home_button: Option<(home::HomePointerTarget, u32, KeySource)>,
+    pending_panel_button: Option<(control_center::HandoffTarget, u32)>,
+    pending_lab_open: Option<u32>,
     pointer_entry_pending: bool,
     home_order_preview: Option<HomeOrderPreview>,
     touched_at: u32,
@@ -518,6 +521,12 @@ impl App {
             }
         }
         self.home.reduce_motion = self.settings.reduce_motion;
+        if let Some(panel) = self.panel.as_mut() {
+            panel.set_reduce_button_motion(self.settings.reduce_motion);
+        }
+        if let Some(lab) = self.lab.as_mut() {
+            lab.set_reduce_motion(self.settings.reduce_motion);
+        }
         let liquid = self.settings.liquid_glass && self.side != Some(side_apps::Side::Dock);
         if self.draw.liquid != liquid {
             self.draw.liquid = liquid;
@@ -808,7 +817,9 @@ impl App {
         let now = ticks();
         let pill = if kind == control_center::Kind::Controls { 0 } else { 2 };
         let origin_x = home::pill_left(pill) + home::PILL / 2.0;
-        self.panel = Some(control_center::ControlCenter::new(kind, clock, &self.draw.look, 0.0, origin_x, now));
+        let mut panel = control_center::ControlCenter::new(kind, clock, &self.draw.look, 0.0, origin_x, now);
+        panel.set_reduce_button_motion(self.settings.reduce_motion);
+        self.panel = Some(panel);
         self.redraw = true;
     }
 
@@ -870,6 +881,10 @@ impl App {
     }
 
     fn screen_key(&mut self, key: Key, source: KeySource) {
+        if self.pending_lab_open.is_some() {
+            if key == Key::Ok { return; }
+            self.pending_lab_open = None;
+        }
         let Some(screen) = self.screen.as_mut() else { return };
         self.redraw = true;
         let was_apps = screen.showing_app_grid();
@@ -884,17 +899,35 @@ impl App {
             settings_screen::Outcome::Settings(changes) => self.settings_changed(changes),
             settings_screen::Outcome::Restore => self.restore_settings(),
             settings_screen::Outcome::Toast(text, error) => self.home.toast(&text, error, ticks()),
-            settings_screen::Outcome::GlassLab => self.open_lab(),
+            settings_screen::Outcome::GlassLab if self.settings.reduce_motion => self.open_lab(),
+            settings_screen::Outcome::GlassLab => self.pending_lab_open = Some(ticks()),
         }
     }
 
+    fn finish_lab_open(&mut self, now: u32) -> Option<u32> {
+        let start = self.pending_lab_open?;
+        if self.hidden || self.screen.is_none() {
+            self.pending_lab_open = None;
+            return None;
+        }
+        if let Some(wait) = hold_time_left(start, now, anim::ButtonPress::<()>::ATTACK_MS) {
+            return Some(wait);
+        }
+        self.pending_lab_open = None;
+        self.open_lab();
+        None
+    }
+
     fn open_lab(&mut self) {
+        self.pending_lab_open = None;
         self.close_saver();
         self.screen = None;
         self.panel = None;
         self.home.go_home(&self.draw, ticks());
         self.home.lab = Some(false);
-        self.lab = Some(lab::Lab::new(ticks()));
+        let mut lab = lab::Lab::new(ticks());
+        lab.set_reduce_motion(self.settings.reduce_motion);
+        self.lab = Some(lab);
         self.redraw = true;
     }
 
@@ -941,6 +974,10 @@ impl App {
 
     fn lab_tick(&mut self, now: u32) {
         let Some(lab) = self.lab.as_mut() else { return };
+        if lab.finish_press(now) {
+            self.close_lab();
+            return;
+        }
         let Some(mut right) = lab.auto_step(now) else { return };
         let Some((focus, count)) = self.home.bar_focus() else { return };
         if (right && focus + 1 >= count) || (!right && focus == 0) {
@@ -985,6 +1022,46 @@ impl App {
         self.fetch_a_wallpaper_if_wanted();
         self.ask_for_weather();
         self.read_open_apps();
+    }
+
+    fn queue_panel_button(&mut self, now: u32) -> bool {
+        if self.pending_panel_button.is_some() {
+            return true;
+        }
+        if self.settings.reduce_motion {
+            return false;
+        }
+        let Some(panel) = self.panel.as_mut() else { return false };
+        let Some(target) = panel.focused_handoff_target() else { return false };
+        if !panel.press_handoff_target(&target, now) {
+            return false;
+        }
+        self.pending_panel_button = Some((target, now));
+        self.redraw = true;
+        true
+    }
+
+    fn finish_panel_button(&mut self, now: u32) -> Option<u32> {
+        let (target, start) = self.pending_panel_button.as_ref()?;
+        if self.hidden || self.saver.is_some() || self.quit_at.is_some()
+            || self.panel.as_ref().and_then(control_center::ControlCenter::focused_handoff_target).as_ref() != Some(target)
+        {
+            self.pending_panel_button = None;
+            return None;
+        }
+        if let Some(wait) = hold_time_left(*start, now, anim::ButtonPress::<()>::ATTACK_MS) {
+            return Some(wait);
+        }
+        let (target, _) = self.pending_panel_button.take().expect("validated button");
+        if let control_center::HandoffTarget::Input { app_id, .. } = target {
+            // Use the ID that was validated, not a fresh lookup by row index.
+            self.panel = None;
+            self.redraw = true;
+            self.open(app_id);
+        } else {
+            self.panel_key(Key::Ok);
+        }
+        None
     }
 
     fn panel_key(&mut self, key: Key) {
@@ -1214,6 +1291,46 @@ impl App {
         });
     }
 
+    fn queue_home_button(&mut self, target: home::HomePointerTarget, source: KeySource, now: u32) -> bool {
+        if self.pending_home_button.is_some() {
+            return true;
+        }
+        if !self.home.start_button_press(target, now) {
+            return false;
+        }
+        self.pending_home_button = Some((target, now, source));
+        self.redraw = true;
+        true
+    }
+
+    fn finish_home_button(&mut self, now: u32) -> Option<u32> {
+        let (target, start, source) = self.pending_home_button?;
+        if self.hidden || self.quit_at.is_some() || self.on_its_own() || self.screen.is_some()
+            || self.saver.is_some() || self.saver_at.is_some() || self.guide.is_some()
+            || self.panel.is_some() || self.lab.is_some()
+        {
+            self.pending_home_button = None;
+            return None;
+        }
+        if let Some(wait) = hold_time_left(start, now, anim::ButtonPress::<()>::ATTACK_MS) {
+            return Some(wait);
+        }
+        self.pending_home_button = None;
+        let action = if source == KeySource::Dpad {
+            if self.home.focused_button_target() != Some(target) {
+                return None;
+            }
+            self.home.key_from(&self.draw, Key::Ok, source, now)
+        } else {
+            self.home.pointer_button_ok(&self.draw, target, now)
+        };
+        self.redraw = true;
+        if let Some(action) = action {
+            self.act(action);
+        }
+        None
+    }
+
     fn key(&mut self, key: Key) {
         self.pointer_press = None;
         self.key_from(key, KeySource::Dpad);
@@ -1221,6 +1338,10 @@ impl App {
 
     fn key_from(&mut self, key: Key, source: KeySource) {
         self.touched_at = ticks();
+        if key != Key::Ok {
+            self.pending_home_button = None;
+            self.pending_panel_button = None;
+        }
         if self.quit_at.is_some() {
             return;
         }
@@ -1252,7 +1373,13 @@ impl App {
             self.panel = None;
         }
         if self.panel.is_some() {
-            return self.panel_key(key);
+            if key != Key::Ok || !self.queue_panel_button(ticks()) {
+                self.panel_key(key);
+            }
+            return;
+        }
+        if key == Key::Ok && self.home.focused_button_target().is_some_and(|target| self.queue_home_button(target, source, ticks())) {
+            return;
         }
         self.redraw = true;
         if let Some(action) = self.home.key_from(&self.draw, key, source, ticks()) {
@@ -1359,8 +1486,8 @@ impl App {
             return panel.pointer_hit(x, y).map(PointerClick::Panel)
                 .or_else(|| panel.backdrop_at(x, y).then_some(PointerClick::Backdrop(self.side)));
         }
-        if self.lab.is_some() {
-            return self.home.pointer_hit(x, y, now).is_some().then_some(PointerClick::Lab);
+        if let Some(lab) = self.lab.as_ref() {
+            return lab.pointer_hit(x, y).map(PointerClick::Lab);
         }
         match self.side {
             None => self.home.pointer_hit(x, y, now).map(PointerClick::Home),
@@ -1438,7 +1565,10 @@ impl App {
         match press.target {
             PointerClick::Guide(_) => self.guide_pointer_click(dx, dy),
             PointerClick::Saver(key) => self.saver_key(key),
-            PointerClick::Home(_) => {
+            PointerClick::Home(target) => {
+                if self.queue_home_button(target, KeySource::Animated, now) {
+                    return;
+                }
                 self.redraw = true;
                 if let Some(action) = self.home.pointer_ok(&self.draw, dx, dy, now) {
                     self.act(action);
@@ -1454,17 +1584,22 @@ impl App {
             }
             PointerClick::Panel(_) => {
                 self.pointer_moved(x, y);
-                self.panel_key(Key::Ok);
+                if !self.queue_panel_button(now) {
+                    self.panel_key(Key::Ok);
+                }
             }
             PointerClick::Backdrop(Some(side_apps::Side::Guide)) => self.close_guide(),
             PointerClick::Backdrop(Some(_)) => self.close_side(),
             PointerClick::PanelDismiss | PointerClick::Backdrop(None) => {
+                if press.target == PointerClick::PanelDismiss {
+                    self.home.pulse_shortcut(dx, dy, now);
+                }
                 if let Some(panel) = self.panel.as_mut() {
                     panel.close(now, &self.draw.look);
                     self.redraw = true;
                 }
             }
-            PointerClick::Lab => {
+            PointerClick::Lab(_) => {
                 self.pointer_moved(x, y);
                 self.lab_key(Key::Ok);
             }
@@ -1574,6 +1709,9 @@ impl App {
     }
 
     fn relaunched(&mut self, parameters: Value) {
+        self.pending_home_button = None;
+        self.pending_panel_button = None;
+        self.pending_lab_open = None;
         self.touched_at = ticks();
         self.wake_idle_dock(self.touched_at);
         if self.alone && side_apps::is_home_press(&parameters) {
@@ -1694,6 +1832,8 @@ impl App {
             },
             SDL_WINDOWEVENT_FOCUS_LOST if self.alone => note!("focus lost: the screensaver stays until a key"),
             SDL_WINDOWEVENT_FOCUS_LOST => {
+                self.pending_home_button = None;
+                self.pending_panel_button = None;
                 self.pointer_entry_pending = false;
                 self.pointer_press = None;
                 self.held_since = None;
@@ -1853,7 +1993,7 @@ impl App {
         let printed_notice = self.home.draw(&mut self.draw, now, plain_home);
         let liquid = self.draw.liquid;
         if let Some(lab) = self.lab.as_mut() {
-            lab.draw(&mut self.draw, liquid);
+            lab.draw(&mut self.draw, liquid, now);
         }
         let controls = self.panel.as_ref().is_some_and(|p| p.is_controls());
         let scene = self.panel.as_ref().map(|panel| if controls {
@@ -1906,7 +2046,7 @@ impl App {
             return screen.moving(now);
         }
         if let Some(lab) = &self.lab {
-            return lab.moving() || self.home.moving(now);
+            return lab.moving(now) || self.home.moving(now);
         }
         self.home.moving(now) || self.panel.as_ref().is_some_and(|p| p.moving(now))
     }
@@ -2024,6 +2164,15 @@ fn save_shot(app: &mut App, args: &[String]) -> i32 {
     let (mut at_ms, mut against) = (SHOT_SETTLED_MS, None);
     let mut rest = args.iter().skip(2);
     while let Some(arg) = rest.next() {
+        if let Some((_, start, _)) = app.pending_home_button {
+            app.finish_home_button(start.wrapping_add(anim::ButtonPress::<()>::ATTACK_MS));
+        }
+        if let Some((_, start)) = app.pending_panel_button.as_ref() {
+            app.finish_panel_button(start.wrapping_add(anim::ButtonPress::<()>::ATTACK_MS));
+        }
+        if let Some(start) = app.pending_lab_open {
+            app.finish_lab_open(start.wrapping_add(anim::ButtonPress::<()>::ATTACK_MS));
+        }
         match arg.as_str() {
             "--at" => at_ms = rest.next().and_then(|ms| ms.parse().ok()).unwrap_or(SHOT_SETTLED_MS),
             "--against" => against = rest.next().cloned(),
@@ -2038,6 +2187,15 @@ fn save_shot(app: &mut App, args: &[String]) -> i32 {
                 None => {}
             },
         }
+    }
+    if let Some((_, start, _)) = app.pending_home_button {
+        app.finish_home_button(start.wrapping_add(anim::ButtonPress::<()>::ATTACK_MS));
+    }
+    if let Some((_, start)) = app.pending_panel_button.as_ref() {
+        app.finish_panel_button(start.wrapping_add(anim::ButtonPress::<()>::ATTACK_MS));
+    }
+    if let Some(start) = app.pending_lab_open {
+        app.finish_lab_open(start.wrapping_add(anim::ButtonPress::<()>::ATTACK_MS));
     }
     let Some(out) = out else {
         eprintln!("usage: lumen --shot <out.png> [--at <ms after the last key>] [--against <kept.png>] [left|right|up|down|ok|back|hold|1-6 ...]");
@@ -2220,6 +2378,9 @@ fn run() -> i32 {
         held_since: None,
         hold_context: None,
         pointer_press: None,
+        pending_home_button: None,
+        pending_panel_button: None,
+        pending_lab_open: None,
         pointer_entry_pending: false,
         home_order_preview: None,
         touched_at: 0,
@@ -2365,6 +2526,9 @@ fn run() -> i32 {
         let now = ticks();
         let hold_wait = app.hold_wait_ms(now);
         let pointer_hold_wait = app.pointer_hold_wait_ms(now);
+        let button_wait = app.finish_home_button(now);
+        let panel_button_wait = app.finish_panel_button(now);
+        let lab_open_wait = app.finish_lab_open(now);
         let idle_saver_wait = app.idle_wait_ms();
         let idle_dock_wait = app.home_dock_wait_ms(ticks());
         let app_list_wait = app.launch_points_wait_ms(ticks());
@@ -2376,7 +2540,7 @@ fn run() -> i32 {
         } else {
             app.panel.as_mut().and_then(|panel| panel.open_wait_ms(ticks()))
         };
-        let hold_wait = hold_wait.into_iter().chain(pointer_hold_wait).chain(app.guide_wait_ms()).chain(idle_saver_wait)
+        let hold_wait = hold_wait.into_iter().chain(pointer_hold_wait).chain(button_wait).chain(panel_button_wait).chain(lab_open_wait).chain(app.guide_wait_ms()).chain(idle_saver_wait)
             .chain(idle_dock_wait).chain(app_list_wait).chain(app.preview.wait_ms(ticks())).chain(sound_output_wait).chain(side_wait).chain(cache_wait).chain(panel_open_wait).min();
         if !app.boot_written && first_frame_shown && app.began.elapsed().as_millis() >= BOOT_WINDOW_MS {
             app.write_boot_line();

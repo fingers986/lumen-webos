@@ -358,6 +358,15 @@ pub(crate) enum PointerTarget {
     Input(usize),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HandoffTarget {
+    Screensaver,
+    QuickSettings,
+    ScreenOff,
+    Restart,
+    Input { index: usize, app_id: String },
+}
+
 type Caption = (Cell, &'static str);
 
 struct CaptionFade {
@@ -450,6 +459,7 @@ pub struct ControlCenter {
     x: usize,
     menu: Option<Menu>,
     beads: Vec<Bead>,
+    reduce_button_motion: bool,
     origin: (f32, f32),
     open_x: Spring,
     open_y: Spring,
@@ -544,6 +554,7 @@ impl ControlCenter {
             x: 0,
             menu: None,
             beads,
+            reduce_button_motion: false,
             origin: (pill_left(button) + BUTTON / 2.0, crate::home::CC_LANDING_Y),
             open_x: Spring::still(1.0),
             open_y: Spring::still(1.0),
@@ -752,13 +763,100 @@ impl ControlCenter {
         }
     }
 
-    fn lift_focused(&mut self, before: (u8, usize), now: u32) {
-        let (lift_ms, bounce) = (self.look.row_lift_ms, self.look.row_lift_bounce);
-        let after = self.focused_bead();
-        let count = self.inputs.lock().ok().and_then(|l| l.as_ref().map(Vec::len)).unwrap_or(0);
+    // For actions whose panel disappears immediately, the caller can draw
+    // the press first. Don't expose submenu choices or a stale pointer focus.
+    pub(crate) fn focused_handoff_target(&self) -> Option<HandoffTarget> {
+        if self.closing || self.open_pending.is_some() || self.pointer_outside
+            || self.menu.is_some() || self.picture_request.is_some() || self.sound_request.is_some()
+        {
+            return None;
+        }
+        match self.kind {
+            Kind::Controls => match cell_at(self.grid, self.row, self.x).0 {
+                Cell::Art => Some(HandoffTarget::Screensaver),
+                Cell::Settings => Some(HandoffTarget::QuickSettings),
+                Cell::ScreenOff => Some(HandoffTarget::ScreenOff),
+                Cell::Restart if self.restart_asked => Some(HandoffTarget::Restart),
+                _ => None,
+            },
+            Kind::Inputs(_) => {
+                let inputs = self.inputs.lock().ok()?;
+                let input = inputs.as_ref()?.get(self.input_index)?;
+                Some(HandoffTarget::Input { index: self.input_index, app_id: input.app_id.clone() })
+            }
+        }
+    }
+
+    pub(crate) fn press_handoff_target(&mut self, target: &HandoffTarget, now: u32) -> bool {
+        if self.reduce_button_motion || self.focused_handoff_target().as_ref() != Some(target) {
+            return false;
+        }
+        match target {
+            HandoffTarget::Screensaver => self.press_cell_feedback(Cell::Art, now),
+            HandoffTarget::QuickSettings => self.press_cell_feedback(Cell::Settings, now),
+            HandoffTarget::ScreenOff => self.press_cell_feedback(Cell::ScreenOff, now),
+            HandoffTarget::Restart => self.press_cell_feedback(Cell::Restart, now),
+            HandoffTarget::Input { index, .. } => {
+                let count = self.input_count();
+                self.press_input_feedback(*index, count, now);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn set_reduce_button_motion(&mut self, reduce: bool) {
+        if reduce && !self.reduce_button_motion {
+            // Don't touch the original card-to-menu or menu-pick springs.
+            for cell in [Cell::Art, Cell::ScreenOff, Cell::Settings, Cell::Backlight, Cell::Eye, Cell::Restart] {
+                self.beads[cell_index(self.grid, cell)].press.set(0.0);
+            }
+            for bead in &mut self.input_beads {
+                bead.press.set(0.0);
+            }
+        }
+        self.reduce_button_motion = reduce;
+    }
+
+    fn kick_feedback(bead: &mut Bead, look: &Look, now: u32) {
+        // A pre-armed press (or rapid D-pad repeats) shouldn't add a second
+        // kick to a spring that's already compressing.
+        if bead.press.speed(now) <= 0.0 {
+            bead.press(look.row_press_depth, look, now);
+        }
+    }
+
+    fn press_cell_feedback(&mut self, cell: Cell, now: u32) {
+        if self.reduce_button_motion {
+            return;
+        }
+        let at = cell_index(self.grid, cell);
+        Self::kick_feedback(&mut self.beads[at], &self.look, now);
+    }
+
+    fn input_count(&self) -> usize {
+        self.inputs.lock().ok().and_then(|l| l.as_ref().map(Vec::len)).unwrap_or(0)
+    }
+
+    fn sync_input_beads(&mut self, count: usize) {
         if self.input_beads.len() != count {
             self.input_beads = (0..count).map(|i| Bead::still(if !self.pointer_outside && i == self.input_index { 1.0 } else { 0.0 })).collect();
         }
+    }
+
+    fn press_input_feedback(&mut self, index: usize, count: usize, now: u32) {
+        if self.reduce_button_motion {
+            return;
+        }
+        self.sync_input_beads(count);
+        if let Some(bead) = self.input_beads.get_mut(index) {
+            Self::kick_feedback(bead, &self.look, now);
+        }
+    }
+
+    fn lift_focused(&mut self, before: (u8, usize), now: u32) {
+        let (lift_ms, bounce) = (self.look.row_lift_ms, self.look.row_lift_bounce);
+        let after = self.focused_bead();
+        self.sync_input_beads(self.input_count());
         let visible = !self.pointer_outside;
         let beads: &mut Vec<Bead> = match after.0 {
             2 => &mut self.input_beads,
@@ -877,6 +975,9 @@ impl ControlCenter {
                 let by = if key == Key::Left { -BACKLIGHT_STEP } else { BACKLIGHT_STEP };
                 let Some(backlight) = tvcontrols::values().backlight else { return Outcome::Stay };
                 let level = (backlight + by).clamp(0, 100);
+                if level != backlight {
+                    self.press_cell_feedback(cell, now);
+                }
                 backlight_soon(level);
                 Outcome::Stay
             }
@@ -920,6 +1021,9 @@ impl ControlCenter {
         if cell == Cell::Sound && cfg!(feature = "webos") {
             self.request_sound_menu();
             return Outcome::Stay;
+        }
+        if matches!(cell, Cell::Eye | Cell::Art | Cell::Settings | Cell::ScreenOff | Cell::Restart) {
+            self.press_cell_feedback(cell, now);
         }
         match cell {
             Cell::Eye => {
@@ -1226,7 +1330,11 @@ impl ControlCenter {
             }
             Key::Down => self.double_down(now),
             Key::Back => Outcome::Close,
-            Key::Ok => shown.get(self.input_index).map_or(Outcome::Stay, |input| Outcome::Open(input.app_id.clone())),
+            Key::Ok => {
+                let Some(input) = shown.get(self.input_index) else { return Outcome::Stay };
+                self.press_input_feedback(self.input_index, shown.len(), now);
+                Outcome::Open(input.app_id.clone())
+            }
             _ => Outcome::Stay,
         }
     }
@@ -1593,8 +1701,9 @@ impl ControlCenter {
             let (cx, cy) = (left + INPUTS_W / 2.0, top + i as f32 * step + OPT_H / 2.0);
             let (cx, cy) = place.at(rx + (cx - rx) * rk, ry + (cy - (top + i as f32 * step)) * rk);
             let lift = 1.0 + (PRESS_LIFT - 1.0) * f;
-            let (w, h) = (INPUTS_W * lift * (1.0 + p * 0.45) * rk * place.sx, OPT_H * lift * (1.0 - p) * rk * place.sy);
-            let k = lift * rk * place.ink();
+            let (sx, sy) = (lift * (1.0 + p * 0.45), lift * (1.0 - p));
+            let (w, h) = (INPUTS_W * sx * rk * place.sx, OPT_H * sy * rk * place.sy);
+            let k = rk * place.ink() * (sx * sy).sqrt();
             if seen > 0.05 {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 self.pointer_bounds.add(rect);
@@ -2275,13 +2384,58 @@ mod tests {
             p.go_to(row, start);
             assert_eq!(p.caption(&tvcontrols::values()), Some((Cell::Settings, "Quick Settings")));
             assert_eq!(p.react(Key::Ok, 0), Outcome::Action("quick-settings"));
+            let at = cell_index(grid, Cell::Settings);
+            assert!(p.beads[at].press.at(48) > 0.0);
 
             // Clicking uses this same OK path after focusing the painted tile.
             p.go_to(0, 2);
             p.pointer_hits.add(PointerTarget::Cell(row, start), [10.0, 10.0, 20.0, 20.0], None);
-            assert!(p.point(20.0, 20.0, 1));
-            assert_eq!(p.react(Key::Ok, 1), Outcome::Action("quick-settings"));
+            assert!(p.point(20.0, 20.0, 5_000));
+            assert_eq!(p.react(Key::Ok, 5_000), Outcome::Action("quick-settings"));
+            assert!(p.beads[at].press.at(5_048) > 0.0);
         }
+    }
+
+    #[test]
+    fn handoff_feedback_does_not_activate_the_control_or_an_abandoned_focus() {
+        for grid in [GRID, QUICK_GRID] {
+            let mut p = panel();
+            p.grid = grid;
+            let row = grid.iter().position(|cells| cells.contains(&(Cell::Art, 1))).unwrap();
+            p.go_to(row, 0);
+            let target = p.focused_handoff_target().unwrap();
+            assert_eq!(target, HandoffTarget::Screensaver);
+            assert!(p.press_handoff_target(&target, 100));
+            assert_eq!(p.focused_handoff_target(), Some(target.clone()));
+            let at = cell_index(grid, Cell::Art);
+            let speed = p.beads[at].press.speed(140);
+            assert!(p.beads[at].press.at(140) > 0.0);
+            assert!(speed > 0.0);
+            assert_eq!(p.react(Key::Ok, 140), Outcome::Action("art"));
+            assert_eq!(p.beads[at].press.speed(140), speed);
+
+            p.go_to(row, 1);
+            assert!(!p.press_handoff_target(&target, 150));
+            assert_eq!(p.focused_handoff_target(), Some(HandoffTarget::QuickSettings));
+            assert!(p.pointer_outside(150));
+            assert_eq!(p.focused_handoff_target(), None);
+        }
+    }
+
+    #[test]
+    fn reduce_button_motion_only_removes_new_press_feedback() {
+        let mut p = panel();
+        assert_eq!(p.press(Cell::Art, 10), Outcome::Action("art"));
+        let art = cell_index(p.grid, Cell::Art);
+        assert!(p.beads[art].press.at(50) > 0.0);
+        p.set_reduce_button_motion(true);
+        assert_eq!(p.beads[art].press.at(50), 0.0);
+        assert_eq!(p.press(Cell::Art, 90), Outcome::Action("art"));
+        assert_eq!(p.beads[art].press.at(130), 0.0);
+
+        assert_eq!(p.press(Cell::Clock, 200), Outcome::Stay);
+        assert!(p.menu.is_some());
+        assert!(p.beads[cell_index(p.grid, Cell::Clock)].press.at(240) > 0.0);
     }
 
     #[test]
@@ -2304,10 +2458,17 @@ mod tests {
         p.grid = QUICK_GRID;
         press(&mut p, &[Key::Down, Key::Down, Key::Right, Key::Right, Key::Right], 0);
         assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Restart);
+        assert_eq!(p.focused_handoff_target(), None);
         assert_eq!(press(&mut p, &[Key::Ok], 0), Outcome::Stay);
+        assert!(p.beads[cell_index(p.grid, Cell::Restart)].press.at(48) > 0.0);
         assert_eq!(p.caption(&tvcontrols::values()).map(|(_, text)| text), Some("Press OK again"));
+        assert_eq!(p.focused_handoff_target(), Some(HandoffTarget::Restart));
         press(&mut p, &[Key::Left, Key::Right], 0);
         assert_eq!(p.caption(&tvcontrols::values()).map(|(_, text)| text), Some("Restart"));
+        assert_eq!(p.focused_handoff_target(), None);
+        press(&mut p, &[Key::Left], 0);
+        assert_eq!(p.focused_handoff_target(), Some(HandoffTarget::ScreenOff));
+        press(&mut p, &[Key::Right], 0);
         press(&mut p, &[Key::Up], 0);
         assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Eye);
     }
@@ -2357,8 +2518,26 @@ mod tests {
             Input { app_id: "com.webos.app.hdmi1".into(), label: "Chromecast".into(), icon: "HDMI_1.png".into() },
         ]);
         assert_eq!(press(&mut p, &[Key::Down, Key::Ok], 0), Outcome::Open("com.webos.app.hdmi1".into()));
+        assert!(p.input_beads[1].press.at(48) > 0.0);
+        assert_eq!(p.input_beads[0].press.at(48), 0.0);
         assert_eq!(press(&mut p, &[Key::Down], 5000), Outcome::Stay);
         assert_eq!(press(&mut p, &[Key::Down], 5100), Outcome::CloseDown);
         assert_eq!(press(&mut p, &[Key::Up, Key::Up], 9000), Outcome::Close);
+    }
+
+    #[test]
+    fn an_input_handoff_target_checks_the_app_id_not_just_the_row() {
+        let mut p = ControlCenter::fresh(Kind::Inputs(Vec::new()), "auto", &Look::defaults());
+        let input = |id: &str| Input { app_id: id.into(), label: "Input".into(), icon: "tv.png".into() };
+        *p.inputs.lock().unwrap() = Some(vec![input("com.webos.app.hdmi1")]);
+        let old = p.focused_handoff_target().unwrap();
+        *p.inputs.lock().unwrap() = Some(vec![input("com.webos.app.hdmi2")]);
+        assert!(!p.press_handoff_target(&old, 1));
+        assert!(p.input_beads.is_empty());
+        let new = p.focused_handoff_target().unwrap();
+        assert_eq!(new, HandoffTarget::Input { index: 0, app_id: "com.webos.app.hdmi2".into() });
+        assert!(p.press_handoff_target(&new, 1));
+        assert!(p.input_beads[0].press.at(49) > 0.0);
+        assert_eq!(p.react(Key::Ok, 49), Outcome::Open("com.webos.app.hdmi2".into()));
     }
 }

@@ -4,6 +4,51 @@ pub static EASE_VEIL: Curve = [0.45, 0.0, 0.55, 1.0];
 pub static EASE_OUT: Curve = [0.0, 0.0, 0.58, 1.0];
 pub static EASE_SCROLL: Curve = [0.2, 0.7, 0.2, 1.0];
 
+/// A brief, target-specific press, separate from hover/focus and input repeat.
+#[derive(Clone, Copy)]
+pub(crate) struct ButtonPress<T> {
+    last: Option<(T, u32)>,
+}
+
+impl<T> Default for ButtonPress<T> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<T: Copy + PartialEq> ButtonPress<T> {
+    pub(crate) const ATTACK_MS: u32 = 48;
+    const RELEASE_MS: u32 = 132;
+
+    pub(crate) fn trigger(&mut self, target: T, now: u32) {
+        self.last = Some((target, now));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
+    }
+
+    pub(crate) fn active(&self, now: u32) -> bool {
+        self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < Self::ATTACK_MS + Self::RELEASE_MS)
+    }
+
+    pub(crate) fn sample_for(&self, target: T, now: u32) -> f32 {
+        let Some((_, start)) = self.last.filter(|(key, _)| *key == target) else { return 0.0 };
+        let age = now.wrapping_sub(start);
+        if age < Self::ATTACK_MS {
+            eased(&EASE_OUT, age as f32 / Self::ATTACK_MS as f32)
+        } else if age < Self::ATTACK_MS + Self::RELEASE_MS {
+            1.0 - eased(&EASE_OUT, (age - Self::ATTACK_MS) as f32 / Self::RELEASE_MS as f32)
+        } else {
+            0.0
+        }
+    }
+
+    pub(crate) fn scale_for(&self, target: T, now: u32) -> f32 {
+        1.0 - 0.065 * self.sample_for(target, now)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Anim {
     from: f32,
@@ -365,5 +410,27 @@ mod tests {
         s.set(2.0);
         assert_eq!(s.at(10), 2.0);
         assert!(!s.busy(10));
+    }
+}
+
+
+#[cfg(test)]
+mod button_press_tests {
+    use super::ButtonPress;
+
+    #[test]
+    fn press_is_local_to_one_target_and_recovers_after_wrapping_time() {
+        let mut press = ButtonPress::default();
+        let start = u32::MAX - 20;
+        press.trigger(1, start);
+        assert!(press.active(start));
+        assert!(press.scale_for(1, start.wrapping_add(24)) < 1.0);
+        assert_eq!(press.scale_for(2, start.wrapping_add(24)), 1.0);
+        assert!((press.scale_for(1, start.wrapping_add(48)) - 0.935).abs() < 0.001);
+        assert!(press.scale_for(1, start.wrapping_add(114)) > 0.935);
+        assert_eq!(press.scale_for(1, start.wrapping_add(180)), 1.0);
+        assert!(!press.active(start.wrapping_add(180)));
+        press.clear();
+        assert!(!press.active(start));
     }
 }
