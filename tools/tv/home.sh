@@ -17,6 +17,11 @@ for f in /tmp/lumen-saver-*/showing; do
   case "$(tr '\0' ' ' < "/proc/$pid/cmdline")" in *lumen-overlay*) up=1 ;; esac
 done
 app=$(luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{}' </dev/null 2>/dev/null | sed -n 's/.*"appId":"\([^"]*\)".*/\1/p')
+# Keep the direct Native route when the Dock is off, if Home is bound
+# to this script. A visible Overlay screensaver still gets Home to close.
+if [ "$up" = 0 ] && [ -f /var/lib/homehook/overlay-dock-off ]; then
+  exec luna-send -n 1 "$LAUNCH" "{\"id\":\"$HOME_ID\"}" </dev/null >/dev/null 2>&1
+fi
 [ "$up" = 1 ] || case "$app" in
   ''|com.samrenfrew.lumen|com.samrenfrew.lumen.*|com.webos.app.home) exec luna-send -n 1 $LAUNCH "{\"id\":\"$HOME_ID\"}" </dev/null >/dev/null 2>&1 ;;
 esac
