@@ -37,6 +37,7 @@ const BAR_W: f32 = 1750.0;
 const BAR_TOP: f32 = 806.0;
 const BAR_H: f32 = 224.0;
 const BAR_RADIUS: f32 = 74.0;
+const BAR_SHINE_HALF_WIDTH: f32 = 130.0;
 const BAR_EDGE_BEND_WIDTH: f32 = 9.0;
 const BAR_EDGE_BEND_GAIN: f32 = 0.35;
 const GRID_DROP: f32 = 40.0;
@@ -815,6 +816,14 @@ fn tile_left(col: usize) -> f32 {
 
 fn tile_centre(col: usize) -> f32 {
     tile_left(col) + TILE_W / 2.0
+}
+
+fn dock_shine_span(centre: f32) -> Option<(f32, f32)> {
+    let left = BAR_X + BAR_RADIUS;
+    let right = BAR_X + BAR_W - BAR_RADIUS;
+    // Shorten the two ends evenly instead of pushing the bright point inward.
+    let half = BAR_SHINE_HALF_WIDTH.min(centre - left).min(right - centre);
+    (half > 0.0).then_some((centre - half, 2.0 * half))
 }
 
 fn centred_tile_box((cx, cy): (f32, f32), (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
@@ -2666,12 +2675,12 @@ impl Home {
             None => self.shine_alpha.at(now),
         };
         if glow > 0.0 {
-            let reach = BAR_W / 2.0 - BAR_RADIUS - 130.0;
-            let x = (self.shine_x.at(now) - DESIGN_W / 2.0).clamp(-reach, reach) + DESIGN_W / 2.0 - 130.0;
-            d.p.shine.activate();
-            d.p.shine.set4(c"u_box", x, bar_y, 260.0, 28.0);
-            d.p.shine.set1(c"u_alpha", glow);
-            d.gfx.quad(&d.p.shine, x, bar_y, 260.0, 28.0);
+            if let Some((x, width)) = dock_shine_span(self.shine_x.at(now)) {
+                d.p.shine.activate();
+                d.p.shine.set4(c"u_box", x, bar_y, width, 28.0);
+                d.p.shine.set1(c"u_alpha", glow);
+                d.gfx.quad(&d.p.shine, x, bar_y, width, 28.0);
+            }
         }
     }
 
@@ -4267,6 +4276,23 @@ mod tests {
             assert!(tilt(painted_edge - 0.5).is_some(), "the lifted edge still tilts");
             assert!(tilt(painted_edge + 1.0).is_none(), "outside the tile stops sampling cursor tilt");
         }
+    }
+
+    #[test]
+    fn dock_shine_stays_centered_on_every_tile_without_spilling_into_the_corners() {
+        for col in 0..COLS {
+            let centre = tile_centre(col);
+            let (x, width) = dock_shine_span(centre).unwrap();
+            assert_eq!(x + width / 2.0, centre);
+            assert!(x >= BAR_X + BAR_RADIUS);
+            assert!(x + width <= BAR_X + BAR_W - BAR_RADIUS);
+            if col == 0 || col + 1 == COLS {
+                assert_eq!(width, 172.0);
+            } else {
+                assert_eq!(width, 260.0);
+            }
+        }
+        assert_eq!(dock_shine_span(BAR_X), None);
     }
 
     #[test]
