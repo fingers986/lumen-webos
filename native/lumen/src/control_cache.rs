@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CACHE: &str = "/tmp/lumen-controls-v1.json";
+const CACHE: &str = "/tmp/lumen-controls-v2.json";
 const LIMIT: u64 = 2048;
 const MAX_AGE_MS: u64 = 12_000;
 const RETRY: Duration = Duration::from_secs(8);
@@ -14,7 +14,7 @@ const SETTLE: Duration = Duration::from_millis(140);
 const FOREGROUND: &str = "luna://com.webos.applicationManager/getForegroundAppInfo";
 const SETTINGS: &str = "luna://com.webos.settingsservice/getSystemSettings";
 const PICTURE: (&str, &[&str]) = ("picture", &["pictureMode", "backlight", "eyeComfortMode"]);
-const AUDIO: (&str, &[&str]) = ("sound", &["soundOutput", "soundMode"]);
+const AUDIO: (&str, &[&str]) = ("sound", &["soundMode"]);
 const TIME: (&str, &[&str]) = ("time", &["sleepTimer"]);
 
 fn stamp() -> Option<u64> {
@@ -42,7 +42,7 @@ impl Scope {
             input: word(&d["input"])?.into(),
             range: word(&d["dynamicRange"])?.into(),
             picture: word(&picture["settings"]["pictureMode"])?.into(),
-            output: word(&sound["settings"]["soundOutput"])?.into(),
+            output: word(sound)?.into(),
         })
     }
 
@@ -92,7 +92,7 @@ fn compatible(snapshot: &Value, scope: &Scope, now: u64) -> Option<Controls> {
         &json!({"settings": {"pictureMode": scope.picture, "backlight": v["backlight"], "eyeComfortMode": v["eyeComfortMode"]}}),
         &json!({"settings": {"soundMode": v["soundMode"]}}),
         &json!({"settings": {"sleepTimer": v["sleepTimer"]}}),
-        v["soundModeAvailable"].as_bool()?,
+        !root::routed_to_arc(&scope.output) && v["soundModeAvailable"].as_bool()?,
     )
 }
 
@@ -161,15 +161,24 @@ impl Replies {
 }
 
 fn sample(full: bool, then: impl FnOnce(Vec<Value>) + Send + 'static) {
-    let replies = Replies::new(if full { 5 } else { 3 }, then);
+    let replies = Replies::new(if full { 6 } else { 3 }, then);
     let timeout = if full { 750 } else { 170 };
     bus::call(FOREGROUND, json!({}), timeout, Replies::sink(&replies, 0));
     ask(if full { PICTURE } else { ("picture", &["pictureMode"]) }, timeout, Replies::sink(&replies, 1));
-    ask(if full { AUDIO } else { ("sound", &["soundOutput"]) }, timeout, Replies::sink(&replies, 2));
+    let route_reply = Replies::sink(&replies, 2);
+    let access_reply = full.then(|| Replies::sink(&replies, 4));
+    root::live_sound_output(true, move |result| {
+        if let Some(reply) = access_reply {
+            match &result {
+                Ok(output) => root::sound_mode_access_for_output(output, true, move |access| reply(access.map(Value::Bool))),
+                Err(why) => reply(Err(why.clone())),
+            }
+        }
+        route_reply(result.map(Value::String));
+    });
     if full {
         ask(TIME, timeout, Replies::sink(&replies, 3));
-        let use_access = Replies::sink(&replies, 4);
-        root::sound_mode_access_fast(move |access| use_access(access.map(Value::Bool)));
+        ask(AUDIO, timeout, Replies::sink(&replies, 5));
     }
 }
 
@@ -213,6 +222,10 @@ fn invalidate(reply: bus::Reply) {
     crate::wake();
 }
 
+pub(crate) fn invalidate_sound_output() {
+    invalidate(Ok(Value::Null));
+}
+
 pub fn start() {
     if !cfg!(feature = "webos") {
         return;
@@ -224,6 +237,7 @@ pub fn start() {
     *producer = Some(Producer { revision: 0, next: Instant::now(), busy: false });
     let _ = fs::remove_file(CACHE);
     drop(producer);
+    crate::tvcontrols::watch_sound_output();
     bus::subscribe(FOREGROUND, json!({"subscribe": true}), invalidate);
     for (category, keys) in [PICTURE, AUDIO, TIME] {
         bus::subscribe(SETTINGS, json!({"category": category, "keys": keys, "subscribe": true}), invalidate);
@@ -248,7 +262,7 @@ pub fn wait_ms() -> Option<u32> {
     sample(true, move |r| {
         let captured = (|| {
             let scope = read_scope(&r)?;
-            let c = fields(&r[1], &r[2], &r[3], r[4].as_bool()?)?;
+            let c = fields(&r[1], &r[5], &r[3], r[4].as_bool()?)?;
             Some((scope, c))
         })();
         match captured {
@@ -304,6 +318,18 @@ mod tests {
         active = scope();
         active.output = "tv_speaker".into();
         assert!(compatible(&kept, &active, 1001).is_none());
+    }
+
+    #[test]
+    fn arc_scope_cannot_restore_an_active_saved_sound_mode() {
+        let mut active = scope();
+        active.output = "external_arc".into();
+        let values = Controls { picture: Some("cinema".into()), backlight: Some(67), eye_comfort: Some(false),
+            sleep: Some("off".into()), sound_mode_available: Some(true), sound: Some("standard".into()) };
+        let kept = encode(&active, &values, 1000);
+        let got = compatible(&kept, &active, 1001).unwrap();
+        assert_eq!(got.sound_mode_available, Some(false));
+        assert!(got.sound.is_none());
     }
 
     #[test]

@@ -34,6 +34,7 @@ struct ReadState {
     sound_access_pending: bool,
     sound_read_pending: bool,
     sound_epoch: u64,
+    sound_output: Option<String>,
     backlight_read: u64,
     picture_signal: Option<root::PictureSignal>,
     picture_observed: bool,
@@ -45,7 +46,7 @@ struct ReadState {
 
 impl ReadState {
     const fn new() -> Self {
-        Self { values: None, generation: 0, sound_access_pending: false, sound_read_pending: false, sound_epoch: 0, backlight_read: 0,
+        Self { values: None, generation: 0, sound_access_pending: false, sound_read_pending: false, sound_epoch: 0, sound_output: None, backlight_read: 0,
             picture_signal: None, picture_observed: false, picture_visible: false, picture_reading: false, picture_dirty: false, picture_edits: [0; 2] }
     }
 
@@ -55,6 +56,7 @@ impl ReadState {
         self.sound_access_pending = false;
         self.sound_read_pending = false;
         self.sound_epoch = 0;
+        self.sound_output = None;
         self.backlight_read = 0;
         self.picture_signal = None;
         self.picture_observed = false;
@@ -70,14 +72,35 @@ impl ReadState {
     fn seed(&mut self, generation: u64, mut snapshot: Controls) -> bool {
         let was_read = self.picture_observed;
         let [light, eye] = self.picture_edits;
+        let live_sound_started = self.sound_epoch != 0;
         let Some(value) = self.current(generation) else { return false };
         if was_read {
             snapshot.picture = value.picture.clone();
         }
         if was_read || light % 2 != 0 { snapshot.backlight = value.backlight; }
         if was_read || eye % 2 != 0 { snapshot.eye_comfort = value.eye_comfort; }
+        if live_sound_started || value.sound_mode_available.is_some() {
+            snapshot.sound_mode_available = value.sound_mode_available;
+            snapshot.sound.clone_from(&value.sound);
+        }
         *value = snapshot;
         true
+    }
+
+    fn merge_sound_access(&mut self, sample: root::SoundModeState) -> bool {
+        let output_changed = self.sound_output.as_deref() != Some(sample.output.as_str());
+        self.sound_output = Some(sample.output);
+        let values = self.values.get_or_insert_with(before_any_read);
+        let access_changed = values.sound_mode_available != Some(sample.available);
+        values.sound_mode_available = Some(sample.available);
+        if output_changed || access_changed || !sample.available {
+            values.sound = None;
+        }
+        if output_changed || access_changed {
+            self.sound_epoch = self.sound_epoch.wrapping_add(1);
+            self.sound_read_pending = false;
+        }
+        sample.available && values.sound.is_none()
     }
 
     fn begin_edit(&mut self, field: usize) -> PictureEdit {
@@ -228,35 +251,23 @@ pub fn read_sound_mode_access() {
     if !ON_TV {
         return;
     }
-    let generation = {
+    let (generation, access_epoch) = {
         let Ok(mut last) = LAST.lock() else { return };
         if last.sound_access_pending {
             return;
         }
         last.sound_access_pending = true;
-        last.generation
+        (last.generation, last.sound_epoch)
     };
-    root::sound_mode_access(move |result| {
+    root::sound_mode_state(move |result| {
         let request = {
             let Ok(mut last) = LAST.lock() else { return };
-            if last.generation != generation {
+            if last.generation != generation || last.sound_epoch != access_epoch {
                 return;
             }
             last.sound_access_pending = false;
-            let Ok(available) = result else { return };
-            let (access_changed, needs_value) = {
-                let values = last.values.get_or_insert_with(before_any_read);
-                let changed = values.sound_mode_available != Some(available);
-                values.sound_mode_available = Some(available);
-                if changed || !available {
-                    values.sound = None;
-                }
-                (changed, available && values.sound.is_none())
-            };
-            if access_changed {
-                last.sound_epoch = last.sound_epoch.wrapping_add(1);
-                last.sound_read_pending = false;
-            }
+            let Ok(sample) = result else { return };
+            let needs_value = last.merge_sound_access(sample);
             if needs_value && !last.sound_read_pending {
                 last.sound_read_pending = true;
                 Some(last.sound_epoch)
@@ -309,11 +320,42 @@ pub fn open() -> Option<u64> {
     Some(generation)
 }
 
+static SOUND_FEED: Once = Once::new();
+
+pub(crate) fn watch_sound_output() {
+    if ON_TV {
+        SOUND_FEED.call_once(|| root::observe_sound_output(sound_output_changed));
+    }
+}
+
+fn sound_output_changed() {
+    crate::control_cache::invalidate_sound_output();
+    let showing = LAST.lock().is_ok_and(|mut last| {
+        if !last.picture_visible {
+            return false;
+        }
+        // Ignore in-flight readbacks from the route we just left.
+        last.sound_epoch = last.sound_epoch.wrapping_add(1);
+        last.sound_access_pending = false;
+        last.sound_read_pending = false;
+        if let Some(value) = &mut last.values {
+            value.sound = None;
+            value.sound_mode_available = None;
+        }
+        true
+    });
+    if showing {
+        crate::wake();
+        read_sound_mode_access();
+    }
+}
+
 pub fn watch_picture(generation: u64) {
     if let Ok(mut last) = LAST.lock() {
         if last.generation != generation { return }
         last.picture_visible = true;
     }
+    watch_sound_output();
     PICTURE_FEED.call_once(|| root::observe_picture(refresh_visible_picture));
     refresh_visible_picture();
 }
@@ -509,6 +551,24 @@ pub fn screen_off(then: impl FnOnce(Result<(), String>) + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mode_is_refreshed_when_switching_between_supported_outputs() {
+        let mut last = super::ReadState::new();
+        let generation = last.begin();
+        let sample = |output: &str, available| crate::root::SoundModeState { output: output.into(), available };
+        assert!(last.merge_sound_access(sample("tv_speaker", true)));
+        last.current(generation).unwrap().sound = Some("standard".into());
+        assert!(!last.merge_sound_access(sample("tv_speaker", true)));
+        let epoch = last.sound_epoch;
+        assert!(last.merge_sound_access(sample("bt_soundbar", true)));
+        assert_ne!(epoch, last.sound_epoch);
+        assert!(last.current(generation).unwrap().sound.is_none());
+        last.current(generation).unwrap().sound = Some("movie".into());
+        assert!(!last.merge_sound_access(sample("external_arc", false)));
+        assert!(last.current(generation).unwrap().sound.is_none());
+        assert!(last.merge_sound_access(sample("tv_speaker", true)));
+    }
+
     use super::*;
 
     #[test]

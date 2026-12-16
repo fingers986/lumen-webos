@@ -491,19 +491,100 @@ pub fn copy_logos(into_dir: &str, then: impl FnOnce(Result<String, String>) + Se
     run(copy_logos_command(into_dir), 15000, then);
 }
 
-pub fn sound_mode_access(then: impl FnOnce(Result<bool, String>) + Send + 'static) {
-    run(Some(sound_mode_access_command()), 6000, move |out| then(out.and_then(|text| sound_mode_access_in_reply(&text))));
+const SOUND_OUTPUT: &str = "luna://com.webos.service.audio/getSoundOutput";
+
+fn output_name(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
 }
 
-// Same vendor query as the live Sound Mode guard, with a shorter timeout
-// for the optional background snapshot. If direct access is unavailable,
-// use the root path already used by both panels.
-pub fn sound_mode_access_fast(then: impl FnOnce(Result<bool, String>) + Send + 'static) {
+fn live_sound_output_in_reply(reply: &Value) -> Result<String, String> {
+    if reply["returnValue"].as_bool() != Some(true) {
+        return Err("The TV did not report the routed sound output".into());
+    }
+    output_name(&reply["soundOutput"]).map(String::from)
+        .ok_or_else(|| "The TV did not report the routed sound output".into())
+}
+
+pub(crate) fn routed_to_arc(output: &str) -> bool {
+    // LG reports both ARC and eARC as external_arc on the G3.
+    matches!(output, "external_arc" | "external_earc")
+}
+
+pub(crate) fn live_sound_output(fast: bool, then: impl FnOnce(Result<String, String>) + Send + 'static) {
+    bus::call(SOUND_OUTPUT, json!({}), if fast { 170 } else { 300 }, move |reply| {
+        match reply.and_then(|reply| live_sound_output_in_reply(&reply)) {
+            Ok(output) => then(Ok(output)),
+            Err(_) => run(Some(luna_command(SOUND_OUTPUT, json!({}))), if fast { 750 } else { 1500 }, move |out| {
+                then(out.and_then(|text| bus::answered(&text)).and_then(|reply| live_sound_output_in_reply(&reply)));
+            }),
+        }
+    });
+}
+
+pub(crate) fn sound_mode_access_for_output(output: &str, fast: bool, then: impl FnOnce(Result<bool, String>) + Send + 'static) {
+    // The descriptor can still say active=true and report a saved TV Sound
+    // Mode at boot while the sound is already being sent to the receiver.
+    if routed_to_arc(output) {
+        return then(Ok(false));
+    }
     const URI: &str = "luna://com.webos.settingsservice/getSystemSettingDesc";
-    bus::call(URI, json!({"category": "sound", "keys": ["soundMode"]}), 500, move |reply| {
+    bus::call(URI, json!({"category": "sound", "keys": ["soundMode"]}), if fast { 500 } else { 750 }, move |reply| {
         match reply.and_then(|reply| sound_mode_access_in_reply(&reply.to_string())) {
             Ok(access) => then(Ok(access)),
-            Err(_) => run(Some(sound_mode_access_command()), 750, move |out| then(out.and_then(|text| sound_mode_access_in_reply(&text)))),
+            Err(_) => run(Some(sound_mode_access_command()), if fast { 750 } else { 1500 }, move |out| {
+                then(out.and_then(|text| sound_mode_access_in_reply(&text)));
+            }),
+        }
+    });
+}
+
+pub(crate) struct SoundModeState {
+    pub(crate) output: String,
+    pub(crate) available: bool,
+}
+
+pub(crate) fn sound_mode_state(then: impl FnOnce(Result<SoundModeState, String>) + Send + 'static) {
+    live_sound_output(false, move |output| match output {
+        Ok(output) => {
+            let observed = output.clone();
+            sound_mode_access_for_output(&output, false, move |access| {
+                then(access.map(|available| SoundModeState { output: observed, available }));
+            });
+        }
+        Err(why) => then(Err(why)),
+    });
+}
+
+pub fn sound_mode_access(then: impl FnOnce(Result<bool, String>) + Send + 'static) {
+    sound_mode_state(move |state| then(state.map(|s| s.available)));
+}
+
+pub(crate) fn observe_sound_output(changed: fn()) {
+    // The settings notification is a wake-up only; it is never used as
+    // the active route. The audio event also catches route-only changes.
+    let mut last_setting = None::<String>;
+    bus::subscribe("luna://com.webos.settingsservice/getSystemSettings",
+        json!({"category": "sound", "keys": ["soundOutput"], "subscribe": true}), move |reply| {
+        if let Ok(reply) = reply {
+            if let Some(output) = output_name(&reply["settings"]["soundOutput"]) {
+                if last_setting.as_deref() != Some(output) {
+                    last_setting = Some(output.into());
+                    changed();
+                }
+            }
+        }
+    });
+    let mut last_route = None::<String>;
+    bus::subscribe("luna://com.webos.service.audio/master/getVolume", json!({"subscribe": true}), move |reply| {
+        if let Ok(reply) = reply {
+            let output = output_name(&reply["volumeStatus"]["soundOutput"])
+                .or_else(|| output_name(&reply["soundOutput"]));
+            if let Some(output) = output {
+                if last_route.as_deref() != Some(output) {
+                    last_route = Some(output.into());
+                    changed();
+                }
+            }
         }
     });
 }
@@ -840,6 +921,23 @@ mod tests {
         }
         let command = uninstall_command("bbc.iplayer.3.0").unwrap();
         assert!(command.contains("dev/remove") && command.contains("'{\"id\":\"bbc.iplayer.3.0\",\"subscribe\":false}'"));
+    }
+
+    #[test]
+    fn actual_arc_route_takes_precedence_over_saved_output_and_ui_descriptor() {
+        let reply = json!({"returnValue":true,"lastSoundOutput":"tv_speaker",
+            "soundOutput":"external_arc","settingsSoundOutputs":["tv_speaker"]});
+        let output = live_sound_output_in_reply(&reply).unwrap();
+        assert_eq!(output, "external_arc");
+        let (send, recv) = std::sync::mpsc::channel();
+        sound_mode_access_for_output(&output, false, move |r| send.send(r).unwrap());
+        assert_eq!(recv.try_recv().unwrap(), Ok(false));
+        assert!(routed_to_arc("external_earc"));
+        assert!(!routed_to_arc("tv_speaker"));
+        assert!(!routed_to_arc("optical"));
+        assert!(live_sound_output_in_reply(&json!({"returnValue":true,
+            "lastSoundOutput":"external_arc", "settingsSoundOutputs":["external_arc"]})).is_err());
+        assert!(live_sound_output_in_reply(&json!({"returnValue":false,"soundOutput":"external_arc"})).is_err());
     }
 
     #[test]
