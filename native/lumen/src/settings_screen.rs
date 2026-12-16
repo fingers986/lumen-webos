@@ -1193,11 +1193,10 @@ impl SettingsScreen {
         let Some(target) = self.pointer_hit(x, y) else { return false };
         let before = (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at, self.static_grid_focus);
         match target {
-            PointerTarget::Row(at) => {
-                if let Some(top) = self.stack.last_mut() {
-                    top.focus = at;
-                }
+            PointerTarget::Row(at) if at != self.focus() && matches!(self.page(), Page::Root | Page::Group(_) | Page::Choice(_)) => {
+                self.set_focus(at, now);
             }
+            PointerTarget::Row(_) => {}
             PointerTarget::Grid(at) => {
                 self.static_grid_focus = false;
                 self.zone = Zone::Content;
@@ -2330,6 +2329,59 @@ mod tests {
         assert!(screen.pointer_hit(30.0, 38.0).is_none());
         assert!(!screen.point(30.0, 38.0, 1));
         assert_eq!(screen.focus(), 2);
+    }
+
+    #[test]
+    fn pointer_focus_uses_the_same_scroll_window_as_dpad_in_both_directions() {
+        fn choice() -> SettingsScreen {
+            let mut screen = SettingsScreen::new(json!({"brightnessOn": true}), Vec::new(), 0);
+            screen.push(Page::Choice("brightness-day"), LIST_ROWS_IN_VIEW - 2, 0);
+            screen
+        }
+        let mut cursor = choice();
+        let mut dpad = choice();
+        let last_visible = LIST_ROWS_IN_VIEW - 1;
+        cursor.pointer_hits.add(PointerTarget::Row(last_visible), [ROW_X, 900.0, ROW_W, 70.0], None);
+        assert!(cursor.point(ROW_X + 10.0, 930.0, 300));
+        dpad.react(Key::Down, 300);
+        assert_eq!(cursor.focus(), dpad.focus());
+        assert_eq!(cursor.scroll.to_value(), ROW_STEP);
+        assert_eq!(cursor.scroll.at(415), dpad.scroll.at(415));
+        assert!(!cursor.point(ROW_X + 10.0, 930.0, 420));
+
+        // Move over the first row of the scrolled viewport; it needs room above.
+        cursor.set_focus(2, 600);
+        dpad.set_focus(2, 600);
+        cursor.pointer_hits.add(PointerTarget::Row(1), [ROW_X, VIEW_TOP, ROW_W, 70.0], None);
+        assert!(cursor.point(ROW_X + 10.0, VIEW_TOP + 10.0, 700));
+        dpad.react(Key::Up, 700);
+        assert_eq!(cursor.focus(), dpad.focus());
+        assert_eq!(cursor.scroll.to_value(), 0.0);
+        assert_eq!(cursor.scroll.at(815), dpad.scroll.at(815));
+    }
+
+    #[test]
+    fn pointer_focus_keeps_grid_wallpaper_and_keyboard_scrolling_independent() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        for tab in [Tab::Apps, Tab::Sources, Tab::Channels] {
+            screen.push(Page::Grid(tab), 0, 0);
+            screen.pointer_hits.add(PointerTarget::Grid(7), [0.0, 0.0, 100.0, 100.0], None);
+            assert!(screen.point(50.0, 50.0, 100));
+            assert_eq!(screen.grid_index, 7);
+            assert_eq!(screen.grid_scroll.to_value(), 0.0);
+            screen.react(Key::Back, 320);
+        }
+        screen.push(Page::Wallpaper, 0, 400);
+        screen.pointer_hits.add(PointerTarget::Wallpaper(9), [0.0, 0.0, 100.0, 100.0], None);
+        assert!(screen.point(50.0, 50.0, 500));
+        assert_eq!(screen.wp_index, 9);
+        assert_eq!(screen.grid_scroll.to_value(), 0.0);
+        screen.react(Key::Back, 620);
+        screen.push(Page::Text("immich-url"), 0, 800);
+        screen.pointer_hits.add(PointerTarget::Key(2, 0), [0.0, 0.0, 100.0, 100.0], None);
+        assert!(screen.point(50.0, 50.0, 900));
+        assert_eq!(screen.key_at, (2, 0));
+        assert_eq!(screen.scroll.to_value(), 0.0);
     }
 
     #[test]
