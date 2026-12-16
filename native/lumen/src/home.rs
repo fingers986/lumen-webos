@@ -40,6 +40,12 @@ const BAR_RADIUS: f32 = 74.0;
 const BAR_SHINE_HALF_WIDTH: f32 = 130.0;
 const BAR_EDGE_BEND_WIDTH: f32 = 9.0;
 const BAR_EDGE_BEND_GAIN: f32 = 0.35;
+// Only the outside edge of the left/right slot moves. Balanced gaps need
+// the difference between horizontal and vertical growth, not the full zoom.
+const BAR_END_TRAVEL: f32 = (TILE_W - TILE_H) / 2.0 * (LIFT_APP - 1.0);
+const BAR_END_CORNER_DELTA: f32 = (TILE_H / 2.0 - TILE_RADIUS) * (LIFT_APP - 1.0);
+// Includes the bezel, shadow, and the 200 px diagonal end sheen.
+const BAR_REPAINT_END: f32 = PLATE_MARGIN + 320.0;
 const GRID_DROP: f32 = 40.0;
 const LIFT_APP: f32 = 1.20;
 const LIFT_SECONDARY: f32 = 1.14;
@@ -695,6 +701,7 @@ pub struct Home {
     veil: Tex,
     blurs_made_with: [i32; 5],
     bar_made_with: f32,
+    bar_ends_painted: DockEnds,
     plates_made_with: [f32; 11],
     shift: Anim,
     sleep: Anim,
@@ -736,6 +743,36 @@ pub struct Home {
     pub preview_loading: Option<String>,
     live_offset: Anim,
     pub dock: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DockEnds {
+    left: f32,
+    right: f32,
+}
+
+impl DockEnds {
+    fn from_lifts(left: f32, right: f32) -> Self {
+        // The recorded Dock edge leads the tile on entry and closes smoothly.
+        fn ease(lift: f32) -> f32 {
+            let remaining = 1.0 - lift.clamp(0.0, 1.0);
+            1.0 - remaining * remaining * remaining
+        }
+        Self { left: ease(left), right: ease(right) }
+    }
+
+    fn edges(self) -> [f32; 2] {
+        [BAR_END_TRAVEL * self.left, BAR_END_TRAVEL * self.right]
+    }
+
+    fn radii(self) -> [f32; 2] {
+        [BAR_RADIUS - BAR_END_CORNER_DELTA * self.left, BAR_RADIUS - BAR_END_CORNER_DELTA * self.right]
+    }
+
+    fn bounds(self, y: f32) -> [f32; 4] {
+        let [left, right] = self.edges();
+        [BAR_X - left, y, BAR_W + left + right, BAR_H]
+    }
 }
 
 pub fn place(index: usize, bar_count: usize, cols: usize) -> (usize, usize) {
@@ -984,6 +1021,7 @@ impl Home {
             veil: Tex::default(),
             blurs_made_with: [0; 5],
             bar_made_with: 0.0,
+            bar_ends_painted: DockEnds::default(),
             plates_made_with: [0.0; 11],
             shift: Anim::still(0.0),
             sleep: Anim::still(0.0),
@@ -2490,18 +2528,42 @@ impl Home {
         [l.bezel, l.edge_shape, l.specular, l.light_angle, l.rim_light, l.sheen, l.glow, l.side_width, l.side_bend, l.dock_glow, l.dock_glow_reach]
     }
 
-    fn bar_plates(&mut self, d: &mut Draw) -> (Tex, Tex) {
-        if let (Some(lens), Some(gloss)) = (d.pictures.find("bar:lens"), d.pictures.find("bar:gloss")) {
-            return (lens, gloss);
-        }
+    fn dock_ends(&self, now: u32) -> DockEnds {
+        let lift = |at: usize| {
+            if at >= self.bar_count {
+                return 0.0;
+            }
+            let Some(tile) = self.tiles.get(at) else { return 0.0; };
+            let spring = &tile.motion.lift;
+            if self.lab.is_none() && !spring.busy(now) {
+                spring.target()
+            } else {
+                self.tile_focus(at, now)
+            }
+        };
+        // A partially populated row does not touch the physical right end.
+        DockEnds::from_lifts(lift(0), lift(COLS - 1))
+    }
+
+    fn bar_plates(&mut self, d: &mut Draw, ends: DockEnds) -> (Tex, Tex) {
         let (w, h) = (BAR_W + 2.0 * PLATE_MARGIN, BAR_H + 2.0 * PLATE_MARGIN);
-        let (lens, gloss) = (d.gfx.blank(w as i32, h as i32), d.gfx.blank(w as i32, h as i32));
+        let cached = d.pictures.find("bar:lens").zip(d.pictures.find("bar:gloss"));
+        if let Some(plates) = cached {
+            if self.bar_ends_painted == ends {
+                return plates;
+            }
+        }
+        let left_dirty = self.bar_ends_painted.left != ends.left;
+        let right_dirty = self.bar_ends_painted.right != ends.right;
+        let (lens, gloss) = cached.unwrap_or_else(|| (d.gfx.blank(w as i32, h as i32), d.gfx.blank(w as i32, h as i32)));
+        let [left, right] = ends.edges();
+        let [left_radius, right_radius] = ends.radii();
         unsafe { glDisable(GL_BLEND) }
         for (plate, program) in [(&lens, &d.p.lens), (&gloss, &d.p.gloss)] {
             d.gfx.at_design_scale_into(plate);
             program.activate();
-            program.set4(c"u_bar", PLATE_MARGIN, PLATE_MARGIN, BAR_W, BAR_H);
-            program.set1(c"u_radius", BAR_RADIUS);
+            program.set4(c"u_bar", PLATE_MARGIN - left, PLATE_MARGIN, BAR_W + left + right, BAR_H);
+            program.set2(c"u_radii", left_radius, right_radius);
             program.set1(c"u_bezel", d.look.bezel);
             program.set1(c"u_edge_shape", d.look.edge_shape);
             program.set2(c"u_side", d.look.side_width, d.look.side_bend);
@@ -2510,12 +2572,26 @@ impl Home {
             program.set3(c"u_light", [lx, ly, d.look.specular]);
             program.set3(c"u_finish", [d.look.rim_light, d.look.sheen, glow]);
             program.set1(c"u_glow_reach", reach);
-            d.gfx.quad(program, 0.0, 0.0, w, h);
+            // Reuse the full-size plates. Repaint just the changing ends in
+            // place, so the material never has to stretch or be reallocated.
+            if cached.is_none() {
+                d.gfx.quad(program, 0.0, 0.0, w, h);
+            } else {
+                if left_dirty {
+                    d.gfx.quad(program, 0.0, 0.0, BAR_REPAINT_END, h);
+                }
+                if right_dirty {
+                    d.gfx.quad(program, w - BAR_REPAINT_END, 0.0, BAR_REPAINT_END, h);
+                }
+            }
         }
         self.bar_made_with = d.look.bezel * d.look.side_width.max(1.0);
         self.plates_made_with = Self::plate_look(d);
-        d.keep("bar:lens", lens);
-        d.keep("bar:gloss", gloss);
+        self.bar_ends_painted = ends;
+        if cached.is_none() {
+            d.keep("bar:lens", lens);
+            d.keep("bar:gloss", gloss);
+        }
         (lens, gloss)
     }
 
@@ -2656,7 +2732,9 @@ impl Home {
         let (px, py) = (BAR_X - PLATE_MARGIN, bar_y - PLATE_MARGIN);
         let (pw, ph) = (BAR_W + 2.0 * PLATE_MARGIN, BAR_H + 2.0 * PLATE_MARGIN);
         let inset = self.bar_made_with.max(22.0) + 1.0;
-        let (ix, iy, iw, ih) = (BAR_X + inset, bar_y + inset, BAR_W - 2.0 * inset, BAR_H - 2.0 * inset);
+        let ends = self.bar_ends_painted;
+        let [x, _, width, _] = ends.bounds(bar_y);
+        let (ix, iy, iw, ih) = (x + inset, bar_y + inset, width - 2.0 * inset, BAR_H - 2.0 * inset);
 
         unsafe {
             if self.dock {
@@ -2673,7 +2751,10 @@ impl Home {
         self.bar_uniforms(d, rim, gloss, (px, py, pw, ph), veiled, fade);
         rim.bind(3, c"u_lens", lens.tex);
         rim.set1(c"u_bend", d.bend());
-        rim.set4(c"u_edge_bend", PLATE_MARGIN, BAR_RADIUS, BAR_EDGE_BEND_WIDTH, BAR_EDGE_BEND_GAIN);
+        let [left, right] = ends.edges();
+        let [left_radius, right_radius] = ends.radii();
+        rim.set4(c"u_dock_ends", left, right, left_radius, right_radius);
+        rim.set3(c"u_edge_bend", [PLATE_MARGIN, BAR_EDGE_BEND_WIDTH, BAR_EDGE_BEND_GAIN]);
         d.gfx.quad(rim, px, py, pw, iy - py);
         d.gfx.quad(rim, px, iy + ih, pw, py + ph - iy - ih);
         d.gfx.quad(rim, px, iy, ix - px, ih);
@@ -3153,7 +3234,8 @@ impl Home {
                 Self::resting_tile(d, &mut live.tile, icon, shade, false);
             }
         }
-        let bar = (idle < 1.0).then(|| self.bar_plates(d));
+        let ends = self.dock_ends(now);
+        let bar = (idle < 1.0).then(|| self.bar_plates(d, ends));
 
         d.gfx.into_screen();
         unsafe {
@@ -3241,7 +3323,10 @@ impl Home {
     }
 
     pub(crate) fn dock_backdrop_at(&self, x: f32, y: f32, now: u32) -> bool {
-        !crate::pointer::within_rounded(x, y, [BAR_X, self.dock_bar_y(now), BAR_W, BAR_H], BAR_RADIUS)
+        let ends = self.dock_ends(now);
+        let bounds = ends.bounds(self.dock_bar_y(now));
+        let side = usize::from(x >= bounds[0] + bounds[2] / 2.0);
+        !crate::pointer::within_rounded(x, y, bounds, ends.radii()[side])
     }
 
     pub fn draw_dock(&mut self, d: &mut Draw, now: u32) {
@@ -3252,7 +3337,8 @@ impl Home {
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
             pictures.push((Self::resting_tile(d, tile, icon, 1.0, true), icon));
         }
-        let (lens, gloss) = self.bar_plates(d);
+        let ends = self.dock_ends(now);
+        let (lens, gloss) = self.bar_plates(d, ends);
         d.gfx.into_screen();
         unsafe {
             glClearColor(0.0, 0.0, 0.0, 0.0);
@@ -3830,6 +3916,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dock_end_extension_leads_focus_and_preserves_the_other_edge() {
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 0.001, "{a} != {b}");
+        let base = [BAR_X, BAR_TOP, BAR_W, BAR_H];
+        assert_eq!(DockEnds::from_lifts(0.0, -0.2).bounds(BAR_TOP), base);
+        let left = DockEnds::from_lifts(1.2, 0.0);
+        let [x, y, w, h] = left.bounds(BAR_TOP);
+        close(x, 75.4);
+        close(x + w, base[0] + base[2]);
+        assert_eq!((y, h), (BAR_TOP, BAR_H));
+        let [l, r] = left.radii();
+        close(l, 66.4);
+        close(r, BAR_RADIUS);
+        let right = DockEnds::from_lifts(0.0, 1.0);
+        let [x, _, w, _] = right.bounds(BAR_TOP);
+        close(x, BAR_X);
+        close(x + w, BAR_X + BAR_W + 9.6);
+        close(right.radii()[1], 66.4);
+        assert!(DockEnds::from_lifts(0.25, 0.0).edges()[0] > 0.5 * BAR_END_TRAVEL);
+
+        let vertical_gap = (BAR_H - TILE_H * LIFT_APP) / 2.0;
+        let side_gap = tile_left(0) - (TILE_W * (LIFT_APP - 1.0)) / 2.0 - left.bounds(BAR_TOP)[0];
+        close(side_gap, vertical_gap);
+        close(l - TILE_RADIUS * LIFT_APP, vertical_gap);
+    }
+
+    #[test]
+    fn dock_ends_follow_the_end_slots_and_expand_the_overlay_hit_area() {
+        let mut home = hover_home(true, 0);
+        home.bar_count = COLS;
+        for tile in &mut home.tiles {
+            tile.motion.lift.set(0.0);
+        }
+        let y = home.dock_bar_y(0) + BAR_H / 2.0;
+        let x = BAR_X - 5.0;
+        assert!(home.dock_backdrop_at(x, y, 0));
+        home.tiles[1].motion.lift.set(1.0);
+        assert_eq!(home.dock_ends(0), DockEnds::default());
+        home.tiles[0].motion.lift.set(1.0);
+        assert!(!home.dock_backdrop_at(x, y, 0));
+        assert!(home.dock_backdrop_at(BAR_X + BAR_W + 5.0, y, 0));
+        home.tiles[0].motion.lift.set(0.0);
+        home.tiles[COLS - 1].motion.lift.set(1.0);
+        assert!(home.dock_backdrop_at(x, y, 0));
+        assert!(!home.dock_backdrop_at(BAR_X + BAR_W + 5.0, y, 0));
+        home.bar_count = COLS - 1;
+        assert_eq!(home.dock_ends(0), DockEnds::default());
     }
 
     #[test]

@@ -95,16 +95,17 @@ void main() {
 "#;
 
 pub const LENS_FRAGMENT: &str = r#"uniform vec4 u_bar;
-uniform float u_radius;
+uniform vec2 u_radii;
 uniform float u_bezel;
 uniform float u_edge_shape;
 uniform vec2 u_side;
 void main() {
   vec2 hs = u_bar.zw * 0.5;
   vec2 p = v_px - (u_bar.xy + hs);
-  float d = rr(p, hs, u_radius);
-  float shadow = 0.28 * (1.0 - smoothstep(-26.0, 44.0, rr(p - vec2(0.0, 20.0), hs, u_radius)));
-  vec2 n = rr_normal(p, hs, u_radius);
+  float radius = p.x < 0.0 ? u_radii.x : u_radii.y;
+  float d = rr(p, hs, radius);
+  float shadow = 0.28 * (1.0 - smoothstep(-26.0, 44.0, rr(p - vec2(0.0, 20.0), hs, radius)));
+  vec2 n = rr_normal(p, hs, radius);
   float side = abs(n.x);
   float e = clamp(1.0 + d / (u_bezel * mix(1.0, u_side.x, side)), 0.0, 1.0);
   vec2 off = -n * mix(1.0, u_side.y, side) * (1.0 - pow(max(1.0 - pow(e, u_edge_shape), 0.0), 1.0 / u_edge_shape));
@@ -113,7 +114,7 @@ void main() {
 "#;
 
 pub const GLOSS_FRAGMENT: &str = r#"uniform vec4 u_bar;
-uniform float u_radius;
+uniform vec2 u_radii;
 uniform vec3 u_light;
 uniform vec3 u_finish;
 uniform float u_glow_reach;
@@ -121,8 +122,9 @@ vec4 over(vec4 under, vec3 c, float a) { return vec4(under.rgb * (1.0 - a) + c *
 void main() {
   vec2 hs = u_bar.zw * 0.5;
   vec2 p = v_px - (u_bar.xy + hs);
-  float d = rr(p, hs, u_radius);
-  vec2 n = rr_normal(p, hs, u_radius);
+  float radius = p.x < 0.0 ? u_radii.x : u_radii.y;
+  float d = rr(p, hs, radius);
+  vec2 n = rr_normal(p, hs, radius);
   float s = dot(p + hs, vec2(0.7071));
   float span = (u_bar.z + u_bar.w) * 0.7071;
   float sheen = u_finish.y * (mix(0.13, 0.03, clamp(s / 200.0, 0.0, 1.0)) + 0.05 * clamp((s - span + 200.0) / 200.0, 0.0, 1.0));
@@ -212,15 +214,21 @@ vec4 glazed(vec3 col, vec2 q) {
 }
 uniform sampler2D u_lens;
 uniform float u_bend;
-uniform vec4 u_edge_bend;
+uniform vec3 u_edge_bend;
+// Left and right expansion, followed by the two corner radii.
+uniform vec4 u_dock_ends;
 void main() {
   vec2 q = (v_px - u_plate.xy) / u_plate.zw;
   vec4 lens = texture2D(u_lens, q);
   if (lens.b <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, lens.a); return; }
+  vec2 half_bar = u_plate.zw * 0.5 - vec2(u_edge_bend.x);
+  half_bar.x += (u_dock_ends.x + u_dock_ends.y) * 0.5;
+  vec2 at = v_px - (u_plate.xy + u_plate.zw * 0.5);
+  at.x -= (u_dock_ends.y - u_dock_ends.x) * 0.5;
+  float radius = at.x < 0.0 ? u_dock_ends.z : u_dock_ends.w;
+  float signed_inset = -rr(at, half_bar, radius);
   if (u_clear > 0.0) {
-    vec2 half_bar = u_plate.zw * 0.5 - vec2(u_edge_bend.x);
-    vec2 at = v_px - (u_plate.xy + u_plate.zw * 0.5);
-    float inset = -rr(at, half_bar, u_edge_bend.y);
+    float inset = signed_inset;
     // Soften the gray coating just inside the edge without changing
     // either the glass silhouette or the separate directional gloss.
     float bevel = smoothstep(1.5, 4.0, inset) * (1.0 - smoothstep(4.0, 12.0, inset));
@@ -233,12 +241,10 @@ void main() {
   }
   // Keep the lens profile everywhere, adding refraction only right
   // inside the contour. Finish and background sampling stay unchanged.
-  vec2 half_bar = u_plate.zw * 0.5 - vec2(u_edge_bend.x);
-  vec2 at = v_px - (u_plate.xy + u_plate.zw * 0.5);
-  float inset = max(0.0, -rr(at, half_bar, u_edge_bend.y));
-  float edge = 1.0 - smoothstep(0.0, u_edge_bend.z, inset);
+  float inset = max(0.0, signed_inset);
+  float edge = 1.0 - smoothstep(0.0, u_edge_bend.y, inset);
   vec2 off = (lens.rg * 255.0 - 128.0) / 127.0 * u_bend / vec2(1920.0, 1080.0);
-  off *= 1.0 + u_edge_bend.w * edge;
+  off *= 1.0 + u_edge_bend.z * edge;
   vec2 uv = v_uv + (u_mag.xy - v_px) * u_mag.z / vec2(1920.0, 1080.0);
   vec4 c = glazed(behind(uv + off), q);
   gl_FragColor = vec4(c.rgb * lens.b, c.a * lens.b + (1.0 - lens.b) * lens.a);
