@@ -82,8 +82,6 @@ pub const PILL: f32 = 58.0;
 const PILL_GAP: f32 = 16.0;
 const PILL_TOP: f32 = 64.0;
 const SHORTCUT_BUTTON: f32 = 68.0;
-const SHORTCUT_HOVER_X: f32 = 44.0;
-const SHORTCUT_HOVER_Y: f32 = 32.0;
 // Match PlxNative's profile chip (k = 300, critical damping). Spring
 // expresses its natural period in milliseconds, not its settle time.
 const SHORTCUT_SPRING_PERIOD_MS: f32 = 362.76;
@@ -1162,30 +1160,26 @@ fn shortcut_reveal_rect() -> [f32; 4] {
 
 fn shortcut_icon_pose(at: usize, open: f32) -> (f32, f32) {
     let open = open.clamp(0.0, 1.0);
-    let centre = shortcut_centre(at);
-    if at == CONTROLS_BUTTON {
-        let start = shortcut_centre(SETTINGS_BUTTON);
-        return (start + (centre - start) * open, 1.0);
-    }
-    if at == SETTINGS_BUTTON {
-        // Cross-fade in the gear during the same leftward motion. It has
-        // cleared the icon enough before the gear becomes legible.
-        let t = ((open - 0.43) / 0.57).clamp(0.0, 1.0);
-        return (centre, t * t * (3.0 - 2.0 * t));
-    }
-    let t = ((open - 0.48) / 0.52).clamp(0.0, 1.0);
-    (centre + 12.0 * (1.0 - t), t)
+    let fade = open * open * (3.0 - 2.0 * open);
+    let start = shortcut_centre(SETTINGS_BUTTON);
+    let x = start + (shortcut_centre(at) - start) * open;
+    (x, if at == CONTROLS_BUTTON { 0.5 + 0.5 * fade } else { fade })
 }
 
 fn shortcut_rect(cx: f32, cy: f32, size: f32) -> [f32; 4] {
     [cx - size / 2.0, cy - size / 2.0, size, size]
 }
 
-fn shortcut_hover_lane(x: f32, y: f32) -> bool {
+fn shortcut_hover_bounds() -> [f32; 4] {
     let [_, top, _, h] = shortcut_reveal_rect();
-    (shortcut_centre(0) - h / 2.0 - SHORTCUT_HOVER_X
-        ..=shortcut_centre(TOP_ITEMS.len() - 1) + h / 2.0 + SHORTCUT_HOVER_X).contains(&x)
-        && (top - SHORTCUT_HOVER_Y..=top + h + SHORTCUT_HOVER_Y).contains(&y)
+    let right_gap = DESIGN_W - (shortcut_centre(SETTINGS_BUTTON) + h / 2.0);
+    [shortcut_centre(NOTIFICATIONS_BUTTON) - h / 2.0 - right_gap,
+        0.0, DESIGN_W, top + h + top]
+}
+
+fn shortcut_hover_lane(x: f32, y: f32) -> bool {
+    let [left, top, right, bottom] = shortcut_hover_bounds();
+    (left..=right).contains(&x) && (top..=bottom).contains(&y)
 }
 
 fn shortcut_plate_alpha(open: f32, at: usize, focus: [f32; TOP_ITEMS.len()], active: f32) -> f32 {
@@ -3801,7 +3795,9 @@ impl Home {
             self.pointer_areas.push(PointerArea { region: PointerRegion::TopReveal,
                 rect, radius: h / 2.0, tilt: None, turn: 0.0 });
         }
-        for (at, (_, text, glyph)) in TOP_ITEMS.iter().enumerate() {
+        // Paint the bell and badge above Control Center while they separate.
+        for at in [SETTINGS_BUTTON, CONTROLS_BUTTON, NOTIFICATIONS_BUTTON] {
+            let (_, text, glyph) = TOP_ITEMS[at];
             let (cx, shown) = shortcut_icon_pose(at, open);
             let opacity = alpha * shown;
             if opacity <= 0.004 { continue; }
@@ -3817,10 +3813,11 @@ impl Home {
                 // Render individual plates, not a merged background for the row.
                 d.liquid_glass_transition(&[shape], &[], d.look.cc_merge, 3.0, self.glass_wallpaper_fade_at(now));
             }
-            let g = (32.0 + 2.0 * open) * focus_x;
+            let g = (if at == SETTINGS_BUTTON { 34.0 } else { 32.0 + 2.0 * open }) * focus_x;
             let rect = shortcut_rect(cx, cy, g);
             let icon = d.glyph(glyph, 34, 1.8);
-            d.inked_picture(icon, rect[0], rect[1], rect[2], rect[3], [1.0, 1.0, 1.0, (0.90 + 0.10 * focus * open) * opacity]);
+            let ink = if at == CONTROLS_BUTTON { opacity } else { (0.90 + 0.10 * focus * open) * opacity };
+            d.inked_picture(icon, rect[0], rect[1], rect[2], rect[3], [1.0, 1.0, 1.0, ink]);
             if hit_enabled && expanded && open >= 0.94 {
                 // An icon-only shortcut owns its full circular button area.
                 let size = SHORTCUT_BUTTON * focus_x;
@@ -6009,7 +6006,18 @@ mod tests {
         }
         let (x, y) = (shortcut_centre(NOTIFICATIONS_BUTTON) - 50.0, cy + 56.0);
         assert!(shortcut_hover_lane(x, y));
-        assert!(!shortcut_hover_lane(x, cy + 75.0));
+        let [left, top, right, bottom] = shortcut_hover_bounds();
+        assert_eq!((left, top, right, bottom), (1432.0, 0.0, DESIGN_W, 186.0));
+        for (x, y) in [(left, top), (right, top), (right, bottom), (left, bottom)] {
+            assert!(shortcut_hover_lane(x, y));
+        }
+        for (x, y) in [(left - 1.0, cy), (right + 1.0, cy), (x, bottom + 1.0), (x, -1.0)] {
+            assert!(!shortcut_hover_lane(x, y));
+        }
+        let mut home = Home::new();
+        assert_eq!(home.point_top_shortcuts(None, DESIGN_W - 1.0, 0.0), (true, true));
+        assert_eq!(home.zone, Zone::Rows);
+        assert!(home.top_shortcuts_expanded());
     }
 
     #[test]
@@ -6048,7 +6056,7 @@ mod tests {
         home.update_top_focus(&look, 202);
         assert!(home.top.iter().all(|lift| lift.at(202) == 0.0));
         assert!(home.top_shortcuts_expanded());
-        assert_eq!(home.point_top_shortcuts(None, gap, y + h + SHORTCUT_HOVER_Y + 1.0), (true, false));
+        assert_eq!(home.point_top_shortcuts(None, gap, shortcut_hover_bounds()[3] + 1.0), (true, false));
         assert!(!home.top_shortcuts_expanded());
         assert_eq!(home.zone, Zone::Rows);
     }
@@ -6059,20 +6067,14 @@ mod tests {
         assert_eq!(shortcut_icon_pose(CONTROLS_BUTTON, 0.0).0, start);
         let middle = shortcut_icon_pose(CONTROLS_BUTTON, 0.5).0;
         assert!(middle < start && middle > shortcut_centre(CONTROLS_BUTTON));
-        assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 0.43).1, 0.0);
+        assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 0.43).0, start);
         assert!(shortcut_icon_pose(SETTINGS_BUTTON, 0.5).1 > 0.0);
         assert!(shortcut_icon_pose(SETTINGS_BUTTON, 0.7).1 > shortcut_icon_pose(SETTINGS_BUTTON, 0.5).1);
         assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 1.0).0, start);
         assert_eq!(TOP_ITEMS.map(|t| t.0), ["notifications", "controls", "settings"]);
         for at in 0..TOP_ITEMS.len() {
-            assert_eq!(shortcut_icon_pose(at, 0.0).1, f32::from(at == CONTROLS_BUTTON));
+            assert_eq!(shortcut_icon_pose(at, 0.0).1, if at == CONTROLS_BUTTON { 0.5 } else { 0.0 });
             assert_eq!(shortcut_icon_pose(at, 1.0), (pill_left(at) + PILL / 2.0, 1.0));
-        }
-        for step in 0..=100 {
-            let p = step as f32 / 100.0;
-            let visible: Vec<_> = (0..TOP_ITEMS.len()).map(|at| shortcut_icon_pose(at, p))
-                .filter(|&(_, alpha)| alpha > 0.0).map(|(x, _)| x).collect();
-            assert!(visible.windows(2).all(|pair| pair[1] - pair[0] >= 31.5));
         }
         let mut home = Home::new();
         home.engaged = true;
@@ -6085,6 +6087,20 @@ mod tests {
         }
         home.react(Key::Left);
         assert_eq!(home.react(Key::Ok), Some(Action::Top("notifications")));
+    }
+
+    #[test]
+    fn notifications_and_control_center_split_from_the_same_origin() {
+        let gap = shortcut_centre(CONTROLS_BUTTON) - shortcut_centre(NOTIFICATIONS_BUTTON);
+        for frame in (0..=100).chain((0..=100).rev()) {
+            let p = frame as f32 / 100.0;
+            let (cc, cc_alpha) = shortcut_icon_pose(CONTROLS_BUTTON, p);
+            let (bell, alpha) = shortcut_icon_pose(NOTIFICATIONS_BUTTON, p);
+            assert!((cc - bell - gap * p).abs() < 0.001);
+            assert!((cc_alpha - (0.5 + alpha * 0.5)).abs() < 0.001);
+            if p == 0.0 { assert_eq!(alpha, 0.0); }
+            else { assert!(alpha > 0.0); }
+        }
     }
 
     #[test]
@@ -6132,7 +6148,7 @@ mod tests {
         let open = home.advance_shortcut_reveal(true, 80);
         let speed = home.top_reveal.speed(80);
         assert!(open > 0.0 && open < 0.48 && speed > 0.0);
-        assert_eq!(shortcut_icon_pose(NOTIFICATIONS_BUTTON, open).1, 0.0);
+        assert!(shortcut_icon_pose(NOTIFICATIONS_BUTTON, open).1 > 0.0);
         assert_eq!(home.advance_shortcut_reveal(false, 80), open);
         assert!((home.top_reveal.speed(80) - speed).abs() < 0.0001);
         assert!(home.advance_shortcut_reveal(false, 81) > open);

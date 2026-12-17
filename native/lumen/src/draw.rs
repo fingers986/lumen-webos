@@ -64,7 +64,12 @@ impl Text {
     }
 
     pub fn draw_scaled(&self, d: &Draw, x: f32, baseline: f32, scale: f32, alpha: f32) {
-        d.picture(self.picture, x - self.left * scale, baseline - self.baseline * scale, self.picture.w as f32 * scale, self.picture.h as f32 * scale, alpha);
+        self.draw_scaled_axes(d, x, baseline, [scale; 2], alpha);
+    }
+
+    pub(crate) fn draw_scaled_axes(&self, d: &Draw, x: f32, baseline: f32, [sx, sy]: [f32; 2], alpha: f32) {
+        d.picture(self.picture, x - self.left * sx, baseline - self.baseline * sy,
+            self.picture.w as f32 * sx, self.picture.h as f32 * sy, alpha);
     }
 }
 

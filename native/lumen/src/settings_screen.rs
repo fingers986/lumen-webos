@@ -82,7 +82,7 @@ const WP_EDGE_FADE: f32 = DEFAULT_SCROLL_FADE;
 const WP_FADE_TOP: f32 = HEAD_BOTTOM + 22.0 * 1.2 + 4.0;
 const WP_PREVIOUS_END: f32 = WP_GRID_TOP + WP_VIEW_PAD - (WP_ROW_STEP - WP_ROW_END);
 const WP_NEXT_TOP: f32 = WP_GRID_TOP + 3.0 * WP_ROW_STEP;
-const GRID_EDGE_FADE: f32 = 20.0;
+const GRID_VIEW: [f32; 2] = [CONTENT_TOP - 22.0, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD];
 const CONTENT_SWAP_MS: f32 = 220.0;
 const KEY_W: f32 = 72.0;
 const KEY_H: f32 = 64.0;
@@ -675,8 +675,9 @@ impl TileFadeWindow {
 
     fn settings_grid(offset: f32, rows: usize) -> Self {
         let end = rows as f32 * GRID_STEP - GRID_GAP - GRID_VIEW_H;
-        Self { core: [CONTENT_TOP, CONTENT_TOP + GRID_PAD + GRID_VIEW_H],
-            depth: GRID_EDGE_FADE, sides: scroll_sides(offset, end) }
+        let sides = scroll_sides(offset, end);
+        let top = if sides[0] { CONTENT_TOP + 5.0 } else { GRID_VIEW[0] };
+        Self { core: [top, GRID_VIEW[1]], depth: DEFAULT_SCROLL_FADE, sides }
     }
 
     fn paint_edges(self) -> [f32; 2] {
@@ -689,10 +690,14 @@ impl TileFadeWindow {
     // with the row rather than leaving them in the gutter on their own.
     fn slot_opacity(self, top: f32, height: f32) -> f32 {
         let bottom = top + height;
-        let [outer_top, outer_bottom] = self.paint_edges();
-        if bottom <= outer_top || top >= outer_bottom { return 0.0; }
+        let [outer_top, _] = self.paint_edges();
+        let slot_bottom = self.core[1];
+        if bottom <= outer_top || top >= slot_bottom { return 0.0; }
         let upper = if self.sides[0] { smoothstep(outer_top, self.core[0], bottom) } else { 1.0 };
-        let lower = if self.sides[1] { 1.0 - smoothstep(self.core[1], outer_bottom, top) } else { 1.0 };
+        // The original bottom is also where a row's slot stops participating.
+        // Its artwork can still extend into the 40px shader fade while it travels,
+        // but an idle fourth row never peeks in just because a shoulder is wider.
+        let lower = if self.sides[1] { 1.0 - smoothstep(slot_bottom - self.depth, slot_bottom, top) } else { 1.0 };
         upper * lower
     }
 
@@ -2736,7 +2741,7 @@ impl SettingsScreen {
             }
             if interactive && alpha > 0.05 {
                 let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
-                self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some(window.core));
+                self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some(GRID_VIEW));
             }
             if f <= 0.0 && turn == 0.0 && scale == 1.0 {
                 let [r, g, b, _] = tile_backdrop(bg, 0.0);
@@ -3656,14 +3661,12 @@ mod tests {
     #[test]
     fn tile_fades_clear_the_header_and_leave_focused_faces_and_titles_opaque() {
         let hint_bottom = HEAD_BOTTOM + 22.0 * 1.2;
-        for layout in [TileFadeWindow::settings_grid, TileFadeWindow::wallpaper] {
-            let window = layout(273.0, 8);
-            let [outer_top, outer_bottom] = window.paint_edges();
-            assert_eq!(window.sides, [true, true]);
-            assert!(outer_top >= hint_bottom + 4.0);
-            assert!(outer_top < window.core[0] && window.core[1] < outer_bottom);
-            assert!(outer_bottom < DESIGN_H);
-        }
+        let window = TileFadeWindow::wallpaper(273.0, 8);
+        let [outer_top, outer_bottom] = window.paint_edges();
+        assert_eq!(window.sides, [true, true]);
+        assert!(outer_top >= hint_bottom + 4.0);
+        assert!(outer_top < window.core[0] && window.core[1] < outer_bottom);
+        assert!(outer_bottom < DESIGN_H);
         for age in 0..=crate::anim::TILE_RELEASE_MS {
             let press = crate::anim::tile_release_scale(crate::anim::TILE_DIP, age);
             let wp = TileFadeWindow::wallpaper(WP_ROW_STEP, 6);
@@ -3678,14 +3681,29 @@ mod tests {
     }
 
     #[test]
+    fn settings_grids_use_the_original_cut_positions_with_the_full_fade_depth() {
+        let top = TileFadeWindow::settings_grid(0.0, 8);
+        let mid = TileFadeWindow::settings_grid(GRID_STEP, 8);
+        let end = TileFadeWindow::settings_grid(8.0 * GRID_STEP - GRID_GAP - GRID_VIEW_H, 8);
+        assert_eq!(top.core, [CONTENT_TOP - 22.0, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]);
+        assert_eq!(mid.core, [CONTENT_TOP + 5.0, top.core[1]]);
+        assert_eq!(end.core, mid.core);
+        for window in [top, mid, end] { assert_eq!(window.depth, 40.0); }
+        assert_eq!(top.sides, [false, true]);
+        assert_eq!(mid.sides, [true, true]);
+        assert_eq!(end.sides, [true, false]);
+        assert_eq!(mid.paint_edges(), [mid.core[0] - 40.0, mid.core[1] + 40.0]);
+    }
+
+    #[test]
     fn a_settings_grid_tile_leaves_with_its_slot_even_if_focus_zoom_still_intersects_the_fade() {
         let window = TileFadeWindow::settings_grid(GRID_STEP * 2.0, 8);
-        let [top, bottom] = window.paint_edges();
+        let [top, _] = window.paint_edges();
         let above = top - TILE_H;
-        let below = bottom;
+        let below = window.core[1];
         let (_, focused_top, _, focused_height) = grid_tile_box(0.0, above, 1.0, 1.0);
         assert!(focused_top + focused_height > top);
-        assert!(grid_tile_box(0.0, below, 1.0, 1.0).1 < bottom);
+        assert!(grid_tile_box(0.0, below, 1.0, 1.0).1 < below);
 
         // Fade the whole slot on either side, not just the strip of artwork in the mask.
         for (upper, lower, expected) in [
@@ -3721,7 +3739,7 @@ mod tests {
 
         let grid = TileFadeWindow::settings_grid(0.0, 6);
         let (_, fourth_y) = grid_cell_origin(3 * GRID_COLUMNS);
-        assert!(fourth_y >= grid.paint_edges()[1]);
+        assert_eq!(grid.slot_opacity(fourth_y, TILE_H), 0.0);
     }
 
     #[test]
