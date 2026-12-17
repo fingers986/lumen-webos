@@ -389,7 +389,14 @@ impl Draw {
     }
 
     pub(crate) fn clip_scroll_faded(&self, area: (f32, f32, f32, f32), depth: f32, sides: [bool; 2]) {
-        let (outer, fade) = scroll_fade_edges(area, depth, sides);
+        self.clip_scroll_faded_with_top_bias(area, depth, sides, 0.0);
+    }
+
+    pub(crate) fn clip_scroll_faded_with_top_bias(&self, area: (f32, f32, f32, f32), depth: f32, sides: [bool; 2], top_bias: f32) {
+        let (outer, mut fade) = scroll_fade_edges(area, depth, sides);
+        // Keep the physical clip below the header even when protecting the
+        // expanded first card by moving the top curve away from its face.
+        fade[0] -= top_bias;
         self.clip(Some(outer));
         if sides != [false; 2] {
             self.gfx.set_vertical_fade(fade);

@@ -2484,6 +2484,27 @@ impl Home {
         self.pointer_areas.clear();
     }
 
+    fn dismiss_context_menu(&mut self) {
+        self.menu.pointer_app = None;
+        self.tile_press = None;
+        self.zone = if self.menu.from_folder { Zone::Folder } else { Zone::Rows };
+        self.pointer_areas.clear();
+    }
+
+    pub(crate) fn context_backdrop_at(&self, x: f32, y: f32, now: u32) -> Option<u32> {
+        if self.zone != Zone::Menu { return None; }
+        let ([mx, my, w, h], scale) = self.context_menu_pose(now, self.current_menu().len());
+        (!crate::pointer::within_rounded(x, y, [mx, my, w, h], 42.0 * scale))
+            .then_some(self.menu.opened_at).flatten()
+    }
+
+    pub(crate) fn click_context_backdrop(&mut self, d: &Draw, opened_at: u32, now: u32) -> bool {
+        if self.zone != Zone::Menu || self.menu.opened_at != Some(opened_at) { return false; }
+        self.dismiss_context_menu();
+        self.animate_focus(d, now);
+        true
+    }
+
     fn menu_key(&mut self, key: Key, now: u32) -> Option<Action> {
         let items = self.current_menu();
         match key {
@@ -2496,9 +2517,7 @@ impl Home {
                 if self.menu.folders {
                     self.move_menu_page(false, now);
                 } else {
-                    self.menu.pointer_app = None;
-                    self.tile_press = None;
-                    self.zone = if self.menu.from_folder { Zone::Folder } else { Zone::Rows };
+                    self.dismiss_context_menu();
                 }
             }
             Key::Right if items.get(self.menu.index) == Some(&MenuItem::AddToFolder) => {
@@ -3827,6 +3846,22 @@ impl Home {
         }
     }
 
+    fn context_menu_pose(&self, now: u32, count: usize) -> ([f32; 4], f32) {
+        let height = self.menu.slide.as_ref().filter(|m| m.active(now))
+            .map_or_else(|| menu_height(count), |m| m.height(now));
+        let scale = self.tile_press.as_ref().filter(|_| !self.reduce_motion)
+            .filter(|p| p.pop.is_some_and(|(at, _)| self.menu.opened_at == Some(at)))
+            .map_or(1.0, |p| {
+                let focus = if self.menu.from_folder {
+                    self.folder.as_ref().and_then(|(_, inside)| inside.get(self.folder_index))
+                        .map_or(1.0, |tile| tile.focus.at(now))
+                } else { self.tile_focus(self.focus, now) };
+                p.at_focus(focus, now)
+            });
+        let gap = if self.menu.from_folder { MENU_GAP_FOLDER } else { MENU_GAP_HOME };
+        (menu_bounce_box(self.menu.anchor, gap, height, scale, self.menu.align_bottom), scale)
+    }
+
     fn draw_menu(&mut self, d: &mut Draw, now: u32) {
         if self.zone != Zone::Menu {
             self.menu_backdrop.clear(d);
@@ -3839,21 +3874,10 @@ impl Home {
         }
         self.menu.lift.select(Some(self.menu.index), &d.look, self.reduce_motion, now);
         let motion = self.menu.slide.as_ref().filter(|m| m.active(now));
-        let height = motion.map_or_else(|| menu_height(items.len()), |m| m.height(now));
         let elapsed = self.menu.opened_at.map_or(200, |at| now.wrapping_sub(at));
         let t = if self.reduce_motion { 1.0 } else { (elapsed as f32 / 180.0).clamp(0.0, 1.0) };
         let alpha = 1.0 - (1.0 - t).powi(3);
-        let scale = self.tile_press.as_ref().filter(|_| !self.reduce_motion)
-            .filter(|p| p.pop.is_some_and(|(at, _)| self.menu.opened_at == Some(at)))
-            .map_or(1.0, |p| {
-                let focus = if self.menu.from_folder {
-                    self.folder.as_ref().and_then(|(_, inside)| inside.get(self.folder_index))
-                        .map_or(1.0, |tile| tile.focus.at(now))
-                } else { self.tile_focus(self.focus, now) };
-                p.at_focus(focus, now)
-            });
-        let gap = if self.menu.from_folder { MENU_GAP_FOLDER } else { MENU_GAP_HOME };
-        let [x, y, w, h] = menu_bounce_box(self.menu.anchor, gap, height, scale, self.menu.align_bottom);
+        let ([x, y, w, h], scale) = self.context_menu_pose(now, items.len());
         let panel = Glass { x, y, w, h, radius: 42.0 * scale, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
         let scene = self.menu_backdrop.sample(d, local_glass_crop(d, &panel));
         self.draw_local_glass(d, &panel, scene, now);
@@ -5885,6 +5909,32 @@ mod tests {
         assert_eq!(pointing_at(&home, 450.0, 550.0, 0), Some(PointerRegion::Menu(0, MenuItem::TakeOut)));
         assert_eq!(home.react(Key::Ok), Some(Action::FolderOut("b".into())));
         assert_eq!(pointing_at(&home, 450.0, 550.0, 0), None);
+    }
+
+    #[test]
+    fn outside_of_a_context_menu_is_a_backdrop_even_in_a_submenu_and_keeps_the_folder_open() {
+        let mut home = Home::new();
+        let make = |id| Tile { app: app(id), bg: None, gradient: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) };
+        home.tiles = vec![make("ordinary")];
+        home.bar_count = 1;
+        home.open_menu_at(false, 20);
+        home.move_menu_page(true, 60);
+        for now in [61, 160, 600] {
+            let ([x, y, w, h], _) = home.context_menu_pose(now, home.current_menu().len());
+            assert_eq!(home.context_backdrop_at(x + w / 2.0, y + h - 2.0, now), None, "blank area inside does not dismiss");
+            assert_eq!(home.context_backdrop_at(x + w + 2.0, y + h / 2.0, now), Some(20));
+        }
+        home.dismiss_context_menu();
+        assert_eq!(home.zone, Zone::Rows);
+        assert_eq!(home.context_backdrop_at(25.0, 25.0, 601), None);
+
+        home.folder = Some(("Media".into(), vec![make("movie")]));
+        home.zone = Zone::Folder;
+        home.open_menu_at(true, 620);
+        assert_eq!(home.context_backdrop_at(25.0, 25.0, 621), Some(620));
+        home.dismiss_context_menu();
+        assert_eq!(home.zone, Zone::Folder);
+        assert!(home.folder.is_some());
     }
 
     #[test]

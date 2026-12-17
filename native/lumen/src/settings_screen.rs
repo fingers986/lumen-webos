@@ -12,7 +12,8 @@ use crate::text::Shadow;
 use crate::thumbs::Thumbs;
 use crate::{root, store};
 use serde_json::{json, Value};
-use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::cell::RefCell;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -74,9 +75,13 @@ const WP_ROW_STEP: f32 = 203.0 + 70.0;
 const WP_TITLE_GAP: f32 = 14.0;
 const WP_ROW_END: f32 = WP_THUMB_H + WP_TITLE_GAP + 22.0 * 1.2;
 const WP_GRID_TOP: f32 = CONTENT_TOP + GRID_PAD;
-const WP_VIEW_H: f32 = 2.0 * WP_ROW_STEP + WP_ROW_END + 4.0;
+const WP_VIEW_PAD: f32 = 4.0;
+const WP_VIEW_H: f32 = 2.0 * WP_ROW_STEP + WP_ROW_END + WP_VIEW_PAD;
 const WP_FOCUS_ROOM: f32 = 13.0;
-const WP_EDGE_FADE: f32 = 12.0;
+const WP_EDGE_FADE: f32 = DEFAULT_SCROLL_FADE;
+const WP_FADE_TOP: f32 = HEAD_BOTTOM + 22.0 * 1.2 + 4.0;
+const WP_PREVIOUS_END: f32 = WP_GRID_TOP + WP_VIEW_PAD - (WP_ROW_STEP - WP_ROW_END);
+const WP_NEXT_TOP: f32 = WP_GRID_TOP + 3.0 * WP_ROW_STEP;
 const GRID_EDGE_FADE: f32 = 20.0;
 const CONTENT_SWAP_MS: f32 = 220.0;
 const KEY_W: f32 = 72.0;
@@ -213,7 +218,6 @@ struct Item {
 struct WpEntry {
     key: String,
     title: String,
-    category: String,
     on: bool,
     thumb: Option<(String, String)>,
     plain: Option<String>,
@@ -418,6 +422,13 @@ impl FocusMotion {
     }
 }
 
+#[derive(Default)]
+struct WallpaperCatalog {
+    categories: Vec<String>,
+    rows: Vec<Rc<Vec<WpEntry>>>,
+    summary: String,
+}
+
 struct Picture {
     id: String,
     url: String,
@@ -471,6 +482,7 @@ pub struct SettingsScreen {
     dev: bool,
     cities: Vec<City>,
     pictures: Vec<Picture>,
+    wallpaper_catalog: RefCell<Option<(u32, u32, Rc<WallpaperCatalog>)>>,
     cached: Option<(u32, u32, Rc<Vec<Opt>>)>,
     generation: u32,
     enter: Anim,
@@ -656,8 +668,9 @@ struct TileFadeWindow {
 impl TileFadeWindow {
     fn wallpaper(offset: f32, rows: usize) -> Self {
         let end = rows.saturating_sub(1) as f32 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H;
-        Self { core: [WP_GRID_TOP - WP_FOCUS_ROOM, WP_GRID_TOP + WP_VIEW_H],
-            depth: WP_EDGE_FADE, sides: scroll_sides(offset, end) }
+        let sides = scroll_sides(offset, end);
+        let top = if sides[0] { WP_FADE_TOP + WP_EDGE_FADE } else { WP_GRID_TOP - WP_FOCUS_ROOM };
+        Self { core: [top, WP_GRID_TOP + WP_VIEW_H], depth: WP_EDGE_FADE, sides }
     }
 
     fn settings_grid(offset: f32, rows: usize) -> Self {
@@ -689,10 +702,23 @@ impl TileFadeWindow {
     }
 }
 
+// Keep all 40 pixels of falloff for crossing rows. Ease the upper
+// ramp away only while a row is at its visible seat, leaving room for focus
+// zoom without changing its position or spilling into the header.
+fn wallpaper_top_bias(y: f32) -> f32 {
+    let relief = WP_FADE_TOP + WP_EDGE_FADE - (WP_GRID_TOP - WP_FOCUS_ROOM);
+    relief * smoothstep(WP_FADE_TOP + WP_FOCUS_ROOM, WP_GRID_TOP, y)
+}
+
+fn wallpaper_row_alpha(y: f32) -> f32 {
+    let a = smoothstep(WP_PREVIOUS_END, WP_PREVIOUS_END + WP_EDGE_FADE, y + WP_ROW_END);
+    let b = 1.0 - smoothstep(WP_NEXT_TOP - WP_EDGE_FADE, WP_NEXT_TOP, y);
+    a * b
+}
+
 fn wallpaper_visible_indices(offset: f32, len: usize) -> std::ops::Range<usize> {
-    let [top, bottom] = TileFadeWindow::wallpaper(offset, len.div_ceil(WP_COLUMNS)).paint_edges();
-    let first = (((offset + top - WP_GRID_TOP - WP_ROW_END) / WP_ROW_STEP).floor() + 1.0) as usize;
-    let last = ((offset + bottom - WP_GRID_TOP + WP_FOCUS_ROOM) / WP_ROW_STEP).ceil() as usize;
+    let first = (((offset + WP_VIEW_PAD) / WP_ROW_STEP - 1.0).floor() + 1.0) as usize;
+    let last = ((offset / WP_ROW_STEP + 3.0) - 0.00001).ceil() as usize;
     (first * WP_COLUMNS).min(len)..(last * WP_COLUMNS).min(len)
 }
 
@@ -736,6 +762,7 @@ impl SettingsScreen {
             dev: cfg!(feature = "dev"),
             cities: Vec::new(),
             pictures: Vec::new(),
+            wallpaper_catalog: RefCell::new(None),
             cached: None,
             generation: 0,
             enter,
@@ -810,6 +837,8 @@ impl SettingsScreen {
                 (f.len() >= 5 && WALLPAPER_CATEGORIES.contains(&f[4])).then(|| Picture { id: f[0].into(), url: f[1].into(), title: f[2].into(), category: f[4].into() })
             })
             .collect();
+        // An input event may have built an empty catalogue before asset loading.
+        self.wallpaper_catalog.get_mut().take();
         let tv_dir = if cfg!(feature = "webos") { NATIVE_DIR.to_string() } else { d.app_dir.clone() };
         tv::read_tv(&self.live, &tv_dir);
         tv::read_side(&self.live, self.online);
@@ -858,7 +887,7 @@ impl SettingsScreen {
             }
             Page::Grid(tab) if self.zone == Zone::Button => Some(SettingButton::Reorder(tab)),
             Page::Wallpaper if self.zone == Zone::Chips => {
-                self.wallpaper_tab().0.get(self.wp_cat).and_then(|name| category_button(name))
+                self.wallpaper_catalog().categories.get(self.wp_cat).and_then(|name| category_button(name))
             }
             Page::Text(id) => Some(SettingButton::Keyboard(id, self.key_at.0, self.key_at.1)),
             _ => None,
@@ -1101,46 +1130,58 @@ impl SettingsScreen {
         }
     }
 
-    fn wallpaper_tab(&self) -> (Vec<String>, Vec<WpEntry>, String) {
-        let kind = opts::text(&self.config, "wallpaperType", "pictures").to_string();
-        let mut entries = Vec::new();
+    fn wallpaper_catalog(&self) -> Rc<WallpaperCatalog> {
+        let kind = opts::text(&self.config, "wallpaperType", "pictures");
+        let live_change = if kind == "immich" { self.live.lock().map_or(0, |l| l.changed) } else { 0 };
+        if let Some((generation, changed, catalog)) = self.wallpaper_catalog.borrow().as_ref() {
+            if (*generation, *changed) == (self.generation, live_change) { return Rc::clone(catalog); }
+        }
+        let catalog = Rc::new(self.build_wallpaper_catalog(kind));
+        *self.wallpaper_catalog.borrow_mut() = Some((self.generation, live_change, Rc::clone(&catalog)));
+        catalog
+    }
+
+    fn build_wallpaper_catalog(&self, kind: &str) -> WallpaperCatalog {
         if kind == "immich" {
             let live = self.live.lock().map(|l| l.immich.clone()).unwrap_or_default();
             let picks = self.strings("immichPicks").unwrap_or_else(|| vec!["immich:recent".into()]);
+            let mut entries = Vec::new();
             if live.ready {
                 for (key, title) in IMMICH_SOURCES.iter().map(|(k, t)| (k.to_string(), t.to_string())).chain(live.albums.iter().map(|(id, t)| (format!("immich:album:{id}"), t.clone()))) {
-                    entries.push(WpEntry { on: picks.contains(&key), key, title, category: "Immich".into(), thumb: None, plain: None });
+                    entries.push(WpEntry { on: picks.contains(&key), key, title, thumb: None, plain: None });
                 }
             } else {
-                entries.push(WpEntry { key: "immich:setup".into(), title: "Set up Immich".into(), category: "Immich".into(), on: false, thumb: None, plain: Some("Set up".into()) });
+                entries.push(WpEntry { key: "immich:setup".into(), title: "Set up Immich".into(), on: false, thumb: None, plain: Some("Set up".into()) });
             }
-            return (vec!["Immich".into()], entries, "Pick which of your Immich photos the home screen shows.".into());
+            return WallpaperCatalog { categories: vec!["Immich".into()], rows: vec![Rc::new(entries)],
+                summary: "Pick which of your Immich photos the home screen shows.".into() };
         }
-        if kind == "plain" {
-            return (Vec::new(), entries, String::new());
-        }
-        let picked = self.strings("wallpaperPicks").unwrap_or_default();
-        for category in WALLPAPER_CATEGORIES {
-            let keys: Vec<String> = self.pictures.iter().filter(|p| p.category == category).map(|p| format!("cloud:{}", p.id)).collect();
-            let all = !keys.is_empty() && keys.iter().all(|k| picked.contains(k));
-            entries.push(WpEntry { key: format!("all:{category}"), title: (if all { "Deselect all" } else { "Select all" }).into(), category: category.into(), on: all, thumb: None, plain: Some("All".into()) });
+        if kind == "plain" { return WallpaperCatalog::default(); }
+        let picks = self.strings("wallpaperPicks").unwrap_or_default();
+        let picked: HashSet<_> = picks.iter().map(String::as_str).collect();
+        let rows = WALLPAPER_CATEGORIES.iter().map(|&category| {
+            let mut items = Vec::new();
             for p in self.pictures.iter().filter(|p| p.category == category) {
                 let key = format!("cloud:{}", p.id);
-                entries.push(WpEntry { on: picked.contains(&key), key, title: p.title.clone(), category: category.into(), thumb: Some((p.id.clone(), p.url.clone())), plain: None });
+                items.push(WpEntry { on: picked.contains(key.as_str()), key, title: p.title.clone(),
+                    thumb: Some((p.id.clone(), p.url.clone())), plain: None });
             }
-        }
-        let summary = match picked.len() {
+            let all = !items.is_empty() && items.iter().all(|p| p.on);
+            items.insert(0, WpEntry { key: format!("all:{category}"),
+                title: (if all { "Deselect all" } else { "Select all" }).into(),
+                on: all, thumb: None, plain: Some("All".into()) });
+            Rc::new(items)
+        }).collect();
+        let summary = match picks.len() {
             0 => "Nothing picked: the default picture shows.".to_string(),
             1 => "1 picture picked.".to_string(),
             n => format!("{n} pictures picked."),
         };
-        (WALLPAPER_CATEGORIES.iter().map(|c| c.to_string()).collect(), entries, summary)
+        WallpaperCatalog { categories: WALLPAPER_CATEGORIES.iter().map(|c| c.to_string()).collect(), rows, summary }
     }
 
-    fn wp_list(&self, category: usize) -> Vec<WpEntry> {
-        let (categories, entries, _) = self.wallpaper_tab();
-        let Some(name) = categories.get(category) else { return Vec::new() };
-        entries.into_iter().filter(|e| &e.category == name).collect()
+    fn wp_list(&self, category: usize) -> Rc<Vec<WpEntry>> {
+        self.wallpaper_catalog().rows.get(category).cloned().unwrap_or_default()
     }
 
     fn pick_wallpaper(&mut self, key: &str) -> Outcome {
@@ -1193,12 +1234,14 @@ impl SettingsScreen {
                 let mut rows: Vec<Row> = list.iter().map(|o| Row { button: SettingButton::Option(o.id), label: o.label.clone(), value: Some(o.value.clone()), chevron: o.opens_a_page(), ticked: None }).collect();
                 let mut descriptions: Vec<String> = list.iter().map(|o| o.description.clone()).collect();
                 let mut acts: Vec<Activate> = list.iter().map(|o| Activate::Option(o.id)).collect();
-                let (categories, _, summary) = self.wallpaper_tab();
-                if group == Group::Wallpaper && !categories.is_empty() {
-                    let at = list.iter().position(|o| o.id == "wp-type").map_or(0, |i| i + 1);
-                    rows.insert(at, Row { button: SettingButton::Navigation(Page::Wallpaper), label: "Choose wallpaper".into(), value: None, chevron: true, ticked: None });
-                    descriptions.insert(at, summary);
-                    acts.insert(at, Activate::Push(Page::Wallpaper, 0));
+                if group == Group::Wallpaper {
+                    let catalog = self.wallpaper_catalog();
+                    if !catalog.categories.is_empty() {
+                        let at = list.iter().position(|o| o.id == "wp-type").map_or(0, |i| i + 1);
+                        rows.insert(at, Row { button: SettingButton::Navigation(Page::Wallpaper), label: "Choose wallpaper".into(), value: None, chevron: true, ticked: None });
+                        descriptions.insert(at, catalog.summary.clone());
+                        acts.insert(at, Activate::Push(Page::Wallpaper, 0));
+                    }
                 }
                 Some(ListPage { title: title.into(), glyph, rows, descriptions, acts })
             }
@@ -1831,7 +1874,8 @@ impl SettingsScreen {
     }
 
     fn wallpaper_key(&mut self, key: Key, now: u32) -> Outcome {
-        let categories = self.wallpaper_tab().0;
+        let catalog = self.wallpaper_catalog();
+        let categories = &catalog.categories;
         if self.zone == Zone::Chips {
             match key {
                 Key::Left | Key::Right => {
@@ -1974,9 +2018,14 @@ impl SettingsScreen {
         bands
     }
 
+    fn wallpaper_painting(&self, now: u32) -> bool {
+        self.page() == Page::Wallpaper || (self.departing_wallpaper.is_some() && self.enter.busy(now))
+    }
+
     pub fn moving(&self, now: u32) -> bool {
         let anims = [&self.enter, &self.scroll, &self.grid_scroll, &self.pill_x, &self.pill_w];
         anims.iter().any(|a| a.busy(now))
+            || (self.wallpaper_painting(now) && self.thumbs.has_ready())
             || self.chip_lift.busy(now) || self.button_lift.busy(now)
             || self.press_active(now)
             || (!self.reduce_motion && (self.tile_tap.active(now) || self.held.is_some()
@@ -2006,7 +2055,7 @@ impl SettingsScreen {
                 json!([{"part": "tile--focused", "label": label, "index": self.grid_index, "reordering": self.reordering, "holding": self.held.is_some()}])
             }
             Page::Wallpaper if self.zone == Zone::Chips => {
-                let label = self.wallpaper_tab().0.get(self.wp_cat).cloned().unwrap_or_default();
+                let label = self.wallpaper_catalog().categories.get(self.wp_cat).cloned().unwrap_or_default();
                 json!([{"part": "wp__chip--focused", "label": label, "index": self.wp_cat}])
             }
             Page::Wallpaper => {
@@ -2122,9 +2171,13 @@ impl SettingsScreen {
             self.tile_colours.clear();
             self.drop_tiles = false;
         }
-        for (id, picture) in self.thumbs.take_ready() {
-            let t = d.gfx.upload_rgba(&picture.rgba, picture.w, picture.h);
-            d.keep(&format!("thumb:{id}"), t);
+        // At most one allocation/upload per painted frame even if several
+        // decodes finished together. moving() keeps draining while idle.
+        if self.wallpaper_painting(now) {
+            if let Some((id, picture)) = self.thumbs.take_one() {
+                let t = d.gfx.upload_rgba(&picture.rgba, picture.w, picture.h);
+                d.keep(&format!("thumb:{id}"), t);
+            }
         }
         let mut grid_swap = self.grid_transition.take().filter(|t| t.progress(now) < 1.0);
         let mut wallpaper_swap = self.wp_transition.take().filter(|t| t.progress(now) < 1.0);
@@ -2749,7 +2802,8 @@ impl SettingsScreen {
 
     fn draw_wallpaper_header(&mut self, d: &mut Draw, dx: f32, alpha: f32, now: u32, interactive: bool) {
         self.head(d, "Wallpaper", ROWS_EDGE, HINT_WALLPAPER, dx, alpha);
-        let (categories, _, _) = self.wallpaper_tab();
+        let catalog = self.wallpaper_catalog();
+        let categories = &catalog.categories;
         let chips = wallpaper_header_segments(categories.len());
         let [chips_x, chips_y, chips_w, chips_h] = wallpaper_header_control();
         let chips_focused = self.zone == Zone::Chips;
@@ -2797,12 +2851,20 @@ impl SettingsScreen {
         let window = TileFadeWindow::wallpaper(offset, list.len().div_ceil(WP_COLUMNS));
         let edges = window.paint_edges();
         let visible = wallpaper_visible_indices(offset, list.len());
-        window.clip(d);
         let order: Vec<usize> = visible.clone().filter(|i| Some(*i) != focused).chain(focused.filter(|f| visible.contains(f))).collect();
+        let mut last_bias = None;
         for i in order {
             let entry = &list[i];
             let x = wallpaper_cell_x(i) + dx;
             let y = top + (i / WP_COLUMNS) as f32 * WP_ROW_STEP - offset;
+            let alpha = alpha * wallpaper_row_alpha(y);
+            if alpha <= 0.0 { continue; }
+            let bias = if window.sides[0] { wallpaper_top_bias(y) } else { 0.0 };
+            if Some(bias) != last_bias {
+                let [t, b] = window.core;
+                d.clip_scroll_faded_with_top_bias((0.0, t, DESIGN_W, b - t), window.depth, window.sides, bias);
+                last_bias = Some(bias);
+            }
             let f = if interactive { self.lift_of(i, now) } else { f32::from(focused == Some(i)) };
             let press = if interactive { self.tile_press_scale(TilePressTarget::Wallpaper(tile_key(&entry.key)), now) } else { 1.0 };
             let scale = (1.0 + 0.1 * f) * press;
@@ -2814,7 +2876,7 @@ impl SettingsScreen {
             }
             if interactive && alpha > 0.05 {
                 let (hit_x, hit_y, hit_w, hit_h) = wallpaper_tile_box(x, y, f, 1.0);
-                self.pointer_hits.add(PointerTarget::Wallpaper(i), [hit_x, hit_y, hit_w, hit_h], Some(window.core));
+                self.pointer_hits.add(PointerTarget::Wallpaper(i), [hit_x, hit_y, hit_w, hit_h], Some([WP_GRID_TOP - WP_FOCUS_ROOM, window.core[1]]));
             }
             if f > 0.0 {
                 Self::control_plate(d, [tx, ty, w, h], [WP_THUMB_W, WP_THUMB_H], 22.0, [0.0; 4], 0.0, [26.0, 40.0, 0.42], alpha * f);
@@ -2822,7 +2884,6 @@ impl SettingsScreen {
             let thumb = entry.thumb.as_ref().and_then(|(id, url)| {
                 let found = d.pictures.find(&format!("thumb:{id}"));
                 if found.is_none() {
-                    self.thumbs.forget(id);
                     self.thumbs.want(id, url, self.online);
                 }
                 found
@@ -3137,6 +3198,23 @@ mod tests {
             assert!((from.0 - new.0).abs() < 0.001 && (from.1 - new.1).abs() < 0.001);
             assert!((to.0 - old.0).abs() < 0.001 && (to.1 - old.1).abs() < 0.001);
         });
+    }
+
+    #[test]
+    fn wallpaper_catalogue_and_category_rows_are_reused_until_picks_change() {
+        let mut s = SettingsScreen::new(json!({}), Vec::new(), 0);
+        s.pictures = vec![Picture { id: "test".into(), url: "local".into(),
+            title: "Test picture".into(), category: "Landscapes".into() }];
+        let catalogue = s.wallpaper_catalog();
+        let rows = s.wp_list(0);
+        assert!(Rc::ptr_eq(&catalogue, &s.wallpaper_catalog()));
+        assert!(Rc::ptr_eq(&rows, &s.wp_list(0)));
+        assert_eq!(rows[1].title, "Test picture");
+        assert!(!rows[1].on);
+        s.apply(&[("wallpaperPicks".into(), json!(["cloud:test"]))]);
+        assert!(!Rc::ptr_eq(&rows, &s.wp_list(0)));
+        assert!(s.wp_list(0).iter().all(|r| r.on));
+        assert_eq!(s.wp_list(0)[0].title, "Deselect all");
     }
 
     #[test]
@@ -3571,8 +3649,7 @@ mod tests {
         let window = TileFadeWindow::wallpaper(0.0, 6);
         let title_end = WP_GRID_TOP + 2.0 * WP_ROW_STEP + WP_ROW_END;
         assert!(title_end < window.core[1] && window.paint_edges()[1] < DESIGN_H);
-        let (_, fourth_top, _, _) = wallpaper_tile_box(0.0, WP_GRID_TOP + 3.0 * WP_ROW_STEP, 0.0, 1.0);
-        assert!(fourth_top >= window.paint_edges()[1]);
+        assert_eq!(wallpaper_row_alpha(WP_NEXT_TOP), 0.0);
         assert_eq!(wallpaper_visible_indices(0.0, 24), 0..3 * WP_COLUMNS);
     }
 
@@ -3589,9 +3666,10 @@ mod tests {
         }
         for age in 0..=crate::anim::TILE_RELEASE_MS {
             let press = crate::anim::tile_release_scale(crate::anim::TILE_DIP, age);
-            let wp = TileFadeWindow::wallpaper(0.0, 6);
+            let wp = TileFadeWindow::wallpaper(WP_ROW_STEP, 6);
             let (_, y, _, h) = wallpaper_tile_box(0.0, WP_GRID_TOP, 1.0, press);
-            assert!(y > wp.core[0]);
+            assert_eq!(wp.depth, 40.0);
+            assert!(y > wp.core[0] - wallpaper_top_bias(WP_GRID_TOP));
             assert!(y + 2.0 * WP_ROW_STEP + h < wp.core[1]);
             let grid = TileFadeWindow::settings_grid(0.0, 6);
             let (_, y, _, _) = grid_tile_box(0.0, CONTENT_TOP + GRID_PAD, 1.0, press);
@@ -3629,13 +3707,17 @@ mod tests {
         let bottom = TileFadeWindow::wallpaper(entering_offset, 6);
         assert!(next_y > bottom.core[1] && next_y < bottom.paint_edges()[1]);
         assert!(wallpaper_visible_indices(entering_offset, len).contains(&(3 * WP_COLUMNS)));
+        assert!((0.0..1.0).contains(&wallpaper_row_alpha(next_y)));
 
         let leaving_offset = WP_ROW_END + 19.0;
         let prev_title_end = WP_GRID_TOP + WP_ROW_END - leaving_offset;
         let top = TileFadeWindow::wallpaper(leaving_offset, 6);
         assert!(prev_title_end < top.core[0] && prev_title_end > top.paint_edges()[0]);
         assert!(wallpaper_visible_indices(leaving_offset, len).contains(&0));
-        assert!(!wallpaper_visible_indices(WP_ROW_STEP - 4.0, len).contains(&0));
+        assert!(!wallpaper_visible_indices(WP_ROW_STEP - WP_VIEW_PAD + 0.001, len).contains(&0));
+        let near_previous = WP_GRID_TOP - WP_ROW_STEP + WP_VIEW_PAD;
+        assert!(wallpaper_row_alpha(near_previous) < 0.001);
+        assert_eq!(wallpaper_top_bias(WP_FADE_TOP), 0.0);
 
         let grid = TileFadeWindow::settings_grid(0.0, 6);
         let (_, fourth_y) = grid_cell_origin(3 * GRID_COLUMNS);

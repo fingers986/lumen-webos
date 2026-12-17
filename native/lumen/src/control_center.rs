@@ -199,6 +199,13 @@ fn focused_extent(w: f32, h: f32, lift: f32, shape: PressShape) -> (f32, f32) {
     }
 }
 
+// Scale ink uniformly from the actual unpressed plate: using the raw
+// vertical lift here would still give the text the old full-width zoom.
+fn focused_ink_gain([w, h]: [f32; 2], [fw, fh]: [f32; 2]) -> f32 {
+    let axis = |base: f32, focused: f32| if base > 0.0 { focused / base } else { 1.0 };
+    PressShape::focus_ink_scale(axis(w, fw), axis(h, fh))
+}
+
 fn cell_label(cell: Cell) -> &'static str {
     match cell {
         Cell::Sound => "Sound",
@@ -1674,8 +1681,9 @@ impl ControlCenter {
                 let (cx, cy) = (rx + (cx - rx) * rk, ry + (cy - (top + r as f32 * step)) * rk);
                 let (cx, cy) = place.at(cx, cy);
                 let base = rk * content_scale;
-                let k = base * place.ink() * lift;
-                let (hit_w, hit_h) = focused_extent(w * base * place.sx, h * base * place.sy, lift, shape);
+                let [bw, bh] = [w * base * place.sx, h * base * place.sy];
+                let (hit_w, hit_h) = focused_extent(bw, bh, lift, shape);
+                let k = base * place.ink() * focused_ink_gain([bw, bh], [hit_w, hit_h]);
                 let (w, h) = (hit_w * px, hit_h * py);
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 if alpha > 0.05 {
@@ -1746,13 +1754,13 @@ impl ControlCenter {
             }
         }
         let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
-        let (tile_shape, [tile_hw, _]) = shapes[menu.chosen];
+        let (tile_shape, [tile_hw, tile_hh]) = shapes[menu.chosen];
         if tile_ink > 0.0 {
             // Preserve the parent's icon/text size through the same morph.
             let (_, _, base_hw, base_hh, _) = rects[menu.chosen];
-            let (lift, _) = menu.lift_and_focus(menu.chosen, now);
-            let k = lift * (base_hh * place.sy / (UNIT / 2.0))
-                .min(base_hw * place.sx / (cell_box(self.grid, cell).2 / 2.0));
+            let [bw, bh] = [base_hw * place.sx, base_hh * place.sy];
+            let k = focused_ink_gain([bw, bh], [tile_hw, tile_hh]) *
+                (bh / (UNIT / 2.0)).min(bw / (cell_box(self.grid, cell).2 / 2.0));
             if cell == Cell::Input {
                 Self::mark(d, INPUT_GLYPH, INPUT_GLYPH_SIZE, tile_shape.cx, tile_shape.cy, k,
                     GLYPH_INK, GLYPH_ALPHA * tile_ink * shown);
@@ -1776,8 +1784,9 @@ impl ControlCenter {
                 self.pointer_hits.add(PointerTarget::Menu(j), [s.cx - hw, s.cy - hh, 2.0 * hw, 2.0 * hh], None);
             }
             let (_, _, base_hw, base_hh, _) = rects[j];
-            let (lift, _) = menu.lift_and_focus(j, now);
-            let k = lift * (base_hh * place.sy / (OPT_H / 2.0)).min(base_hw * place.sx / (menu.width / 2.0));
+            let [bw, bh] = [base_hw * place.sx, base_hh * place.sy];
+            let k = focused_ink_gain([bw, bh], [hw, hh]) *
+                (bh / (OPT_H / 2.0)).min(bw / (menu.width / 2.0));
             let (mark, mark_box) = if let Some(icon) = menu.input_icons.get(j) {
                 (Mark::Picture(Self::input_icon(d, icon)), 48.0)
             } else { (Mark::Glyph(if cell == Cell::Input { INPUT_GLYPH } else { list_glyph(cell) }, 34), 34.0) };
@@ -1823,9 +1832,10 @@ impl ControlCenter {
             let (cx, cy) = place.at(rx + (cx - rx) * rk, ry + (cy - (top + i as f32 * step)) * rk);
             let lift = 1.0 + (OPTION_LIFT - 1.0) * f;
             let (px, py) = PressShape::Bar.axes(p);
-            let (hit_w, hit_h) = focused_extent(INPUTS_W * rk * place.sx, OPT_H * rk * place.sy, lift, PressShape::Bar);
+            let [bw, bh] = [INPUTS_W * rk * place.sx, OPT_H * rk * place.sy];
+            let (hit_w, hit_h) = focused_extent(bw, bh, lift, PressShape::Bar);
             let (w, h) = (hit_w * px, hit_h * py);
-            let k = rk * place.ink() * lift;
+            let k = rk * place.ink() * focused_ink_gain([bw, bh], [hit_w, hit_h]);
             if seen > 0.05 {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 self.pointer_bounds.add(rect);
@@ -2463,6 +2473,20 @@ mod tests {
         }
         let (w, h) = focused_extent(90.0, 90.0, FOCUS_LIFT, PressShape::Circle);
         assert_eq!((w.round(), h.round()), (99.0, 99.0));
+    }
+
+    #[test]
+    fn control_ink_scales_uniformly_by_the_actual_plate_growth_without_press_squash() {
+        for (w, h, lift) in [(306.0, 90.0, FOCUS_LIFT), (198.0, 90.0, FOCUS_LIFT),
+            (414.0, 72.0, OPTION_LIFT), (306.0, 72.0, OPTION_LIFT), (210.0, 40.0, OPTION_LIFT)] {
+            let (fw, fh) = focused_extent(w, h, lift, PressShape::Bar);
+            let gain = focused_ink_gain([w, h], [fw, fh]);
+            assert!(gain > fw / w && gain < fh / h);
+            assert!((gain.powi(2) - (fw * fh) / (w * h)).abs() < 0.0001);
+            assert_eq!(focused_ink_gain([w, h], [w, h]), 1.0);
+        }
+        let (w, h) = focused_extent(90.0, 90.0, FOCUS_LIFT, PressShape::Circle);
+        assert!((focused_ink_gain([90.0, 90.0], [w, h]) - FOCUS_LIFT).abs() < 0.0001);
     }
 
     #[test]

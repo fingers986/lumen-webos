@@ -118,6 +118,7 @@ pub fn toast(text: String, error: bool) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PointerClick {
     Home(home::HomePointerTarget),
+    HomeMenuBackdrop(u32),
     Dock(home::HomePointerTarget),
     Guide(guide::GuidePointerTarget),
     Settings(settings_screen::PointerTarget),
@@ -1587,7 +1588,7 @@ impl App {
                 if let Some(saver) = self.saver.as_mut() { saver.begin_confirmation(key, now); }
             }
             PointerClick::PanelShortcut(target) => self.home.begin_button_press(target, now),
-            PointerClick::Backdrop(_) => {}
+            PointerClick::Backdrop(_) | PointerClick::HomeMenuBackdrop(_) => {}
         }
         self.redraw = true;
     }
@@ -1781,7 +1782,8 @@ impl App {
             return lab.pointer_hit(x, y).map(PointerClick::Lab);
         }
         match self.side {
-            None => self.home.pointer_hit(x, y, now).map(PointerClick::Home),
+            None => self.home.pointer_hit(x, y, now).map(PointerClick::Home)
+                .or_else(|| self.home.context_backdrop_at(x, y, now).map(PointerClick::HomeMenuBackdrop)),
             Some(side_apps::Side::Dock) => self.home.pointer_hit(x, y, now).map(PointerClick::Dock)
                 .or_else(|| self.home.dock_backdrop_at(x, y, now).then_some(PointerClick::Backdrop(self.side))),
             _ => None,
@@ -1801,7 +1803,7 @@ impl App {
         let start = self.pointer_coords(x, y);
         let at = ticks();
         let Some(target) = self.pointer_target(start, at) else { return };
-        if button == 3 && !matches!(target, PointerClick::Home(_)) {
+        if button == 3 && !matches!(target, PointerClick::Home(_) | PointerClick::HomeMenuBackdrop(_)) {
             return;
         }
         if !matches!(target, PointerClick::Saver(_)) {
@@ -1853,7 +1855,7 @@ impl App {
             self.release_confirmation_feedback(now);
             return;
         }
-        if button == 3 {
+        if button == 3 && !matches!(press.target, PointerClick::HomeMenuBackdrop(_)) {
             self.redraw |= matches!(press.target, PointerClick::Home(_))
                 && self.home.pointer_context(&self.draw, dx, dy, now);
             return;
@@ -1895,6 +1897,9 @@ impl App {
                 if !self.queue_panel_button(now) {
                     self.panel_key(Key::Ok);
                 }
+            }
+            PointerClick::HomeMenuBackdrop(opened_at) => {
+                self.redraw |= self.home.click_context_backdrop(&self.draw, opened_at, now);
             }
             PointerClick::Backdrop(Some(side_apps::Side::Guide)) => self.close_guide(),
             PointerClick::Backdrop(Some(_)) => self.close_side(),
@@ -3227,6 +3232,17 @@ mod tests {
         let wrapped = RemoteHold::start(u32::MAX - 150, true);
         assert_eq!(wrapped.wait_ms(148), Some(1));
         assert_eq!(wrapped.wait_ms(149), None);
+    }
+
+    #[test]
+    fn a_context_backdrop_tap_cannot_click_through_or_dismiss_a_new_menu() {
+        let at = (200.0, 100.0);
+        let old = PointerClick::HomeMenuBackdrop(50);
+        let press = PointerPress::new(old, at, 1, 60);
+        assert!(press.releases_on(Some(old), at, 1));
+        assert!(!press.releases_on(None, at, 1));
+        assert!(!press.releases_on(Some(PointerClick::HomeMenuBackdrop(61)), at, 1));
+        assert!(!press.releases_on(Some(old), (220.0, 120.0), 1));
     }
 
     #[test]
