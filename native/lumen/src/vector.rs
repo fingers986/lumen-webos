@@ -17,6 +17,28 @@ pub fn stroke(path: &str, view: f32, size: u32, width: f32) -> Vec<u8> {
     nearest.iter().map(|&distance| coverage(half, distance)).collect()
 }
 
+// Rasterize the approved 24×24 Control Center artwork at its final draw size.
+// The lower thumb is a real cutout, so the current Home scene shows through.
+pub(crate) fn control_center(size: u32) -> Vec<u8> {
+    const SAMPLES: usize = 8;
+    let step = 24.0 / size.max(1) as f32;
+    (0..size).flat_map(|y| (0..size).map(move |x| {
+        let mut covered = 0;
+        for sy in 0..SAMPLES {
+            for sx in 0..SAMPLES {
+                let p = ((x as f32 + (sx as f32 + 0.5) / SAMPLES as f32) * step,
+                         (y as f32 + (sy as f32 + 0.5) / SAMPLES as f32) * step);
+                let upper_rim = (distance_to_segment(p, (6.325, 6.725), (17.675, 6.725)) - 3.725).abs() <= 0.825;
+                let upper_thumb = (p.0 - 6.55).powi(2) + (p.1 - 6.725).powi(2) <= 2.35_f32.powi(2);
+                let lower_track = distance_to_segment(p, (5.825, 16.8), (18.175, 16.8)) <= 4.05;
+                let lower_cutout = (p.0 - 17.83).powi(2) + (p.1 - 16.8).powi(2) < 2.55_f32.powi(2);
+                covered += usize::from(upper_rim || upper_thumb || (lower_track && !lower_cutout));
+            }
+        }
+        ((covered * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES)) as u8
+    })).collect()
+}
+
 fn coverage(half: f32, distance: f32) -> u8 {
     ((half - distance + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8
 }
@@ -359,6 +381,17 @@ mod tests {
 
     fn at(pixels: &[u8], size: u32, x: u32, y: u32) -> u8 {
         pixels[(y * size + x) as usize]
+    }
+
+    #[test]
+    fn control_center_has_an_outlined_top_and_a_filled_bottom_with_a_true_cutout() {
+        let pixels = control_center(24);
+        assert_eq!(at(&pixels, 24, 6, 6), 255, "upper thumb");
+        assert_eq!(at(&pixels, 24, 17, 6), 0, "empty upper track");
+        assert!(at(&pixels, 24, 12, 3) > 200, "upper outline");
+        assert_eq!(at(&pixels, 24, 7, 16), 255, "filled lower track");
+        assert_eq!(at(&pixels, 24, 17, 16), 0, "lower cutout shows the real background");
+        assert!(at(&pixels, 24, 12, 11) < 96, "the antialiased gap remains clear");
     }
 
     #[test]

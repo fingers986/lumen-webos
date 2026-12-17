@@ -43,6 +43,9 @@
 /* a layer each, kept: the open and close fades would otherwise make and drop a layer per control, and each drop redraws its shadow */
 .panel--cc .cc__mod, .panel--cc .cc__caption { will-change: transform, opacity; }
 .cc__mod--focused { transform: scale(1.1); background-image: var(--glass-sheen-focus); box-shadow: var(--cc-slider-rim-focus); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); }
+/* 9px of focus growth on both axes for 198×90 and 306×90 bars. */
+.panel--cc .cc__tile.cc__mod--focused { transform: scale(calc(1 + 9 / 198), 1.1); }
+.panel--cc .cc__slider.cc__mod--focused { transform: scale(calc(1 + 9 / 306), 1.1); }
 /* the light look inverts a focused control (themes.css); the backlight bar keeps its glass, since its fill shows the value */
 .cc__mod--focused:not(.cc__slider) { background-color: var(--cc-focus-fill); background-image: var(--cc-focus-sheen); color: #fff; box-shadow: var(--cc-focus-rim); }
 .cc__mod svg { position: static; width: 44px; height: 44px; fill: none; stroke: var(--ink-glyph-strong); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -88,6 +91,12 @@
 /* height and gap match OPT_H and OPT_GAP in ControlCenter.tsx */
 .panel--cc .cc__opt { width: 100%; height: 72px; margin-bottom: 12px; border-radius: 36px; }
 .panel--cc .cc__opt.cc__mod--focused { transform: scale(var(--lift-press)); }
+.panel--cc .cc__list .cc__opt.cc__mod--focused {
+	transform: scale(calc(1 + (var(--lift-press) - 1) * 72 / 414), var(--lift-press));
+}
+.panel--cc.panel--inputs .cc__opt.cc__mod--focused {
+	transform: scale(calc(1 + (var(--lift-press) - 1) * 72 / 306), var(--lift-press));
+}
 .cc__opt .cc__icon svg { width: 34px; height: 34px; }
 
 /* the pill that grows from a tile into the list: its glass, its rim on its own timing, and the tile's text on top */

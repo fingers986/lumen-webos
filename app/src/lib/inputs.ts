@@ -31,6 +31,10 @@ interface EimResponse extends LunaResponse {
 
 const FALLBACK_ICON = 'hdmigeneric.png';
 
+function sourceIcon (name?: string): string {
+	return !name || /^HDMI_\d+\.png$/.test(name) ? FALLBACK_ICON : name;
+}
+
 /** Live TV isn't an EIM device, but launching its app switches to the tuner, so it
  *  behaves like any other source. Port 0 sorts it ahead of HDMI 1. */
 const LIVE_TV: InputSource = {
@@ -58,7 +62,7 @@ function listExternalInputs (): Promise<InputSource[]> {
 				label: d.label,
 				port: d.port,
 				connected: d.connected !== false,
-				icon: d.icon || FALLBACK_ICON
+				icon: sourceIcon(d.icon)
 			}))
 	);
 }
@@ -69,5 +73,5 @@ export const MOCK_INPUTS: InputSource[] = [
 	{id: 'HDMI_1', appId: 'com.webos.app.hdmi1', label: 'Streaming Box', port: 1, connected: true, icon: 'streamingbox.png'},
 	{id: 'HDMI_2', appId: 'com.webos.app.hdmi2', label: 'Sound Bar', port: 2, connected: true, icon: 'hometheater.png'},
 	{id: 'HDMI_3', appId: 'com.webos.app.hdmi3', label: 'Games Console', port: 3, connected: true, icon: 'gameconsole.png'},
-	{id: 'HDMI_4', appId: 'com.webos.app.hdmi4', label: 'HDMI 4', port: 4, connected: false, icon: 'HDMI_4.png'}
+	{id: 'HDMI_4', appId: 'com.webos.app.hdmi4', label: 'HDMI 4', port: 4, connected: false, icon: FALLBACK_ICON}
 ];

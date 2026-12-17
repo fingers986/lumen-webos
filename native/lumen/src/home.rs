@@ -60,6 +60,7 @@ const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_BAR: [f32; 3] = [12.0, 22.0, 0.38];
 const SHADOW_GRID: [f32; 3] = [26.0, 40.0, 0.46];
 const VEIL_TINT: f32 = 0.26;
+const DOCK_EXTRA_TINT: f32 = 0.12;
 const WALLPAPER_FADE_MS: f32 = 450.0;
 const TILE_WITHOUT_COLOUR: [f32; 3] = [0.16, 0.17, 0.22];
 const INK_ON_PHOTO: [f32; 3] = [0.933, 0.933, 0.933];
@@ -81,8 +82,8 @@ pub const PILL: f32 = 58.0;
 const PILL_GAP: f32 = 16.0;
 const PILL_TOP: f32 = 64.0;
 const SHORTCUT_BUTTON: f32 = 68.0;
-const SHORTCUT_NEAR: f32 = 14.0;
-const SHORTCUT_HOVER_INSET: f32 = 6.0;
+const SHORTCUT_HOVER_X: f32 = 44.0;
+const SHORTCUT_HOVER_Y: f32 = 32.0;
 // Match PlxNative's profile chip (k = 300, critical damping). Spring
 // expresses its natural period in milliseconds, not its settle time.
 const SHORTCUT_SPRING_PERIOD_MS: f32 = 362.76;
@@ -168,9 +169,9 @@ const ROW_TITLE: Style = Style { px: 26, weight: "600", spacing_em: -0.01, featu
 const INFO_LINE: Style = Style { px: 22, weight: "500", spacing_em: 0.0, feature: "", ink: WHITE, shadows: &INFO_SHADOW };
 const INFO_TITLE: Style = Style { px: 32, weight: "600", spacing_em: -0.015, feature: "", ink: WHITE, shadows: &INFO_SHADOW };
 
-const SLIDERS: &str = "M4 7h8M16 7h4M4 17h4M12 17h8M12 4.5v5M8 14.5v5";
+pub(crate) const CONTROL_CENTER_GLYPH: &str = "lumen:control-center";
 pub(crate) const GEAR: &str = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
-pub(crate) const INPUTS: &str = "M3.5 7.5h17v7.2a2 2 0 0 1-2 2h-3.2l-1 2.3H9.7l-1-2.3H5.5a2 2 0 0 1-2-2zM8 10.5v2.4M12 10.5v2.4M16 10.5v2.4";
+pub(crate) const INPUTS: &str = "M5 8.9h14a1.7 1.7 0 0 1 1.7 1.7v1.8l-3.4 3.4H6.7l-3.4-3.4v-1.8A1.7 1.7 0 0 1 5 8.9zM6.7 12h10.6";
 const EDIT_HOME: &str = "M4 4h16q1 0 1 1v11q0 1-1 1H4q-1 0-1-1V5q0-1 1-1zM8 20h8";
 const MENU_NEXT: &str = "m9 5 7 7-7 7";
 const MINUS: &str = "M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM8 12h8";
@@ -183,7 +184,7 @@ pub const CONTROLS_BUTTON: usize = 1;
 pub(crate) const SETTINGS_BUTTON: usize = 2;
 pub const TOP_ITEMS: [(&str, &str, &str); 3] = [
     ("notifications", "Notifications", BELL),
-    ("controls", "Control Center", SLIDERS), ("settings", "Settings", GEAR),
+    ("controls", "Control Center", CONTROL_CENTER_GLYPH), ("settings", "Settings", GEAR),
 ];
 
 #[derive(Clone, PartialEq, Debug)]
@@ -399,6 +400,7 @@ struct Menu {
     confirm: bool,
     index: usize,
     anchor: Option<[f32; 4]>,
+    align_bottom: bool,
     first: usize,
     scroll: Anim,
     opened_at: Option<u32>,
@@ -915,8 +917,7 @@ pub struct Home {
     zone: Zone,
     top_index: usize,
     top_pointer_expanded: bool,
-    top_pointer_near: bool,
-    top_near: Spring,
+    top_active: [Anim; TOP_ITEMS.len()],
     top: [Spring; TOP_ITEMS.len()],
     top_reveal: Spring,
     notification_count: Option<u64>,
@@ -1144,6 +1145,10 @@ pub fn pill_left(at: usize) -> f32 {
     PILLS_RIGHT - (TOP_ITEMS.len() - at) as f32 * (PILL + PILL_GAP) + PILL_GAP
 }
 
+fn dock_tint(base: f32) -> f32 {
+    (base + DOCK_EXTRA_TINT).min(1.0)
+}
+
 fn shortcut_centre(at: usize) -> f32 {
     // Keep the existing Control Center / Inputs launch anchors.
     pill_left(at) + PILL / 2.0
@@ -1163,9 +1168,10 @@ fn shortcut_icon_pose(at: usize, open: f32) -> (f32, f32) {
         return (start + (centre - start) * open, 1.0);
     }
     if at == SETTINGS_BUTTON {
-        // Reveal the replacement at the right edge only once the launcher
-        // has moved far enough left that the two glyphs do not overlap.
-        return (centre, ((open - 0.58) / 0.42).clamp(0.0, 1.0));
+        // Cross-fade in the gear during the same leftward motion. It has
+        // cleared the icon enough before the gear becomes legible.
+        let t = ((open - 0.43) / 0.57).clamp(0.0, 1.0);
+        return (centre, t * t * (3.0 - 2.0 * t));
     }
     let t = ((open - 0.48) / 0.52).clamp(0.0, 1.0);
     (centre + 12.0 * (1.0 - t), t)
@@ -1175,22 +1181,19 @@ fn shortcut_rect(cx: f32, cy: f32, size: f32) -> [f32; 4] {
     [cx - size / 2.0, cy - size / 2.0, size, size]
 }
 
-fn shortcut_near(x: f32, y: f32) -> bool {
-    let [l, t, w, h] = shortcut_reveal_rect();
-    (x - l - w / 2.0).hypot(y - t - h / 2.0) <= w / 2.0 + SHORTCUT_NEAR
-}
-
 fn shortcut_hover_lane(x: f32, y: f32) -> bool {
-    let pad = SHORTCUT_HOVER_INSET;
     let [_, top, _, h] = shortcut_reveal_rect();
-    (shortcut_centre(0) - h / 2.0 - pad..=shortcut_centre(TOP_ITEMS.len() - 1) + h / 2.0 + pad).contains(&x)
-        && (top - pad..=top + h + pad).contains(&y)
+    (shortcut_centre(0) - h / 2.0 - SHORTCUT_HOVER_X
+        ..=shortcut_centre(TOP_ITEMS.len() - 1) + h / 2.0 + SHORTCUT_HOVER_X).contains(&x)
+        && (top - SHORTCUT_HOVER_Y..=top + h + SHORTCUT_HOVER_Y).contains(&y)
 }
 
-fn shortcut_plate_alpha(at: usize, open: f32, near: f32, focus: f32, active: Option<usize>) -> f32 {
-    if let Some(active) = active { return f32::from(active == at); }
-    let launcher = if at == CONTROLS_BUTTON { near * (1.0 - open) } else { 0.0 };
-    launcher.max(focus * open)
+fn shortcut_plate_alpha(open: f32, at: usize, focus: [f32; TOP_ITEMS.len()], active: f32) -> f32 {
+    // Treat the open panel as a fallback highlight. Use the same focus fade
+    // that is already driving the other shortcut so there is no extra plate.
+    let competing = focus.iter().enumerate().filter(|(i, _)| *i != at)
+        .map(|(_, &f)| f).fold(0.0, f32::max);
+    focus[at].max(active * (1.0 - competing)) * open
 }
 
 fn menu_items(from_folder: bool, folders: bool, can_uninstall: bool, folder_count: usize) -> Vec<MenuItem> {
@@ -1220,28 +1223,31 @@ fn menu_scroll_sides(first: f32, count: usize) -> [bool; 2] {
     scroll_sides(first, count.saturating_sub(MENU_VISIBLE_ROWS) as f32)
 }
 
-fn menu_place(anchor: Option<[f32; 4]>, gap: f32, height: f32) -> (f32, f32) {
-    let Some([x, y, w, _]) = anchor else { return ((DESIGN_W - MENU_W) / 2.0, 300.0) };
-    // Same placement rule as PlxNative's item menu: right if it fits, left
-    // otherwise, align the top to the tile and keep the whole panel in frame.
+fn menu_place(anchor: Option<[f32; 4]>, gap: f32, height: f32, align_bottom: bool) -> (f32, f32) {
+    let Some([x, y, w, h]) = anchor else { return ((DESIGN_W - MENU_W) / 2.0, 300.0) };
+    // Keep the side chosen by the usual neighbour spacing. Tiles in the Home Dock
+    // and tiles without enough room below open their menu upwards.
+    let top = if align_bottom { y + h - height } else { y };
     let safe_right = DESIGN_W - MENU_EDGE_X - MENU_W;
     let right = x + w + gap;
     let left = if right <= safe_right { right } else { x - gap - MENU_W };
     (left.clamp(MENU_EDGE_X, safe_right),
-        y.clamp(MENU_EDGE_Y, DESIGN_H - MENU_EDGE_Y - height))
+        top.clamp(MENU_EDGE_Y, DESIGN_H - MENU_EDGE_Y - height))
 }
 
 // Apply the very same press-release spring to the panel and its opener.
 // The adjoining edge moves with the tile, not independently along a slide.
-fn menu_bounce_box(anchor: Option<[f32; 4]>, gap: f32, height: f32, scale: f32) -> [f32; 4] {
-    let (left, top) = menu_place(anchor, gap, height);
+fn menu_bounce_box(anchor: Option<[f32; 4]>, gap: f32, height: f32, scale: f32, align_bottom: bool) -> [f32; 4] {
+    let (left, top) = menu_place(anchor, gap, height, align_bottom);
     let (w, h) = (MENU_W * scale, height * scale);
     let (x, y) = anchor.map_or((left + (MENU_W - w) * 0.5, top), |[x, _, tw, th]| {
         let change = scale - 1.0;
         let beside_right = left >= x + tw;
         let x = if beside_right { left + tw * 0.5 * change }
             else { left + MENU_W - w - tw * 0.5 * change };
-        (x, top - th * 0.5 * change)
+        let y = if align_bottom { top + th * 0.5 * change - (h - height) }
+            else { top - th * 0.5 * change };
+        (x, y)
     });
     [x.clamp(MENU_EDGE_X, DESIGN_W - MENU_EDGE_X - w),
         y.clamp(MENU_EDGE_Y, DESIGN_H - MENU_EDGE_Y - h), w, h]
@@ -1358,8 +1364,7 @@ impl Home {
             zone: Zone::Rows,
             top_index: CONTROLS_BUTTON,
             top_pointer_expanded: false,
-            top_pointer_near: false,
-            top_near: Spring::still(0.0),
+            top_active: [Anim::still(0.0); TOP_ITEMS.len()],
             top: [Spring::still(0.0); TOP_ITEMS.len()],
             top_reveal: Spring::still(0.0),
             notification_count: None,
@@ -1367,7 +1372,7 @@ impl Home {
             moving: None,
             reorder_visual: None,
             order_slides: HashMap::new(),
-            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, first: 0, scroll: Anim::still(0.0), opened_at: None, slide: None, lift: FocusSet::default() },
+            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, align_bottom: false, first: 0, scroll: Anim::still(0.0), opened_at: None, slide: None, lift: FocusSet::default() },
             folder_targets: Vec::new(),
             tile_press: None,
             launch_tile_return: None,
@@ -2145,7 +2150,13 @@ impl Home {
             Some([x, y, w, h])
         };
         let pointer_app = (!from_folder).then(|| self.tiles.get(self.focus).map(|tile| tile.app.id.clone())).flatten();
-        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, first: 0, scroll: Anim::still(0.0), opened_at: Some(now), slide: None, lift: FocusSet::default() };
+        let from_dock = !from_folder && self.place_of(self.focus).0 == 0;
+        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, align_bottom: from_dock, first: 0, scroll: Anim::still(0.0), opened_at: Some(now), slide: None, lift: FocusSet::default() };
+        // Decide from the parent page alone. Submenu height changes must not flip the anchor.
+        if !from_dock {
+            let parent_height = menu_height(self.current_menu().len());
+            self.menu.align_bottom = anchor.is_some_and(|[_, y, _, _]| y + parent_height > DESIGN_H - MENU_EDGE_Y);
+        }
         self.zone = Zone::Menu;
     }
 
@@ -2198,7 +2209,6 @@ impl Home {
         let was_in_rows = self.in_rows().then_some(self.focus);
         if source == KeySource::Dpad {
             self.top_pointer_expanded = false;
-            self.top_pointer_near = false;
         }
         let reveal_only = self.resume_tile_navigation(&key);
         let action = if reveal_only { None } else { self.react_at(key, now) };
@@ -2595,7 +2605,8 @@ impl Home {
         self.painted_hit(x, y).map(|(target, _, _)| target)
     }
 
-    pub(crate) fn shortcut_at(&self, x: f32, y: f32) -> Option<&'static str> {
+    #[cfg(test)]
+    fn shortcut_at(&self, x: f32, y: f32) -> Option<&'static str> {
         let (target, _, _) = self.painted_hit(x, y)?;
         let PointerRegion::Top(index) = target.region else { return None };
         TOP_ITEMS.get(index).map(|item| item.0)
@@ -2629,8 +2640,7 @@ impl Home {
     }
 
     fn exit_top_pointer(&mut self) -> bool {
-        let near = std::mem::take(&mut self.top_pointer_near);
-        if !std::mem::take(&mut self.top_pointer_expanded) { return near; }
+        if !std::mem::take(&mut self.top_pointer_expanded) { return false; }
         if self.zone == Zone::Top {
             self.zone = Zone::Rows;
             self.tile_hover = TileHover::OutsideTile;
@@ -2647,21 +2657,30 @@ impl Home {
     fn point_top_shortcuts(&mut self, region: Option<PointerRegion>, x: f32, y: f32) -> (bool, bool) {
         if self.dock || !self.resting_zone() { return (self.exit_top_pointer(), false); }
         match region {
-            Some(PointerRegion::TopReveal) => {
-                self.top_pointer_near = true;
-                let fresh = !std::mem::replace(&mut self.top_pointer_expanded, true);
-                // Hovering the launcher opens the row, not one of its actions.
-                (self.focus_at_pointer(Some(PointerRegion::TopReveal)) || fresh, true)
-            }
             Some(PointerRegion::Top(_)) => (!std::mem::replace(&mut self.top_pointer_expanded, true), false),
-            None if self.top_shortcuts_expanded() && shortcut_hover_lane(x, y) => {
-                (self.focus_at_pointer(Some(PointerRegion::TopReveal)), true)
-            }
-            None if !self.top_shortcuts_expanded() && shortcut_near(x, y) => {
-                (!std::mem::replace(&mut self.top_pointer_near, true), true)
+            Some(PointerRegion::TopReveal) | None if shortcut_hover_lane(x, y) => {
+                let fresh = !std::mem::replace(&mut self.top_pointer_expanded, true);
+                // Approaching the lane reveals the icons without taking a button focus.
+                (self.focus_at_pointer(Some(PointerRegion::TopReveal)) || fresh, true)
             }
             _ => (self.exit_top_pointer(), false),
         }
+    }
+
+    pub(crate) fn shortcut_pointer_at(&self, x: f32, y: f32) -> Option<HomePointerTarget> {
+        let (target, _, _) = self.painted_hit(x, y)?;
+        matches!(target.region, PointerRegion::Top(_)).then_some(target)
+    }
+
+    pub(crate) fn point_shortcut_over_panel(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> (bool, bool) {
+        if self.dock || !self.resting_zone() || !shortcut_hover_lane(x, y) {
+            return (self.release_shortcut_hover(d, now), false);
+        }
+        let region = self.shortcut_pointer_at(x, y).map(|target| target.region);
+        let (changed, handled) = self.point_top_shortcuts(region, x, y);
+        let changed_focus = !handled && self.focus_at_pointer(region);
+        if changed || changed_focus { self.animate_focus(d, now); }
+        (changed || changed_focus, true)
     }
 
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
@@ -2807,12 +2826,6 @@ impl Home {
         self.activate_pointer_region(d, target.region, now)
     }
 
-    pub(crate) fn pulse_shortcut(&mut self, x: f32, y: f32, now: u32) {
-        if let Some(target) = self.pointer_hit(x, y, now).filter(|t| matches!(t.region, PointerRegion::Top(_))) {
-            self.start_button_press(target, now);
-        }
-    }
-
     pub(crate) fn pointer_ok(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> Option<Action> {
         let target = self.pointer_hit(x, y, now)?.region;
         self.activate_pointer_region(d, target, now)
@@ -2953,7 +2966,6 @@ impl Home {
 
     pub fn go_to_grid(&mut self, d: &Draw, now: u32) {
         self.top_pointer_expanded = false;
-        self.top_pointer_near = false;
         self.tile_hover = TileHover::Navigation;
         if self.tiles.len() <= self.bar_count {
             return;
@@ -2969,7 +2981,6 @@ impl Home {
 
     pub fn go_home(&mut self, d: &Draw, now: u32) {
         self.top_pointer_expanded = false;
-        self.top_pointer_near = false;
         self.tile_hover = TileHover::Navigation;
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.zone = Zone::Rows;
@@ -3055,7 +3066,7 @@ impl Home {
             || self.live.iter().any(|l| l.tile.focus.busy(now))
             || self.live_offset.busy(now)
             || self.preview_loading.is_some()
-            || self.top_reveal.busy(now) || self.top_near.busy(now)
+            || self.top_reveal.busy(now) || self.top_active.iter().any(|a| a.busy(now))
             || self.top.iter().any(|b| b.busy(now))
             || (!self.reduce_motion && self.button_press.active(now))
             || self.tile_press.as_ref().is_some_and(|press| press.active(now))
@@ -3488,7 +3499,7 @@ impl Home {
         program.set1(c"u_wall_fade", fade);
         program.set1(c"u_t", veiled);
         program.set4(c"u_plate", plate.0, plate.1, plate.2, plate.3);
-        program.set3(c"u_tone", [d.look.saturate, d.look.brighten, d.look.tint]);
+        program.set3(c"u_tone", [d.look.saturate, d.look.brighten, dock_tint(d.look.tint)]);
         program.set1(c"u_clear", if self.dock { 1.0 } else { 0.0 });
         program.set3(c"u_mag", [BAR_X + BAR_W / 2.0, plate.1 + plate.3 / 2.0, d.magnify()]);
     }
@@ -3757,13 +3768,15 @@ impl Home {
         let open = self.advance_shortcut_reveal(expanded, now);
         let rect @ [_, y, _, h] = shortcut_reveal_rect();
         let cy = y + h / 2.0;
-        let near_goal = f32::from(self.top_pointer_near);
-        if self.reduce_motion {
-            self.top_near.set(near_goal);
-        } else if self.top_near.target() != near_goal {
-            self.top_near.to(near_goal, 235.0, 0.0, now);
+        for (at, active) in self.top_active.iter_mut().enumerate() {
+            let goal = f32::from(self.active_shortcut == Some(at));
+            if self.reduce_motion {
+                active.set(goal);
+            } else {
+                active.go(goal, 170.0, &EASE, now);
+            }
         }
-        let near = self.top_near.at(now).clamp(0.0, 1.0);
+        let focus_lifts = std::array::from_fn(|at| self.pill_focus(at, now).clamp(0.0, 1.0));
         let hit_enabled = alpha > 0.5 && !self.dock && self.resting_zone();
         if hit_enabled && !expanded {
             self.pointer_areas.push(PointerArea { region: PointerRegion::TopReveal,
@@ -3773,12 +3786,12 @@ impl Home {
             let (cx, shown) = shortcut_icon_pose(at, open);
             let opacity = alpha * shown;
             if opacity <= 0.004 { continue; }
-            let focus = self.pill_focus(at, now).clamp(0.0, 1.0);
+            let focus = focus_lifts[at];
             let (focus_x, _) = PressShape::Circle.focus_axes(SHORTCUT_BUTTON, SHORTCUT_BUTTON, focus);
             let press = self.pointer_region(PointerRegion::Top(at)).filter(|_| !self.reduce_motion)
                 .map_or(1.0, |target| PressShape::Circle.axes(self.button_press.sample_for(target, now) * d.look.row_press_depth).0);
             let focus_alpha = focus * open * opacity;
-            let plate = shortcut_plate_alpha(at, open, near, focus, self.active_shortcut) * opacity;
+            let plate = shortcut_plate_alpha(open, at, focus_lifts, self.top_active[at].at(now).clamp(0.0, 1.0)) * opacity;
             if plate > 0.004 {
                 let r = SHORTCUT_BUTTON / 2.0 * focus_x * press;
                 let shape = Shape { cx, cy, hw: r, hh: r, radius: r, alpha: plate, ..Shape::default() };
@@ -3840,7 +3853,7 @@ impl Home {
                 p.at_focus(focus, now)
             });
         let gap = if self.menu.from_folder { MENU_GAP_FOLDER } else { MENU_GAP_HOME };
-        let [x, y, w, h] = menu_bounce_box(self.menu.anchor, gap, height, scale);
+        let [x, y, w, h] = menu_bounce_box(self.menu.anchor, gap, height, scale, self.menu.align_bottom);
         let panel = Glass { x, y, w, h, radius: 42.0 * scale, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
         let scene = self.menu_backdrop.sample(d, local_glass_crop(d, &panel));
         self.draw_local_glass(d, &panel, scene, now);
@@ -4820,13 +4833,13 @@ mod tests {
         let h = menu_height(3);
         for now in [300, 340, 400, 475, 600, 650] {
             let f = press.scale(now);
-            let [x, y, w, height] = menu_bounce_box(Some(tile), gap, h, f);
+            let [x, y, w, height] = menu_bounce_box(Some(tile), gap, h, f, false);
             assert!((x - (tile[0] + tile[2] * (1.0 + f) / 2.0) - gap).abs() < 0.001);
             assert!((y - (tile[1] + tile[3] * (1.0 - f) / 2.0)).abs() < 0.001);
             assert!((w / MENU_W - f).abs() < 0.001 && (height / h - f).abs() < 0.001);
         }
         let rightmost_tile = [1550.0, 340.0, 288.0, 172.8];
-        let [x, _, w, _] = menu_bounce_box(Some(rightmost_tile), gap, h, 1.0);
+        let [x, _, w, _] = menu_bounce_box(Some(rightmost_tile), gap, h, 1.0, false);
         assert!((rightmost_tile[0] - x - w - gap).abs() < 0.001);
     }
 
@@ -4895,11 +4908,72 @@ mod tests {
     }
 
     #[test]
+    fn a_dock_menu_keeps_its_bottom_level_with_the_tile_across_pages_and_spring_motion() {
+        let tile = [710.0, 830.0, 288.0, 172.8];
+        for rows in [2, 3, 8, 12] {
+            for scale in [0.95, 1.0, 1.045] {
+                let [x, y, w, h] = menu_bounce_box(Some(tile), MENU_GAP_HOME, menu_height(rows), scale, true);
+                let tile_bottom = tile[1] + tile[3] * (1.0 + scale) / 2.0;
+                assert!((y + h - tile_bottom).abs() < 0.001);
+                assert!((x - (tile[0] + tile[2] * (1.0 + scale) / 2.0) - MENU_GAP_HOME).abs() < 0.001);
+                assert!(y >= MENU_EDGE_Y && y + h <= DESIGN_H - MENU_EDGE_Y);
+                assert!(x + w <= DESIGN_W - MENU_EDGE_X);
+            }
+        }
+    }
+
+    #[test]
+    fn dock_and_low_tiles_align_bottom_but_open_space_aligns_top() {
+        let mut home = Home::new();
+        home.tiles = ["dock", "grid"].into_iter().map(|id| Tile {
+            app: app(id), bg: None, gradient: None, focus: Anim::still(1.0), motion: TileMotion::still(1.0),
+        }).collect();
+        home.bar_count = 1;
+        home.open_menu_at(false, 20);
+        assert!(home.menu.align_bottom);
+        home.focus = 1;
+        home.drop.set(1.0);
+        for (top, expected_bottom) in [(650.0, false), (835.0, true)] {
+            // Put the same focused grid tile at two different painted positions.
+            home.rows_at = vec![Anim::still(0.0), Anim::still(0.0)];
+            let (_, original_y, _, _, _) = home.tile_box(1, 30);
+            home.rows_at[1].set(top - original_y);
+            home.open_menu_at(false, 30);
+            let anchor = home.menu.anchor.unwrap();
+            assert!((anchor[1] - top).abs() < 0.001);
+            assert_eq!(home.menu.align_bottom, expected_bottom);
+
+            home.move_menu_page(true, 40);
+            let sub_height = menu_height(home.current_menu().len());
+            assert!(anchor[1] + sub_height < DESIGN_H - MENU_EDGE_Y);
+            assert_eq!(home.menu.align_bottom, expected_bottom);
+            let (_, y) = menu_place(Some(anchor), MENU_GAP_HOME, sub_height, home.menu.align_bottom);
+            let expected_y = if expected_bottom { anchor[1] + anchor[3] - sub_height } else { anchor[1] };
+            assert!((y - expected_y).abs() < 0.001);
+            home.move_menu_page(false, 500);
+            assert_eq!(home.menu.align_bottom, expected_bottom);
+        }
+    }
+
+    #[test]
+    fn a_tile_inside_a_folder_uses_its_painted_position_to_choose_the_edge() {
+        let mut home = Home::new();
+        for (top, expected_bottom) in [(650.0, false), (949.0, true)] {
+            home.pointer_areas = vec![PointerArea {
+                region: PointerRegion::Folder(0), rect: [500.0, top, 100.0, 60.0],
+                radius: 10.0, tilt: None, turn: 0.0,
+            }];
+            home.open_menu_at(true, 20);
+            assert_eq!(home.menu.align_bottom, expected_bottom);
+        }
+    }
+
+    #[test]
     fn menu_is_beside_the_tile_and_uses_the_tallest_page_to_fit() {
-        assert_eq!(menu_place(Some([400.0, 300.0, 288.0, 172.8]), 24.0, menu_height(4)), (712.0, 300.0));
-        assert_eq!(menu_place(Some([1550.0, 990.0, 288.0, 172.8]), 24.0, menu_height(4)),
+        assert_eq!(menu_place(Some([400.0, 300.0, 288.0, 172.8]), 24.0, menu_height(4), false), (712.0, 300.0));
+        assert_eq!(menu_place(Some([1550.0, 990.0, 288.0, 172.8]), 24.0, menu_height(4), false),
             (1126.0, DESIGN_H - MENU_EDGE_Y - menu_height(4)));
-        assert_eq!(menu_place(Some([125.0, 10.0, 288.0, 172.8]), 24.0, menu_height(4)).1, MENU_EDGE_Y);
+        assert_eq!(menu_place(Some([125.0, 10.0, 288.0, 172.8]), 24.0, menu_height(4), false).1, MENU_EDGE_Y);
     }
 
     #[test]
@@ -5865,6 +5939,30 @@ mod tests {
     }
 
     #[test]
+    fn dock_darkens_its_own_tint_without_changing_the_shared_setting() {
+        let look = crate::look::Look::defaults();
+        assert!((look.tint - 0.30).abs() < 0.001);
+        assert!((dock_tint(look.tint) - 0.42).abs() < 0.001);
+        assert_eq!(dock_tint(0.98), 1.0);
+    }
+
+    #[test]
+    fn the_whole_row_is_a_reveal_lane_even_over_the_hidden_slots() {
+        let cy = PILL_TOP + PILL / 2.0;
+        for at in 0..TOP_ITEMS.len() {
+            let mut home = Home::new();
+            let x = shortcut_centre(at);
+            assert!(!home.top_shortcuts_expanded());
+            assert_eq!(home.point_top_shortcuts(None, x, cy), (true, true));
+            assert!(home.top_shortcuts_expanded());
+            assert_eq!(home.zone, Zone::Rows);
+        }
+        let (x, y) = (shortcut_centre(NOTIFICATIONS_BUTTON) - 50.0, cy + 56.0);
+        assert!(shortcut_hover_lane(x, y));
+        assert!(!shortcut_hover_lane(x, cy + 75.0));
+    }
+
+    #[test]
     fn home_shortcut_capsule_expands_on_hover_and_stays_open_across_the_gaps() {
         let mut home = Home::new();
         home.engaged = true;
@@ -5876,9 +5974,9 @@ mod tests {
         assert_eq!(x + w / 2.0, shortcut_centre(SETTINGS_BUTTON));
         assert_eq!(h, SHORTCUT_BUTTON);
         assert!(h > PILL);
-        assert_eq!(home.point_top_shortcuts(None, x - 6.0, y + h / 2.0), (true, true));
-        assert!(home.top_pointer_near && !home.top_shortcuts_expanded());
-        assert_eq!(home.point_top_shortcuts(Some(PointerRegion::TopReveal), x + w / 2.0, y + h / 2.0), (true, true));
+        let approach = (x + w + 40.0, y - 28.0);
+        assert_eq!(home.point_top_shortcuts(None, approach.0, approach.1), (true, true));
+        assert_eq!(home.point_top_shortcuts(Some(PointerRegion::TopReveal), x + w / 2.0, y + h / 2.0), (false, true));
         assert!(home.top_shortcuts_expanded());
         assert!(home.pointer_region(PointerRegion::TopReveal).is_none());
         assert!(home.pointer_region(PointerRegion::Top(CONTROLS_BUTTON)).is_some());
@@ -5900,7 +5998,7 @@ mod tests {
         home.update_top_focus(&look, 202);
         assert!(home.top.iter().all(|lift| lift.at(202) == 0.0));
         assert!(home.top_shortcuts_expanded());
-        assert_eq!(home.point_top_shortcuts(None, gap, y + h + 20.0), (true, false));
+        assert_eq!(home.point_top_shortcuts(None, gap, y + h + SHORTCUT_HOVER_Y + 1.0), (true, false));
         assert!(!home.top_shortcuts_expanded());
         assert_eq!(home.zone, Zone::Rows);
     }
@@ -5911,7 +6009,9 @@ mod tests {
         assert_eq!(shortcut_icon_pose(CONTROLS_BUTTON, 0.0).0, start);
         let middle = shortcut_icon_pose(CONTROLS_BUTTON, 0.5).0;
         assert!(middle < start && middle > shortcut_centre(CONTROLS_BUTTON));
-        assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 0.5).1, 0.0);
+        assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 0.43).1, 0.0);
+        assert!(shortcut_icon_pose(SETTINGS_BUTTON, 0.5).1 > 0.0);
+        assert!(shortcut_icon_pose(SETTINGS_BUTTON, 0.7).1 > shortcut_icon_pose(SETTINGS_BUTTON, 0.5).1);
         assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 1.0).0, start);
         assert_eq!(TOP_ITEMS.map(|t| t.0), ["notifications", "controls", "settings"]);
         for at in 0..TOP_ITEMS.len() {
@@ -5922,7 +6022,7 @@ mod tests {
             let p = step as f32 / 100.0;
             let visible: Vec<_> = (0..TOP_ITEMS.len()).map(|at| shortcut_icon_pose(at, p))
                 .filter(|&(_, alpha)| alpha > 0.0).map(|(x, _)| x).collect();
-            assert!(visible.windows(2).all(|pair| pair[1] - pair[0] >= 41.0));
+            assert!(visible.windows(2).all(|pair| pair[1] - pair[0] >= 31.5));
         }
         let mut home = Home::new();
         home.engaged = true;
@@ -5938,19 +6038,21 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_plates_are_local_and_the_open_menu_keeps_only_its_own_plate() {
-        for at in 0..TOP_ITEMS.len() {
-            assert_eq!(shortcut_plate_alpha(at, 0.0, 0.0, 0.0, None), 0.0);
-            assert_eq!(shortcut_plate_alpha(at, 0.0, 1.0, 0.0, None), f32::from(at == CONTROLS_BUTTON));
-            assert_eq!(shortcut_plate_alpha(at, 1.0, 1.0, 0.0, None), 0.0);
-        }
-        assert_eq!(shortcut_plate_alpha(SETTINGS_BUTTON, 1.0, 0.0, 1.0, None), 1.0);
-        for active in 0..TOP_ITEMS.len() {
-            for at in 0..TOP_ITEMS.len() {
-                assert_eq!(shortcut_plate_alpha(at, 1.0, 0.0, f32::from(at != active), Some(active)),
-                    f32::from(at == active));
+    fn the_open_control_center_plate_yields_to_hover_and_returns_when_it_leaves() {
+        let plate = |at, focus| shortcut_plate_alpha(1.0, at, focus, f32::from(at == CONTROLS_BUTTON));
+        let no_hover = [0.0; TOP_ITEMS.len()];
+        assert_eq!(plate(CONTROLS_BUTTON, no_hover), 1.0);
+        assert_eq!(plate(SETTINGS_BUTTON, no_hover), 0.0);
+        for at in [NOTIFICATIONS_BUTTON, SETTINGS_BUTTON] {
+            for strength in [0.25, 0.5, 1.0, 0.5, 0.25, 0.0] {
+                let mut focus = no_hover;
+                focus[at] = strength;
+                assert_eq!(plate(at, focus), strength);
+                assert_eq!(plate(CONTROLS_BUTTON, focus), 1.0 - strength);
             }
         }
+        assert_eq!(shortcut_plate_alpha(0.5, SETTINGS_BUTTON, [0.0, 0.0, 1.0], 0.0), 0.5);
+        assert_eq!(shortcut_plate_alpha(1.0, SETTINGS_BUTTON, no_hover, 0.0), 0.0);
     }
 
     #[test]

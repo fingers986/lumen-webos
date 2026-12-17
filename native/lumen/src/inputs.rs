@@ -6,7 +6,15 @@ const INPUT_STATUS: &str = "luna://com.webos.service.eim/getAllInputStatus";
 const APP_LOAD_STATUS: &str = "luna://com.webos.applicationManager/getAppLoadStatus";
 const LIVE_TV_APP: &str = "com.webos.app.livetv";
 const LIVE_TV_ICON: &str = "tv.png";
-const STAND_IN_ICON: &str = "hdmigeneric.png";
+pub(crate) const HDMI_ICON: &str = "hdmigeneric.png";
+
+fn source_icon(name: &str) -> &str {
+    // Only replace numbered HDMI artwork. Keep custom device, TV and hub icons.
+    let numbered_hdmi = name.strip_prefix("HDMI_")
+        .and_then(|name| name.strip_suffix(".png"))
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if numbered_hdmi || !plain_icon_name(name) { HDMI_ICON } else { name }
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Input {
@@ -33,7 +41,7 @@ pub fn from_tv(input_status: &Value, has_tuner: bool) -> Vec<Input> {
             let icon = if app_id == crate::APP_ID {
                 LIVE_TV_ICON
             } else {
-                d["icon"].as_str().filter(|name| plain_icon_name(name)).unwrap_or(STAND_IN_ICON)
+                d["icon"].as_str().map(source_icon).unwrap_or(HDMI_ICON)
             };
             Input {
                 app_id: app_id.to_string(),
@@ -82,8 +90,18 @@ mod tests {
         ]});
         let read = from_tv(&status, true);
         let names: Vec<(&str, &str)> = read.iter().map(|i| (i.label.as_str(), i.icon.as_str())).collect();
-        assert_eq!(names, [("Live TV", "tv.png"), ("Chromecast", "HDMI_1.png"), ("Odd", "hdmigeneric.png"), ("HDMI 3", "HDMI_3.png")]);
+        assert_eq!(names, [("Live TV", "tv.png"), ("Chromecast", "hdmigeneric.png"), ("Odd", "hdmigeneric.png"), ("HDMI 3", "hdmigeneric.png")]);
         assert_eq!(from_tv(&status, false)[0].label, "Chromecast");
+    }
+
+    #[test]
+    fn numbered_hdmi_assets_use_the_dotless_icon_without_overwriting_custom_sources() {
+        for port in 1..=4 {
+            assert_eq!(source_icon(&format!("HDMI_{port}.png")), HDMI_ICON);
+        }
+        assert_eq!(source_icon("HDMI_sub.png"), "HDMI_sub.png");
+        assert_eq!(source_icon("tv.png"), "tv.png");
+        assert_eq!(source_icon("gameconsole.png"), "gameconsole.png");
     }
 
     #[test]

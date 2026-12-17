@@ -407,7 +407,7 @@ mod tests {
             {"id": "X", "label": "", "port": 2, "appId": "com.webos.app.x"}
         ]});
         let labels: Vec<(String, String)> = inputs_from(&reply, true).into_iter().map(|i| (i.label, i.icon)).collect();
-        assert_eq!(labels, [("Live TV".to_string(), "tv.png".to_string()), ("Chromecast".into(), "hdmigeneric.png".into()), ("Home".into(), "tv.png".into()), ("HDMI 3".into(), "HDMI_3.png".into())]);
+        assert_eq!(labels, [("Live TV".to_string(), "tv.png".to_string()), ("Chromecast".into(), "hdmigeneric.png".into()), ("Home".into(), "tv.png".into()), ("HDMI 3".into(), "hdmigeneric.png".into())]);
     }
 
     #[test]

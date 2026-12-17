@@ -74,7 +74,7 @@ const CONTROL_READ_WAIT_MS: u32 = 450;
 const SOUND_OUTPUT_CHECK_MS: u32 = 2_000;
 const OPT_H: f32 = 72.0;
 const OPT_GAP: f32 = 12.0;
-// Control Center uses its original proportional lift, independent of Settings.
+// Preserve the previous vertical lift for each kind of Control Center row.
 const FOCUS_LIFT: f32 = 1.1;
 const OPTION_LIFT: f32 = 1.03;
 const BUTTON: f32 = 58.0;
@@ -187,6 +187,16 @@ fn cell_box(grid: Grid, cell: Cell) -> (f32, f32, f32, f32) {
 
 fn cell_index(grid: Grid, cell: Cell) -> usize {
     grid.iter().flat_map(|cells| cells.iter()).position(|c| c.0 == cell).unwrap_or(0)
+}
+
+// Control Center bars grow by the same number of pixels along both axes.
+// Use painted dimensions so the growth remains even during the panel entrance.
+fn focused_extent(w: f32, h: f32, lift: f32, shape: PressShape) -> (f32, f32) {
+    let extra_h = h * (lift - 1.0);
+    match shape {
+        PressShape::Bar => (w + extra_h, h + extra_h),
+        PressShape::Circle => (w * lift, h * lift),
+    }
 }
 
 fn cell_label(cell: Cell) -> &'static str {
@@ -307,6 +317,8 @@ struct Menu {
     options: Vec<(String, String)>,
     picture_signal: Option<PictureSignal>,
     option_scale: f32,
+    width: f32,
+    input_icons: Vec<String>,
     index: usize,
     chosen: usize,
     beads: Vec<Bead>,
@@ -471,7 +483,7 @@ pub struct ControlCenter {
     look: Look,
     bottom_down: Option<u32>,
     inputs: Arc<Mutex<Option<Vec<Input>>>>,
-    input_submenu: bool,
+    input_request: bool,
     input_index: usize,
     input_beads: Vec<Bead>,
     drawn_at_rest: bool,
@@ -492,7 +504,7 @@ impl ControlCenter {
     pub(crate) fn submenu_uses_current_home(&self) -> bool {
         // Keep using the same glass while the selected row morphs back into
         // its tile. Pending reads can open a menu from inside draw().
-        self.menu.is_some() || self.picture_request.is_some() || self.sound_request.is_some()
+        self.menu.is_some() || self.picture_request.is_some() || self.sound_request.is_some() || self.input_request
     }
 
     pub(crate) fn is_controls(&self) -> bool {
@@ -559,7 +571,7 @@ impl ControlCenter {
             look: look.clone(),
             bottom_down: None,
             inputs: Arc::new(Mutex::new(shown)),
-            input_submenu: false,
+            input_request: false,
             input_index: 0,
             input_beads: Vec::new(),
             drawn_at_rest: false,
@@ -588,13 +600,11 @@ impl ControlCenter {
     }
 
     fn showing_inputs(&self) -> bool {
-        self.input_submenu || matches!(self.kind, Kind::Inputs(_))
+        matches!(self.kind, Kind::Inputs(_))
     }
 
-    pub(crate) fn show_input_submenu(&mut self, ids: Vec<String>) {
-        self.input_submenu = true;
-        self.input_index = 0;
-        self.input_beads.clear();
+    pub(crate) fn show_input_submenu(&mut self, ids: Vec<String>, now: u32) {
+        self.input_request = true;
         self.bottom_down = None;
         self.pointer_outside = false;
         self.pointer_seen = false;
@@ -602,9 +612,35 @@ impl ControlCenter {
         self.physical_press.clear();
         self.focus_caption = CaptionFade::new();
         self.drawn_at_rest = false;
-        let shown = inputs::last_read().map(|all| inputs::chosen(&all, &ids));
-        self.inputs = Arc::new(Mutex::new(shown));
-        Self::read_inputs(ids, self.inputs.clone());
+        // Let the same fresh TV inventory drive the entire morph, rather than
+        // resizing the animated list when a more recent inventory arrives.
+        self.inputs = Arc::new(Mutex::new(None));
+        let shown = self.inputs.clone();
+        inputs::read(move |result| {
+            let all = result.unwrap_or_else(|_| {
+                toast_later("Could not read the inputs");
+                inputs::last_read().unwrap_or_default()
+            });
+            if let Ok(mut current) = shown.lock() {
+                *current = Some(inputs::chosen(&all, &ids));
+            }
+            crate::wake();
+        });
+        self.reveal_input_menu(now);
+    }
+
+    fn reveal_input_menu(&mut self, now: u32) {
+        if !self.input_request || self.closing { return; }
+        let Some(inputs) = self.inputs.lock().ok().and_then(|l| l.clone()) else { return; };
+        self.input_request = false;
+        let mut list: Vec<_> = inputs.iter().map(|input| (input.app_id.clone(), input.label.clone())).collect();
+        if list.is_empty() {
+            list.push((String::new(), "No inputs selected · Settings > Sources".into()));
+        }
+        self.show_menu(Cell::Input, list, "", None, now);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.input_icons = inputs.into_iter().map(|input| input.icon).collect();
+        }
     }
 
     pub fn quick(look: &Look, now: u32) -> ControlCenter {
@@ -655,10 +691,6 @@ impl ControlCenter {
         }
     }
 
-    pub(crate) fn dismisses_from(&self, shortcut: Option<&str>) -> bool {
-        !self.closing && self.is_controls() && shortcut == Some("controls")
-    }
-
     pub(crate) fn sound_output_wait_ms(&mut self, now: u32) -> Option<u32> {
         if self.closing {
             return None;
@@ -700,7 +732,7 @@ impl ControlCenter {
         }
         let at = self.pointer_hits.at(x, y)?;
         match at {
-            PointerTarget::Cell(row, col) if self.menu.is_none() && Self::cell_enabled(cell_at(self.grid, row, col).0, &tvcontrols::values()) => Some(at),
+            PointerTarget::Cell(row, col) if !self.input_request && self.menu.is_none() && Self::cell_enabled(cell_at(self.grid, row, col).0, &tvcontrols::values()) => Some(at),
             PointerTarget::Menu(_) if self.menu.as_ref().is_some_and(|m| m.ends_at.is_none() && Self::cell_enabled(m.cell, &tvcontrols::values())) => Some(at),
             PointerTarget::Input(_) => Some(at),
             _ => None,
@@ -798,9 +830,14 @@ impl ControlCenter {
     // the press first. Don't expose submenu choices or a stale pointer focus.
     pub(crate) fn focused_handoff_target(&self) -> Option<HandoffTarget> {
         if self.closing || self.open_pending.is_some() || self.pointer_outside
-            || self.menu.is_some() || self.picture_request.is_some() || self.sound_request.is_some()
+            || self.input_request || self.picture_request.is_some() || self.sound_request.is_some()
         {
             return None;
+        }
+        if let Some(menu) = &self.menu {
+            if menu.cell != Cell::Input || menu.ends_at.is_some() { return None; }
+            let (id, _) = menu.options.get(menu.index)?;
+            return (!id.is_empty()).then(|| HandoffTarget::Input { index: menu.index, app_id: id.clone() });
         }
         if self.showing_inputs() {
             let inputs = self.inputs.lock().ok()?;
@@ -845,8 +882,14 @@ impl ControlCenter {
             HandoffTarget::Restart => self.press_cell_feedback(Cell::Restart, now),
             HandoffTarget::ShowInputs => self.press_cell_feedback(Cell::Input, now),
             HandoffTarget::Input { index, .. } => {
-                let count = self.input_count();
-                self.press_input_feedback(*index, count, now);
+                if let Some(menu) = self.menu.as_mut().filter(|m| m.cell == Cell::Input) {
+                    if let Some(bead) = menu.beads.get_mut(*index) {
+                        if !self.physical_press.held((1, *index)) { Self::kick_feedback(bead, &self.look, now); }
+                    }
+                } else {
+                    let count = self.input_count();
+                    self.press_input_feedback(*index, count, now);
+                }
             }
         }
         true
@@ -993,10 +1036,24 @@ impl ControlCenter {
                 return Outcome::Stay;
             }
         }
+        if self.input_request {
+            if key == Key::Back || key == Key::Up { self.input_request = false; }
+            return Outcome::Stay;
+        }
         if self.menu.as_ref().is_some_and(|m| m.ends_at.is_some()) {
             return Outcome::Stay;
         }
         if let Some(menu) = self.menu.as_mut() {
+            if menu.cell == Cell::Input {
+                match key {
+                    Key::Up if menu.index == 0 => return self.close_menu(false, now),
+                    Key::Ok => {
+                        let (id, _) = &menu.options[menu.index];
+                        return if id.is_empty() { Outcome::Stay } else { Outcome::Open(id.clone()) };
+                    }
+                    _ => {}
+                }
+            }
             let count = menu.options.len();
             return match key {
                 Key::Back => self.close_menu(false, now),
@@ -1198,7 +1255,8 @@ impl ControlCenter {
         if n == 0 {
             return;
         }
-        let option_scale = if picture_signal.is_some() || cell == Cell::Sound {
+        let width = if cell == Cell::Input { INPUTS_W } else { CONTROLS_W };
+        let option_scale = if picture_signal.is_some() || matches!(cell, Cell::Sound | Cell::Input) {
             // A TV may expose more modes than the old fixed list. Keep all
             // offered rows (and their hit areas) inside the panel.
             let available = DESIGN_H - self.corner.1 - 28.0;
@@ -1209,7 +1267,7 @@ impl ControlCenter {
         let home = [x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0];
         let mut tile = home.map(Spring::still);
         let at = cell_index(self.grid, cell);
-        self.beads[at].press(l.row_press_depth, &l, now);
+        if cell != Cell::Input { self.beads[at].press(l.row_press_depth, &l, now); }
         let mut tile_ink = Spring::still(1.0);
         tile_ink.to(0.0, 120.0, 0.0, now);
         let cells: Vec<(usize, f32)> = self.grid.iter().flat_map(|r| r.iter().map(|c| c.0)).map(|c| {
@@ -1226,7 +1284,7 @@ impl ControlCenter {
         }
         let far = chosen.max(n - 1 - chosen).max(1) as f32;
         let list_ms = l.cc_menu_ms * (n as f32 / 4.0).sqrt();
-        let target = [CONTROLS_W / 2.0, option_y(chosen, option_scale), CONTROLS_W / 2.0, OPT_H * option_scale / 2.0];
+        let target = [CONTROLS_W - width / 2.0, option_y(chosen, option_scale), width / 2.0, OPT_H * option_scale / 2.0];
         for (s, to) in tile.iter_mut().zip(target) {
             s.to_after(60.0, to, l.cc_menu_ms, l.cc_menu_bounce, now);
         }
@@ -1242,7 +1300,7 @@ impl ControlCenter {
         let mut ink = Spring::still(0.0);
         ink.to_after(140.0 + l.cc_menu_stagger * 2.0, 1.0, 220.0, 0.0, now);
         let beads = (0..n).map(|i| Bead::still(if i == chosen { 1.0 } else { 0.0 })).collect();
-        self.menu = Some(Menu { cell, options: list, picture_signal, option_scale, index: chosen, chosen, beads, arrive, tile, home, ink, tile_ink, recede, return_focus: None, ends_at: None });
+        self.menu = Some(Menu { cell, options: list, picture_signal, option_scale, width, input_icons: Vec::new(), index: chosen, chosen, beads, arrive, tile, home, ink, tile_ink, recede, return_focus: None, ends_at: None });
     }
 
     fn close_menu(&mut self, pick: bool, now: u32) -> Outcome {
@@ -1361,13 +1419,6 @@ impl ControlCenter {
     fn inputs_key(&mut self, key: Key, now: u32) -> Outcome {
         let shown = self.inputs.lock().ok().and_then(|l| l.clone()).unwrap_or_default();
         match key {
-            Key::Back | Key::Up if self.input_submenu && (key == Key::Back || self.input_index == 0) => {
-                self.input_submenu = false;
-                self.pointer_hits.clear();
-                self.physical_press.clear();
-                self.bottom_down = None;
-                Outcome::Stay
-            }
             Key::Up if self.input_index == 0 => Outcome::Close,
             Key::Up => {
                 self.input_index -= 1;
@@ -1379,7 +1430,6 @@ impl ControlCenter {
                 self.bottom_down = None;
                 Outcome::Stay
             }
-            Key::Down if self.input_submenu => Outcome::Stay,
             Key::Down => self.double_down(now),
             Key::Back => Outcome::Close,
             Key::Ok => {
@@ -1402,6 +1452,7 @@ impl ControlCenter {
         }
         self.picture_request = None;
         self.sound_request = None;
+        self.input_request = false;
         if self.open_pending.take().is_some() {
             self.shown.set(0.0);
             self.drawn_at_rest = true;
@@ -1518,7 +1569,7 @@ impl ControlCenter {
         }
     }
 
-    fn draw_cell(&self, d: &mut Draw, cell: Cell, cx: f32, cy: f32, w: f32, h: f32, k: f32, f: f32, alpha: f32, ink: f32, label_ink: f32, values: &Controls) {
+    fn draw_cell(&self, d: &mut Draw, cell: Cell, cx: f32, cy: f32, w: f32, h: f32, content_w: f32, k: f32, f: f32, alpha: f32, ink: f32, label_ink: f32, values: &Controls) {
         if alpha <= 0.004 {
             return;
         }
@@ -1530,21 +1581,25 @@ impl ControlCenter {
             return;
         }
         match cell {
-            Cell::Sound | Cell::Picture | Cell::Clock | Cell::Sleep => Self::row_inside_with_label_alpha(d, &self.tile_row(cell, values), cx, cy, k, ink, label_ink),
+            Cell::Sound | Cell::Picture | Cell::Clock | Cell::Sleep => {
+                let mut row = self.tile_row(cell, values);
+                row.width = content_w / k.max(0.001);
+                Self::row_inside_with_label_alpha(d, &row, cx, cy, k, ink, label_ink);
+            }
             Cell::Backlight => {
                 let (_, _, bw, bh) = cell_box(self.grid, cell);
                 if let Some(level) = values.backlight {
                     let fill = backlight_fill(d, bw, bh, level);
                     d.picture_in_glass(fill, &glass, (FILL_UNFOCUSED + (1.0 - FILL_UNFOCUSED) * f) * ink);
                 }
-                let left = -bw / 2.0 + 22.0;
-                Self::mark(d, SUN, 34, cx + (left + 17.0) * k, cy, k, GLYPH_INK, GLYPH_ALPHA * ink);
+                let left = cx - content_w / 2.0 + 22.0 * k;
+                Self::mark(d, SUN, 34, left + 17.0 * k, cy, k, GLYPH_INK, GLYPH_ALPHA * ink);
                 if let Some(text) = d.text(cell_label(cell), &NAME) {
-                    text.draw_scaled(d, cx + (left + 34.0 + 12.0) * k, cy + 8.0 * k, k, label_ink);
+                    text.draw_scaled(d, left + (34.0 + 12.0) * k, cy + 8.0 * k, k, label_ink);
                 }
                 let level = values.backlight.map_or_else(|| "—".into(), |level| level.to_string());
                 if let Some(text) = d.text(&level, &NUMBER) {
-                    text.draw_scaled(d, cx + (bw / 2.0 - 26.0) * k - text.advance * k, cy + 8.0 * k, k, label_ink);
+                    text.draw_scaled(d, cx + content_w / 2.0 - (26.0 + text.advance) * k, cy + 8.0 * k, k, label_ink);
                 }
             }
             _ => {
@@ -1609,7 +1664,7 @@ impl ControlCenter {
                 let shape = PressShape::for_button(w, h);
                 let lift = 1.0 + (FOCUS_LIFT - 1.0) * f;
                 let (px, py) = shape.axes(p);
-                let (mut content_scale, mut alpha) = (lift, shown);
+                let (mut content_scale, mut alpha) = (1.0, shown);
                 if let Some(menu) = &self.menu {
                     let rc = menu.recede[at].at(now);
                     content_scale *= 1.0 - 0.18 * rc;
@@ -1618,19 +1673,20 @@ impl ControlCenter {
                 let (cx, cy) = (left + x + w / 2.0, top + y + h / 2.0);
                 let (cx, cy) = (rx + (cx - rx) * rk, ry + (cy - (top + r as f32 * step)) * rk);
                 let (cx, cy) = place.at(cx, cy);
-                let k = rk * place.ink() * content_scale;
-                let (w, h) = (w * content_scale * px * rk * place.sx, h * content_scale * py * rk * place.sy);
+                let base = rk * content_scale;
+                let k = base * place.ink() * lift;
+                let (hit_w, hit_h) = focused_extent(w * base * place.sx, h * base * place.sy, lift, shape);
+                let (w, h) = (hit_w * px, hit_h * py);
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 if alpha > 0.05 {
                     self.pointer_bounds.add(rect);
-                    if enabled && self.menu.is_none() {
+                    if enabled && self.menu.is_none() && !self.input_request {
                         let col = (x / step).round() as usize;
-                        let (hit_w, hit_h) = (w / px, h / py);
                         self.pointer_hits.add(PointerTarget::Cell(r, col), [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], None);
                     }
                 }
                 let alpha = if enabled { alpha } else { alpha * 0.48 };
-                self.draw_cell(d, cell, cx, cy, w, h, k, f.clamp(0.0, 1.0), alpha, ink, label_ink, &values);
+                self.draw_cell(d, cell, cx, cy, w, h, hit_w, k, f.clamp(0.0, 1.0), alpha, ink, label_ink, &values);
             }
         }
         if let Some((caption, opacity)) = self.animated_caption(&values, now).filter(|(_, opacity)| *opacity > 0.0) {
@@ -1657,7 +1713,7 @@ impl ControlCenter {
                 }
                 let v = menu.arrive[j].at(now);
                 let lerp = |a: f32, b: f32| a + (b - a) * v;
-                (tile[0] + (CONTROLS_W / 2.0 - tile[0]) * v.clamp(0.0, 1.0), lerp(tile[1], option_y(j, menu.option_scale)), lerp(tile[2], CONTROLS_W / 2.0).max(0.0), lerp(tile[3], OPT_H * menu.option_scale / 2.0).max(0.0), (v * 6.0).clamp(0.0, 1.0))
+                (tile[0] + (CONTROLS_W - menu.width / 2.0 - tile[0]) * v.clamp(0.0, 1.0), lerp(tile[1], option_y(j, menu.option_scale)), lerp(tile[2], menu.width / 2.0).max(0.0), lerp(tile[3], OPT_H * menu.option_scale / 2.0).max(0.0), (v * 6.0).clamp(0.0, 1.0))
             })
             .collect();
         let shapes: Vec<(Shape, [f32; 2])> = rects
@@ -1669,7 +1725,8 @@ impl ControlCenter {
                 let (lift, f) = menu.lift_and_focus(j, now);
                 let (x, y) = place.at(left + cx, top + cy);
                 let (sx, sy) = PressShape::Bar.axes(p);
-                let content = [hw * lift * place.sx, hh * lift * place.sy];
+                let (w, h) = focused_extent(2.0 * hw * place.sx, 2.0 * hh * place.sy, lift, PressShape::Bar);
+                let content = [w / 2.0, h / 2.0];
                 (Shape { cx: x, cy: y, hw: content[0] * sx, hh: content[1] * sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }, content)
             })
             .collect();
@@ -1689,10 +1746,21 @@ impl ControlCenter {
             }
         }
         let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
-        let (tile_shape, [tile_hw, tile_hh]) = shapes[menu.chosen];
+        let (tile_shape, [tile_hw, _]) = shapes[menu.chosen];
         if tile_ink > 0.0 {
-            let k = (tile_hh / (UNIT / 2.0)).min(tile_hw / (cell_box(self.grid, cell).2 / 2.0));
-            Self::row_inside(d, &self.tile_row(cell, values), tile_shape.cx, tile_shape.cy, k, tile_ink * shown);
+            // Preserve the parent's icon/text size through the same morph.
+            let (_, _, base_hw, base_hh, _) = rects[menu.chosen];
+            let (lift, _) = menu.lift_and_focus(menu.chosen, now);
+            let k = lift * (base_hh * place.sy / (UNIT / 2.0))
+                .min(base_hw * place.sx / (cell_box(self.grid, cell).2 / 2.0));
+            if cell == Cell::Input {
+                Self::mark(d, INPUT_GLYPH, INPUT_GLYPH_SIZE, tile_shape.cx, tile_shape.cy, k,
+                    GLYPH_INK, GLYPH_ALPHA * tile_ink * shown);
+            } else {
+                let mut row = self.tile_row(cell, values);
+                row.width = 2.0 * tile_hw / k.max(0.001);
+                Self::row_inside(d, &row, tile_shape.cx, tile_shape.cy, k, tile_ink * shown);
+            }
         }
         if ink <= 0.0 {
             return;
@@ -1704,11 +1772,16 @@ impl ControlCenter {
             if a <= 0.0 {
                 continue;
             }
-            if menu.ends_at.is_none() && a > 0.05 {
+            if menu.ends_at.is_none() && a > 0.05 && (cell != Cell::Input || !value.is_empty()) {
                 self.pointer_hits.add(PointerTarget::Menu(j), [s.cx - hw, s.cy - hh, 2.0 * hw, 2.0 * hh], None);
             }
-            let k = (hh / (OPT_H / 2.0)).min(hw / (CONTROLS_W / 2.0));
-            let row = Row { width: CONTROLS_W, mark: Mark::Glyph(list_glyph(cell), 34), mark_box: 34.0, name: label, sub: None, signal_tag: None, ink: if *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
+            let (_, _, base_hw, base_hh, _) = rects[j];
+            let (lift, _) = menu.lift_and_focus(j, now);
+            let k = lift * (base_hh * place.sy / (OPT_H / 2.0)).min(base_hw * place.sx / (menu.width / 2.0));
+            let (mark, mark_box) = if let Some(icon) = menu.input_icons.get(j) {
+                (Mark::Picture(Self::input_icon(d, icon)), 48.0)
+            } else { (Mark::Glyph(if cell == Cell::Input { INPUT_GLYPH } else { list_glyph(cell) }, 34), 34.0) };
+            let row = Row { width: 2.0 * hw / k.max(0.001), mark, mark_box, name: label, sub: None, signal_tag: None, ink: if cell != Cell::Input && *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
             Self::row_inside(d, &row, s.cx, s.cy, k, a);
         }
     }
@@ -1750,18 +1823,17 @@ impl ControlCenter {
             let (cx, cy) = place.at(rx + (cx - rx) * rk, ry + (cy - (top + i as f32 * step)) * rk);
             let lift = 1.0 + (OPTION_LIFT - 1.0) * f;
             let (px, py) = PressShape::Bar.axes(p);
-            let (sx, sy) = (lift * px, lift * py);
-            let (w, h) = (INPUTS_W * sx * rk * place.sx, OPT_H * sy * rk * place.sy);
+            let (hit_w, hit_h) = focused_extent(INPUTS_W * rk * place.sx, OPT_H * rk * place.sy, lift, PressShape::Bar);
+            let (w, h) = (hit_w * px, hit_h * py);
             let k = rk * place.ink() * lift;
             if seen > 0.05 {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 self.pointer_bounds.add(rect);
-                let (hit_w, hit_h) = (INPUTS_W * lift * rk * place.sx, OPT_H * lift * rk * place.sy);
                 self.pointer_hits.add(PointerTarget::Input(i), [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], None);
             }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
             let icon = Self::input_icon(d, &input.icon);
-            let row = Row { width: INPUTS_W, mark: Mark::Picture(icon), mark_box: 48.0, name: &input.label, sub: None, signal_tag: None, ink: GLYPH_INK };
+            let row = Row { width: hit_w / k.max(0.001), mark: Mark::Picture(icon), mark_box: 48.0, name: &input.label, sub: None, signal_tag: None, ink: GLYPH_INK };
             Self::row_inside(d, &row, cx, cy, k, seen * ink);
         }
     }
@@ -1809,6 +1881,7 @@ impl ControlCenter {
         self.settle(now);
         self.reveal_picture_menu(now);
         self.reveal_sound_menu(now);
+        self.reveal_input_menu(now);
         if self.showing_inputs() {
             self.draw_inputs(d, now);
         } else {
@@ -1838,6 +1911,12 @@ impl ControlCenter {
     }
 
     pub fn where_now(&self) -> Value {
+        if let Some(menu) = self.menu.as_ref().filter(|m| m.cell == Cell::Input) {
+            let focused: Vec<Value> = menu.options.get(menu.index).filter(|(id, _)| !id.is_empty())
+                .map(|(id, label)| json!({"part": "input", "label": label, "id": id, "index": menu.index}))
+                .into_iter().collect();
+            return json!({"panel": "inputs", "focused": focused});
+        }
         match self.showing_inputs() {
             false => {
                 let focused = match &self.menu {
@@ -1863,7 +1942,8 @@ fn backlight_fill(d: &mut Draw, w: f32, h: f32, percent: i32) -> Tex {
     if let Some(picture) = d.pictures.find(&key) {
         return picture;
     }
-    let (pw, ph) = ((w * FOCUS_LIFT).round() as usize, (h * FOCUS_LIFT).round() as usize);
+    let (w, h) = focused_extent(w, h, FOCUS_LIFT, PressShape::Bar);
+    let (pw, ph) = (w.round() as usize, h.round() as usize);
     let rgba = backlight_fill_pixels(pw, ph, percent.clamp(0, 100) as f32 / 100.0, FOCUS_LIFT);
     let picture = d.gfx.upload_rgba(&rgba, pw as i32, ph as i32);
     d.keep(&key, picture);
@@ -2114,17 +2194,49 @@ mod tests {
             assert_eq!(p.focused_handoff_target(), Some(HandoffTarget::ShowInputs));
             assert_eq!(p.react(Key::Ok, 100), Outcome::ShowInputs);
             // Seed the same state as an Inputs read without depending on a TV.
-            p.input_submenu = true;
+            p.input_request = true;
             *p.inputs.lock().unwrap() = Some(vec![Input { app_id: "com.webos.app.hdmi2".into(),
                 label: "HDMI 2".into(), icon: "HDMI_2.png".into() }]);
+            p.reveal_input_menu(110);
+            let menu = p.menu.as_ref().unwrap();
+            assert_eq!(menu.tile.map(|s| s.at(110)), menu.home);
+            assert_eq!(menu.tile[0].target(), CONTROLS_W - INPUTS_W / 2.0);
+            assert_eq!(menu.tile[2].target(), INPUTS_W / 2.0);
+            assert!(p.submenu_uses_current_home());
             assert_eq!(p.where_now()["panel"], "inputs");
             assert_eq!(p.focused_handoff_target(), Some(HandoffTarget::Input { index: 0, app_id: "com.webos.app.hdmi2".into() }));
             assert_eq!(p.react(Key::Ok, 200), Outcome::Open("com.webos.app.hdmi2".into()));
             assert_eq!(p.react(Key::Back, 300), Outcome::Stay);
-            assert!(!p.showing_inputs());
+            assert!(p.submenu_uses_current_home());
+            let returning = p.menu.as_ref().unwrap();
+            assert_eq!(returning.tile.map(|s| s.target()), returning.home);
+            p.settle(returning.ends_at.unwrap());
+            assert!(!p.submenu_uses_current_home());
             assert_eq!(cell_at(grid, p.row, p.x).0, Cell::Input);
             assert_eq!(p.caption(&Controls::default()), Some((Cell::Input, "Inputs")));
         }
+    }
+
+    #[test]
+    fn a_cancelled_inputs_read_never_opens_a_late_menu_and_an_empty_menu_cannot_launch() {
+        let mut p = panel();
+        let row = GRID.iter().position(|cells| cells.iter().any(|&(c, _)| c == Cell::Input)).unwrap();
+        p.go_to(row, 3);
+        p.input_request = true;
+        assert_eq!(p.react(Key::Back, 20), Outcome::Stay);
+        *p.inputs.lock().unwrap() = Some(Vec::new());
+        p.reveal_input_menu(21);
+        assert!(p.menu.is_none());
+        p.input_request = true;
+        p.reveal_input_menu(22);
+        assert!(p.menu.is_some());
+        assert!(p.focused_handoff_target().is_none());
+        assert_eq!(p.react(Key::Ok, 100), Outcome::Stay);
+        assert_eq!(p.react(Key::Back, 101), Outcome::Stay);
+        let end = p.menu.as_ref().unwrap().ends_at.unwrap();
+        p.settle(end);
+        assert!(p.menu.is_none());
+        assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Input);
     }
 
     #[test]
@@ -2164,21 +2276,6 @@ mod tests {
         assert!(panel.backdrop_at(160.0, 200.0));
         panel.close(1, &look);
         assert!(!panel.backdrop_at(90.0, 120.0));
-    }
-
-    #[test]
-    fn only_the_button_for_the_open_panel_dismisses_it() {
-        let look = Look::defaults();
-        let mut controls = ControlCenter::fresh(Kind::Controls, "auto", &look);
-        let inputs = ControlCenter::fresh(Kind::Inputs(Vec::new()), "auto", &look);
-        assert!(controls.dismisses_from(Some("controls")));
-        assert!(!controls.dismisses_from(Some("inputs")));
-        assert!(!inputs.dismisses_from(Some("inputs")));
-        assert!(!inputs.dismisses_from(Some("controls")));
-        assert!(!inputs.dismisses_from(Some("settings")));
-        assert!(!inputs.dismisses_from(None));
-        controls.close(20, &look);
-        assert!(!controls.dismisses_from(Some("controls")));
     }
 
     #[test]
@@ -2351,6 +2448,21 @@ mod tests {
         panel.close(1200, &look);
         assert!(panel.closed(1200));
         assert!(!panel.quick_backdrop_waiting_for_clear_frame());
+    }
+
+    #[test]
+    fn control_bars_add_as_many_pixels_wide_as_tall_at_every_focus_depth() {
+        for (w, h, target) in [(198.0, 90.0, FOCUS_LIFT), (306.0, 90.0, FOCUS_LIFT),
+            (414.0, 72.0, OPTION_LIFT), (306.0, 72.0, OPTION_LIFT), (160.0, 55.0, FOCUS_LIFT)] {
+            for f in [0.0, 0.25, 0.6, 1.0, 1.04] {
+                let lift = 1.0 + (target - 1.0) * f;
+                let (fw, fh) = focused_extent(w, h, lift, PressShape::Bar);
+                assert!(((fw - w) - (fh - h)).abs() < 0.0001);
+                assert!((fh - h * lift).abs() < 0.0001);
+            }
+        }
+        let (w, h) = focused_extent(90.0, 90.0, FOCUS_LIFT, PressShape::Circle);
+        assert_eq!((w.round(), h.round()), (99.0, 99.0));
     }
 
     #[test]

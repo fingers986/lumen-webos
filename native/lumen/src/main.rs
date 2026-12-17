@@ -122,7 +122,7 @@ enum PointerClick {
     Guide(guide::GuidePointerTarget),
     Settings(settings_screen::PointerTarget),
     Panel(control_center::PointerTarget),
-    PanelDismiss,
+    PanelShortcut(home::HomePointerTarget),
     Backdrop(Option<side_apps::Side>),
     Saver(Key),
     Lab(lab::PointerTarget),
@@ -131,6 +131,20 @@ enum PointerClick {
 impl PointerClick {
     fn is_settings_tile(self) -> bool {
         matches!(self, Self::Settings(settings_screen::PointerTarget::Grid(_) | settings_screen::PointerTarget::Wallpaper(_)))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PanelShortcutHandoff {
+    Toggle,
+    Open(Action),
+}
+
+fn panel_shortcut_handoff(action: Option<Action>) -> Option<PanelShortcutHandoff> {
+    match action? {
+        Action::Top("controls") => Some(PanelShortcutHandoff::Toggle),
+        action @ Action::Top("settings" | "notifications") => Some(PanelShortcutHandoff::Open(action)),
+        _ => None,
     }
 }
 
@@ -560,6 +574,7 @@ impl App {
     fn icon_file(&mut self, icon: &apps::Icon, to_copy: &mut Vec<(String, String)>) -> Option<String> {
         match icon {
             apps::Icon::Bundled(file) => Some(format!("{}/icons/apps/{}", self.draw.app_dir, file)),
+            apps::Icon::Glyph(path) if *path == home::INPUTS => Some(format!("{}/icons/inputs/{}", self.draw.app_dir, inputs::HDMI_ICON)),
             apps::Icon::Glyph(_) | apps::Icon::Missing => None,
             apps::Icon::OnTv(path) => {
                 let name = apps::kept_icon_name(path);
@@ -1243,7 +1258,7 @@ impl App {
         self.redraw = true;
         match panel.key(&self.draw, key, ticks()) {
             control_center::Outcome::Stay => {}
-            control_center::Outcome::ShowInputs => panel.show_input_submenu(self.settings.source_ids.clone()),
+            control_center::Outcome::ShowInputs => panel.show_input_submenu(self.settings.source_ids.clone(), ticks()),
             control_center::Outcome::Close => panel.close(ticks(), &self.draw.look),
             control_center::Outcome::CloseDown => {
                 panel.close(ticks(), &self.draw.look);
@@ -1571,7 +1586,8 @@ impl App {
             PointerClick::Saver(key) => {
                 if let Some(saver) = self.saver.as_mut() { saver.begin_confirmation(key, now); }
             }
-            PointerClick::PanelDismiss | PointerClick::Backdrop(_) => {}
+            PointerClick::PanelShortcut(target) => self.home.begin_button_press(target, now),
+            PointerClick::Backdrop(_) => {}
         }
         self.redraw = true;
     }
@@ -1718,10 +1734,12 @@ impl App {
         }
         if let Some(panel) = self.panel.as_mut() {
             self.redraw |= self.home.clear_pointer_tilt();
-            if self.home.shortcut_at(dx, dy).is_none() {
-                self.redraw |= self.home.release_shortcut_hover(&self.draw, self.touched_at);
-            }
-            self.redraw |= panel.point(dx, dy, ticks());
+            let (changed, on_shortcuts) = if self.side.is_none() && panel.is_controls() && !panel.closing() {
+                self.home.point_shortcut_over_panel(&self.draw, dx, dy, self.touched_at)
+            } else { (false, false) };
+            self.redraw |= changed;
+            self.redraw |= if on_shortcuts { panel.pointer_left(self.touched_at) }
+                else { panel.point(dx, dy, self.touched_at) };
             return;
         }
         if let Some(lab) = self.lab.as_mut() {
@@ -1750,9 +1768,11 @@ impl App {
             return screen.pointer_hit(x, y).map(PointerClick::Settings);
         }
         if let Some(panel) = self.panel.as_ref() {
-            // The opening shortcut remains clickable above the modal panel.
-            if self.side.is_none() && panel.dismisses_from(self.home.shortcut_at(x, y)) {
-                return Some(PointerClick::PanelDismiss);
+            // All three Home shortcuts take precedence over the open Control Center.
+            if self.side.is_none() && panel.is_controls() && !panel.closing() {
+                if let Some(target) = self.home.shortcut_pointer_at(x, y) {
+                    return Some(PointerClick::PanelShortcut(target));
+                }
             }
             return panel.pointer_hit(x, y).map(PointerClick::Panel)
                 .or_else(|| panel.backdrop_at(x, y).then_some(PointerClick::Backdrop(self.side)));
@@ -1878,10 +1898,24 @@ impl App {
             }
             PointerClick::Backdrop(Some(side_apps::Side::Guide)) => self.close_guide(),
             PointerClick::Backdrop(Some(_)) => self.close_side(),
-            PointerClick::PanelDismiss | PointerClick::Backdrop(None) => {
-                if press.target == PointerClick::PanelDismiss {
-                    self.home.pulse_shortcut(dx, dy, now);
+            PointerClick::PanelShortcut(target) => {
+                let action = self.home.pointer_button_ok(&self.draw, target, now);
+                match panel_shortcut_handoff(action) {
+                    Some(PanelShortcutHandoff::Toggle) => {
+                        if let Some(panel) = self.panel.as_mut() {
+                            panel.close(now, &self.draw.look);
+                        }
+                    }
+                    Some(PanelShortcutHandoff::Open(action)) => {
+                        self.pending_panel_button = None;
+                        self.panel = None;
+                        self.act(action);
+                    }
+                    _ => {}
                 }
+                self.redraw = true;
+            }
+            PointerClick::Backdrop(None) => {
                 if let Some(panel) = self.panel.as_mut() {
                     panel.close(now, &self.draw.look);
                     self.redraw = true;
@@ -3217,10 +3251,20 @@ mod tests {
     }
 
     #[test]
-    fn clicking_an_open_panel_shortcut_cannot_activate_an_option_instead() {
-        let press = PointerPress::new(PointerClick::PanelDismiss, (1750.0, 116.0), 1, 5);
-        assert!(press.releases_on(Some(PointerClick::PanelDismiss), (1750.0, 116.0), 1));
-        assert!(!press.releases_on(Some(PointerClick::Panel(control_center::PointerTarget::Input(0))), (1750.0, 120.0), 1));
+    fn the_other_top_buttons_open_their_destination_instead_of_toggling_the_panel() {
+        assert_eq!(panel_shortcut_handoff(Some(Action::Top("controls"))), Some(PanelShortcutHandoff::Toggle));
+        for which in ["settings", "notifications"] {
+            assert_eq!(panel_shortcut_handoff(Some(Action::Top(which))),
+                Some(PanelShortcutHandoff::Open(Action::Top(which))));
+        }
+        assert_eq!(panel_shortcut_handoff(None), None);
+    }
+
+    #[test]
+    fn a_panel_shortcut_release_cannot_become_a_panel_option_or_backdrop() {
+        let press = PointerPress::new(PointerClick::Panel(control_center::PointerTarget::Input(0)), (1750.0, 116.0), 1, 5);
+        assert!(press.releases_on(Some(press.target), (1750.0, 116.0), 1));
+        assert!(!press.releases_on(Some(PointerClick::Backdrop(None)), (1750.0, 120.0), 1));
         assert!(!press.releases_on(None, (1750.0, 120.0), 1));
     }
 

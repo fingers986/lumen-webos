@@ -7,10 +7,10 @@ mkdir -p "$PKG/assets"
 [ "$2" = side ] || cp "$APP/public/wallpapers/default-0.jpg" "$PKG/wallpaper.jpg"
 if [ -z "$2" ] || [ "$2" = overlay ]; then
   mkdir -p "$PKG/icons" && cp -r "$APP/public/icons/apps" "$PKG/icons/apps"
+  cp -r "$APP/public/icons/inputs" "$PKG/icons/inputs"
   cp "$HERE/assets/catalog.tsv" "$PKG/assets/"
 fi
 if [ -z "$2" ]; then
-  cp -r "$APP/public/icons/inputs" "$PKG/icons/inputs"
   mkdir -p "$PKG/tv" && for f in watch.sh stadia.sh resume.sh home-setup.sh privacy.sh gear.sh home.sh mahta-keys.py 60-homehook hosts-extra; do cp "$HERE/../../tools/tv/$f" "$PKG/tv/"; done
 fi
 [ "$2" = side ] || cp "$HERE/assets/wallpapers.tsv" "$HERE/assets/cities.tsv" "$PKG/assets/"

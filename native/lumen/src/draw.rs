@@ -446,7 +446,19 @@ impl Draw {
         if let Some(picture) = self.pictures.find(&key) {
             return picture;
         }
-        let coverage = crate::vector::stroke(path, 24.0, size as u32, width);
+        if path == crate::home::INPUTS {
+            let file = format!("{}/icons/inputs/{}", self.app_dir, crate::inputs::HDMI_ICON);
+            if let Some(icon) = decoded(&file) {
+                let picture = self.gfx.upload_rgba(&icon.rgba, icon.w, icon.h);
+                self.keep(&key, picture);
+                return picture;
+            }
+        }
+        let coverage = if path == crate::home::CONTROL_CENTER_GLYPH {
+            crate::vector::control_center(size as u32)
+        } else {
+            crate::vector::stroke(path, 24.0, size as u32, width)
+        };
         let rgba: Vec<u8> = coverage.iter().flat_map(|&a| [a, a, a, a]).collect();
         let picture = self.gfx.upload_rgba(&rgba, size, size);
         self.keep(&key, picture);

@@ -210,7 +210,7 @@ export function ControlCenter ({onClose, onCloseDown, onError, onAction, darkMod
 		else outer.current.onClockFormat(value);
 	};
 
-	/** Where the copy sits (the tile's own box, so its corners match) and the transforms for its two ends: the focused tile (scaled 1.1 about
+	/** Where the copy sits (the tile's own box, so its corners match) and the transforms for its two ends: the focused tile (same pixel growth on each axis about
 	 *  its centre) and the whole list. */
 	/** The pill's geometry for a tile and a list of count choices. The pill is laid out in the tile's own box, so its ends match the tile. */
 	const geometry = (cell: MenuCell, count: number) => {
@@ -220,10 +220,11 @@ export function ControlCenter ({onClose, onCloseDown, onError, onAction, darkMod
 		const x = el ? el.offsetLeft : 0;
 		const y = el ? el.offsetTop : 0;
 		const full = panel.current ? panel.current.offsetWidth : w;
-		const grown = (s: number): End => ({tx: ((1 - s) * w) / 2, ty: ((1 - s) * h) / 2, sx: s, sy: s, r: (h / 2) * s});
+		const grow = h * 0.1;
+		const tile: End = {tx: -grow / 2, ty: -grow / 2, sx: 1 + grow / w, sy: 1 + grow / h, r: (h + grow) / 2};
 		return {
 			x, y, w, h, fw: full, fh: listHeight(count),
-			tile: grown(1.1), // focused tiles are drawn at 1.1
+			tile,
 			// the pill ends PILL_PAD bigger than the list all round, with an option's corners
 			list: {tx: -x - PILL_PAD, ty: -y - PILL_PAD, sx: (full + 2 * PILL_PAD) / w, sy: (listHeight(count) + 2 * PILL_PAD) / h, r: OPT_H / 2}
 		};
@@ -260,7 +261,7 @@ export function ControlCenter ({onClose, onCloseDown, onError, onAction, darkMod
 			// the tile's text follows the pill's centre at its own size
 			const dx = at.tx + (g.w * at.sx) / 2 - g.w / 2;
 			const dy = at.ty + (g.h * at.sy) / 2 - g.h / 2;
-			text.push({transform: `translate(${dx}px, ${dy}px) scale(1.1)`, opacity: 1 - ramp(t, 0.06, 0.27)});
+			text.push({transform: `translate(${dx}px, ${dy}px) scale(${g.tile.sx}, ${g.tile.sy})`, opacity: 1 - ramp(t, 0.06, 0.27)});
 			// opening: the glass is gone by 167 ms, while the list is still fading in and growing
 			glass.push({opacity: 1 - ramp(t, 0.2, 0.5)});
 			// the edge highlight and shadow grow with the pill's scale, so they go before it grows

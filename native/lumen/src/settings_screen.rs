@@ -61,7 +61,6 @@ const GRID_STEP: f32 = TILE_H + 22.0 + 18.0 * 2.4 + GRID_GAP;
 const LIFT: f32 = 1.14;
 const GRID_MOVE_MS: f32 = 260.0;
 const GRID_SWAY_STOP_MS: u32 = 190;
-const LIFT_ROOM: f32 = 22.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_LIFT: [f32; 3] = [26.0, 40.0, 0.46];
 const INPUT_TILE: [f32; 3] = [0.19, 0.2, 0.24];
@@ -76,6 +75,9 @@ const WP_TITLE_GAP: f32 = 14.0;
 const WP_ROW_END: f32 = WP_THUMB_H + WP_TITLE_GAP + 22.0 * 1.2;
 const WP_GRID_TOP: f32 = CONTENT_TOP + GRID_PAD;
 const WP_VIEW_H: f32 = 2.0 * WP_ROW_STEP + WP_ROW_END + 4.0;
+const WP_FOCUS_ROOM: f32 = 13.0;
+const WP_EDGE_FADE: f32 = 12.0;
+const GRID_EDGE_FADE: f32 = 20.0;
 const CONTENT_SWAP_MS: f32 = 220.0;
 const KEY_W: f32 = 72.0;
 const KEY_H: f32 = 64.0;
@@ -642,10 +644,56 @@ fn grid_offset(count: usize, selected: usize, offset: f32, (columns, step, gap, 
     }
 }
 
+// Tile grids keep their scroll/layout viewport. These are only the painted
+// bounds: opaque over the visible faces/labels, then transparent in the gutter.
+#[derive(Clone, Copy)]
+struct TileFadeWindow {
+    core: [f32; 2],
+    depth: f32,
+    sides: [bool; 2],
+}
+
+impl TileFadeWindow {
+    fn wallpaper(offset: f32, rows: usize) -> Self {
+        let end = rows.saturating_sub(1) as f32 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H;
+        Self { core: [WP_GRID_TOP - WP_FOCUS_ROOM, WP_GRID_TOP + WP_VIEW_H],
+            depth: WP_EDGE_FADE, sides: scroll_sides(offset, end) }
+    }
+
+    fn settings_grid(offset: f32, rows: usize) -> Self {
+        let end = rows as f32 * GRID_STEP - GRID_GAP - GRID_VIEW_H;
+        Self { core: [CONTENT_TOP, CONTENT_TOP + GRID_PAD + GRID_VIEW_H],
+            depth: GRID_EDGE_FADE, sides: scroll_sides(offset, end) }
+    }
+
+    fn paint_edges(self) -> [f32; 2] {
+        [self.core[0] - if self.sides[0] { self.depth } else { 0.0 },
+         self.core[1] + if self.sides[1] { self.depth } else { 0.0 }]
+    }
+
+    // The slot, not the enlarged/rotated picture, decides when a whole row
+    // leaves the viewport. This also takes the focus shadow and title away
+    // with the row rather than leaving them in the gutter on their own.
+    fn slot_opacity(self, top: f32, height: f32) -> f32 {
+        let bottom = top + height;
+        let [outer_top, outer_bottom] = self.paint_edges();
+        if bottom <= outer_top || top >= outer_bottom { return 0.0; }
+        let upper = if self.sides[0] { smoothstep(outer_top, self.core[0], bottom) } else { 1.0 };
+        let lower = if self.sides[1] { 1.0 - smoothstep(self.core[1], outer_bottom, top) } else { 1.0 };
+        upper * lower
+    }
+
+    fn clip(self, d: &Draw) {
+        let [top, bottom] = self.core;
+        d.clip_scroll_faded((0.0, top, DESIGN_W, bottom - top), self.depth, self.sides);
+    }
+}
+
 fn wallpaper_visible_indices(offset: f32, len: usize) -> std::ops::Range<usize> {
-    let first = (offset / WP_ROW_STEP).floor() as usize;
-    let last = ((offset + WP_VIEW_H) / WP_ROW_STEP).ceil() as usize;
-    (first.saturating_sub(1) * WP_COLUMNS).min(len)..(last * WP_COLUMNS).min(len)
+    let [top, bottom] = TileFadeWindow::wallpaper(offset, len.div_ceil(WP_COLUMNS)).paint_edges();
+    let first = (((offset + top - WP_GRID_TOP - WP_ROW_END) / WP_ROW_STEP).floor() + 1.0) as usize;
+    let last = ((offset + bottom - WP_GRID_TOP + WP_FOCUS_ROOM) / WP_ROW_STEP).ceil() as usize;
+    (first * WP_COLUMNS).min(len)..(last * WP_COLUMNS).min(len)
 }
 
 fn description_line_height(lines: usize) -> f32 {
@@ -2602,14 +2650,9 @@ impl SettingsScreen {
         }
         let offset = grid.offset;
         let focused = grid.focused;
-        let view_top = CONTENT_TOP - LIFT_ROOM;
-        let view_bottom = CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD;
-        let rows = items.len().div_ceil(GRID_COLUMNS);
-        let end = rows as f32 * GRID_STEP - GRID_GAP - GRID_VIEW_H;
-        let sides = scroll_sides(offset, end);
-        // Reserve the hint line above the paint gutter without moving the tiles.
-        let paint_top = if sides[0] { CONTENT_TOP + 5.0 } else { view_top };
-        d.clip_scroll((0.0, paint_top, DESIGN_W, view_bottom - paint_top), sides);
+        let window = TileFadeWindow::settings_grid(offset, items.len().div_ceil(GRID_COLUMNS));
+        let [paint_top, paint_bottom] = window.paint_edges();
+        window.clip(d);
         let lifted = if interactive { self.held.as_ref().map(|h| h.index) } else { None };
         let order: Vec<usize> = (0..items.len()).filter(|i| Some(*i) != focused && Some(*i) != lifted).chain(focused).chain(lifted.filter(|l| Some(*l) != focused)).collect();
         for i in order {
@@ -2619,7 +2662,8 @@ impl SettingsScreen {
                 let (x, y) = grid_cell_origin(i); (x, y - offset)
             };
             let x = x + dx;
-            if y + TILE_H + 80.0 < view_top || y - 80.0 > view_bottom + DEFAULT_SCROLL_FADE {
+            let alpha = alpha * window.slot_opacity(y, TILE_H);
+            if alpha <= 0.0 {
                 continue;
             }
             let checked = !grid.reorder && shown.iter().any(|s| s.key == item.key);
@@ -2633,12 +2677,13 @@ impl SettingsScreen {
             let content_bottom = if f > 0.0 {
                 (y + TILE_H + 22.0 + 18.0 * 2.4).max(by + h)
             } else { by + h };
-            if by >= view_bottom || content_bottom <= paint_top {
+            let turn_pad = 0.5 * w * turn.sin().abs();
+            if by - turn_pad >= paint_bottom || content_bottom + turn_pad <= paint_top {
                 continue;
             }
             if interactive && alpha > 0.05 {
                 let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
-                self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
+                self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some(window.core));
             }
             if f <= 0.0 && turn == 0.0 && scale == 1.0 {
                 let [r, g, b, _] = tile_backdrop(bg, 0.0);
@@ -2749,12 +2794,10 @@ impl SettingsScreen {
         let list = self.wp_list(view.category);
         let offset = view.offset;
         let focused = view.focused;
-        let rows = list.len().div_ceil(WP_COLUMNS);
-        let end = rows.saturating_sub(1) as f32 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H;
-        let sides = scroll_sides(offset, end);
+        let window = TileFadeWindow::wallpaper(offset, list.len().div_ceil(WP_COLUMNS));
+        let edges = window.paint_edges();
         let visible = wallpaper_visible_indices(offset, list.len());
-        let edges = [top - TILE_VIEW_TOP_ROOM, top + WP_VIEW_H];
-        d.clip_scroll((0.0, edges[0], DESIGN_W, edges[1] - edges[0]), sides);
+        window.clip(d);
         let order: Vec<usize> = visible.clone().filter(|i| Some(*i) != focused).chain(focused.filter(|f| visible.contains(f))).collect();
         for i in order {
             let entry = &list[i];
@@ -2764,14 +2807,14 @@ impl SettingsScreen {
             let press = if interactive { self.tile_press_scale(TilePressTarget::Wallpaper(tile_key(&entry.key)), now) } else { 1.0 };
             let scale = (1.0 + 0.1 * f) * press;
             let (tx, ty, w, h) = wallpaper_tile_box(x, y, f, press);
-            // A shoulder feathers a visible card's continuation, not a
-            // fourth preview whose entire card and title are off-screen.
+            // Cull at the transparent edge, not at the start of the fade.
+            // Otherwise a row pops as soon as it leaves the opaque area.
             if ty >= edges[1] || (y + WP_ROW_END).max(ty + h) <= edges[0] {
                 continue;
             }
             if interactive && alpha > 0.05 {
                 let (hit_x, hit_y, hit_w, hit_h) = wallpaper_tile_box(x, y, f, 1.0);
-                self.pointer_hits.add(PointerTarget::Wallpaper(i), [hit_x, hit_y, hit_w, hit_h], Some([top - 20.0, top + WP_VIEW_H]));
+                self.pointer_hits.add(PointerTarget::Wallpaper(i), [hit_x, hit_y, hit_w, hit_h], Some(window.core));
             }
             if f > 0.0 {
                 Self::control_plate(d, [tx, ty, w, h], [WP_THUMB_W, WP_THUMB_H], 22.0, [0.0; 4], 0.0, [26.0, 40.0, 0.42], alpha * f);
@@ -3525,15 +3568,78 @@ mod tests {
 
     #[test]
     fn wallpaper_header_leaves_three_full_rows_with_titles_and_no_fourth_preview() {
-        let header_bottom = HEADER_CONTROL_Y + HEADER_CONTROL_H / 2.0;
-        let actual_clip_top = WP_GRID_TOP - 20.0;
-        let actual_clip_bottom = WP_GRID_TOP + WP_VIEW_H;
+        let window = TileFadeWindow::wallpaper(0.0, 6);
         let title_end = WP_GRID_TOP + 2.0 * WP_ROW_STEP + WP_ROW_END;
-        assert!(header_bottom < actual_clip_top);
-        assert!(title_end < actual_clip_bottom && actual_clip_bottom < DESIGN_H);
-        let (_, fourth_top, _, _) = wallpaper_tile_box(0.0, WP_GRID_TOP + 3.0 * WP_ROW_STEP, 1.0, 1.0);
-        assert!(fourth_top >= actual_clip_bottom);
+        assert!(title_end < window.core[1] && window.paint_edges()[1] < DESIGN_H);
+        let (_, fourth_top, _, _) = wallpaper_tile_box(0.0, WP_GRID_TOP + 3.0 * WP_ROW_STEP, 0.0, 1.0);
+        assert!(fourth_top >= window.paint_edges()[1]);
         assert_eq!(wallpaper_visible_indices(0.0, 24), 0..3 * WP_COLUMNS);
+    }
+
+    #[test]
+    fn tile_fades_clear_the_header_and_leave_focused_faces_and_titles_opaque() {
+        let hint_bottom = HEAD_BOTTOM + 22.0 * 1.2;
+        for layout in [TileFadeWindow::settings_grid, TileFadeWindow::wallpaper] {
+            let window = layout(273.0, 8);
+            let [outer_top, outer_bottom] = window.paint_edges();
+            assert_eq!(window.sides, [true, true]);
+            assert!(outer_top >= hint_bottom + 4.0);
+            assert!(outer_top < window.core[0] && window.core[1] < outer_bottom);
+            assert!(outer_bottom < DESIGN_H);
+        }
+        for age in 0..=crate::anim::TILE_RELEASE_MS {
+            let press = crate::anim::tile_release_scale(crate::anim::TILE_DIP, age);
+            let wp = TileFadeWindow::wallpaper(0.0, 6);
+            let (_, y, _, h) = wallpaper_tile_box(0.0, WP_GRID_TOP, 1.0, press);
+            assert!(y > wp.core[0]);
+            assert!(y + 2.0 * WP_ROW_STEP + h < wp.core[1]);
+            let grid = TileFadeWindow::settings_grid(0.0, 6);
+            let (_, y, _, _) = grid_tile_box(0.0, CONTENT_TOP + GRID_PAD, 1.0, press);
+            assert!(y > grid.core[0]);
+        }
+    }
+
+    #[test]
+    fn a_settings_grid_tile_leaves_with_its_slot_even_if_focus_zoom_still_intersects_the_fade() {
+        let window = TileFadeWindow::settings_grid(GRID_STEP * 2.0, 8);
+        let [top, bottom] = window.paint_edges();
+        let above = top - TILE_H;
+        let below = bottom;
+        let (_, focused_top, _, focused_height) = grid_tile_box(0.0, above, 1.0, 1.0);
+        assert!(focused_top + focused_height > top);
+        assert!(grid_tile_box(0.0, below, 1.0, 1.0).1 < bottom);
+
+        // Fade the whole slot on either side, not just the strip of artwork in the mask.
+        for (upper, lower, expected) in [
+            (above - 1.0, below + 1.0, 0.0),
+            (above, below, 0.0),
+            (above + window.depth / 2.0, below - window.depth / 2.0, 0.5),
+            (above + window.depth, below - window.depth, 1.0),
+        ] {
+            assert_eq!(window.slot_opacity(upper, TILE_H), expected);
+            assert_eq!(window.slot_opacity(lower, TILE_H), expected);
+        }
+    }
+
+    #[test]
+    fn wallpaper_rows_are_painted_in_both_fade_bands_without_showing_a_fourth_at_rest() {
+        let len = 6 * WP_COLUMNS;
+        let entering_offset = 18.0;
+        let (_, next_y, _, _) = wallpaper_tile_box(0.0, WP_GRID_TOP + 3.0 * WP_ROW_STEP - entering_offset, 0.0, 1.0);
+        let bottom = TileFadeWindow::wallpaper(entering_offset, 6);
+        assert!(next_y > bottom.core[1] && next_y < bottom.paint_edges()[1]);
+        assert!(wallpaper_visible_indices(entering_offset, len).contains(&(3 * WP_COLUMNS)));
+
+        let leaving_offset = WP_ROW_END + 19.0;
+        let prev_title_end = WP_GRID_TOP + WP_ROW_END - leaving_offset;
+        let top = TileFadeWindow::wallpaper(leaving_offset, 6);
+        assert!(prev_title_end < top.core[0] && prev_title_end > top.paint_edges()[0]);
+        assert!(wallpaper_visible_indices(leaving_offset, len).contains(&0));
+        assert!(!wallpaper_visible_indices(WP_ROW_STEP - 4.0, len).contains(&0));
+
+        let grid = TileFadeWindow::settings_grid(0.0, 6);
+        let (_, fourth_y) = grid_cell_origin(3 * GRID_COLUMNS);
+        assert!(fourth_y >= grid.paint_edges()[1]);
     }
 
     #[test]
