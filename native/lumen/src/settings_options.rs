@@ -85,7 +85,7 @@ pub struct Opt {
 
 impl Opt {
     pub fn flips(&self) -> bool {
-        self.id != TV_POWER_ON && matches!(&self.kind, Kind::List { labels, picks: None, .. } if labels.len() == 2)
+        matches!(&self.kind, Kind::List { labels, picks: None, .. } if labels.len() == 2)
     }
 
     pub fn opens_a_page(&self) -> bool {
@@ -380,17 +380,8 @@ fn tv_rows(r: &mut Rows, facts: &Facts) {
         "Last Input lets LG restore its last source. Manage Lumen in the input list separately in System → Show as TV input. Lumen opens first for supported power-on reasons; changes to that override take effect after a restart."
     };
     let selected = if power_lumen { "Lumen" } else { "Last Input" };
-    let (labels, values) = if foreign { (Vec::new(), Vec::new()) } else {
-        (words(&["Last Input", "Lumen"]), vec![json!("last-input"), json!("lumen")])
-    };
-    r.out.push(Opt {
-        id: TV_POWER_ON,
-        group: Group::Tv,
-        label: "When the TV turns on".into(),
-        description: format!("{pre}{description}"),
-        value: shown(TV_POWER_ON, if foreign { "Not available".into() } else { format!("{selected}{}", if pending { " (after a restart)" } else { "" }) }),
-        kind: Kind::List { labels, values, at: usize::from(power_lumen), picks: None },
-    });
+    r.action(TV_POWER_ON, Group::Tv, "When the TV turns on", format!("{pre}{description}"),
+        shown(TV_POWER_ON, if foreign { "Not available".into() } else { format!("{selected}{}", if pending { " (after a restart)" } else { "" }) }));
     let web = tv.map_or("", |t| t.web.as_str());
     if web == "installed" || web == "pending" {
         r.action("retire-web", Group::Tv, "Old Lumen", format!("{pre}The web Lumen, its Guide and its Quick Settings are still on the TV. Remove moves Home and power-on to this Lumen first, then uninstalls them. If the TV still opens the old one at power-on, they go at the next restart."), shown("retire-web", (if web == "pending" { "Goes at the next restart" } else { "Remove" }).into()));
@@ -641,17 +632,21 @@ mod tests {
     }
 
     #[test]
-    fn last_input_can_be_explicitly_selected_even_when_already_active() {
+    fn power_on_is_an_inline_action_with_the_actual_tv_value() {
         let immich = Immich::default();
-        let tv = TvState { scripts: "ok".into(), power_on: "off".into(), power_on_support: "ok".into(), power_on_loaded: "off".into(), ..Default::default() };
-        let all = options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) });
-        let setting = find(&all, TV_POWER_ON);
-        assert!(setting.opens_a_page());
-        assert!(!setting.flips());
-        assert_eq!(setting.value, "Last Input");
-        let Kind::List { values, at, .. } = &setting.kind else { panic!() };
-        assert_eq!(*at, 0);
-        assert_eq!(values, &vec![json!("last-input"), json!("lumen")]);
+        for (power_on, loaded, label) in [
+            ("off", "off", "Last Input"),
+            ("com.samrenfrew.lumen.native", "off", "Lumen (after a restart)"),
+            ("foreign", "foreign", "Not available"),
+        ] {
+            let tv = TvState { scripts: "ok".into(), power_on: power_on.into(),
+                power_on_support: "ok".into(), power_on_loaded: loaded.into(), ..Default::default() };
+            let all = options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) });
+            let setting = find(&all, TV_POWER_ON);
+            assert!(matches!(setting.kind, Kind::Action));
+            assert!(!setting.opens_a_page());
+            assert_eq!(setting.value, label);
+        }
     }
 
     #[test]

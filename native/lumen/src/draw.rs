@@ -17,6 +17,7 @@ pub struct Programs {
     pub copy: Program,
     idle_print: Program,
     pub blur: Program,
+    pub liquid_blur: Program,
     pub backdrop: Program,
     pub lens: Program,
     pub gloss: Program,
@@ -168,24 +169,12 @@ fn notice_capture_rect(shapes: &[Shape], bend: f32, magnify: f32, merge: f32) ->
     (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
-/// Enable a fade only when an edge cuts across a row, not when the
-/// scissor sits in the gap between two rows (or before/after the list).
-pub(crate) fn clipped_row_fades(
-    bounds: [f32; 2], first: f32, step: f32, height: f32, count: usize, depth: f32,
-) -> [f32; 2] {
-    if count == 0 {
-        return [0.0; 2];
-    }
-    bounds.map(|edge| {
-        let from_first = edge - first;
-        let row = (from_first / step).floor();
-        let inside = from_first - row * step;
-        if row >= 0.0 && row < count as f32 && inside > 0.0 && inside < height {
-            depth
-        } else {
-            0.0
-        }
-    })
+/// The viewport is the fully visible core. Use a fixed gutter outside it
+/// for the shoulders of the mask, never stealing pixels from the core.
+fn scroll_paint_bounds((x, y, w, h): (f32, f32, f32, f32), [above, below]: [f32; 2]) -> ((f32, f32, f32, f32), [f32; 4]) {
+    let top = y - above.clamp(0.0, y.max(0.0));
+    let bottom = y + h + below.clamp(0.0, (DESIGN_H - y - h).max(0.0));
+    ((x, top, w, bottom - top), [top, bottom, y - top, bottom - (y + h)])
 }
 
 pub struct Draw {
@@ -242,14 +231,43 @@ fn rgba_of(loaded: *mut SDL_Surface) -> Option<Decoded> {
     }
 }
 
-fn panel_blur_steps(liquid: bool, liquid_blur: f32, w: i32, h: i32, uv: [f32; 4]) -> (f32, f32) {
-    if liquid {
-        // Match the Liquid wallpaper kernel's reach in half-resolution pixels.
-        (liquid_blur / w as f32, liquid_blur / h as f32)
-    } else {
-        // The ordinary glass keeps its existing, stronger screen-space blur.
-        const STEP_PX: f32 = 3.5;
-        (STEP_PX * uv[0].abs() / DESIGN_W, STEP_PX * uv[1].abs() / DESIGN_H)
+fn ordinary_panel_blur_steps(uv: [f32; 4]) -> (f32, f32) {
+    const STEP_PX: f32 = 3.5;
+    (STEP_PX * uv[0].abs() / DESIGN_W, STEP_PX * uv[1].abs() / DESIGN_H)
+}
+
+struct LiquidKernel {
+    center: f32,
+    count: usize,
+    pairs: [[f32; 4]; shaders::LIQUID_BLUR_PAIRS],
+}
+
+impl LiquidKernel {
+    fn from_reach(reach: f32) -> Self {
+        // Match the approximate spread of the old five taps, not their skipped
+        // pixels. The Glass Lab control keeps its range and saved values.
+        let sigma = 1.8 * reach.clamp(0.0, 4.0);
+        let mut kernel = Self { center: 1.0, count: 0, pairs: [[0.0; 4]; shaders::LIQUID_BLUR_PAIRS] };
+        if sigma <= 0.0 { return kernel; }
+        let radius = (3.0 * sigma).ceil() as usize;
+        let weight = |i: usize| (-0.5 * (i as f32 / sigma).powi(2)).exp();
+        let mut sum = 1.0;
+        // Pack adjacent texels into a bilinear lookup; sampling never jumps
+        // over unweighted pixels even at the widest setting.
+        for i in (1..=radius).step_by(2) {
+            let a = weight(i);
+            let b = if i < radius { weight(i + 1) } else { 0.0 };
+            if a + b <= 0.0 { break; }
+            let pair = a + b;
+            kernel.pairs[kernel.count] = [i as f32 + b / pair, pair, 0.0, 0.0];
+            kernel.count += 1;
+            sum += 2.0 * pair;
+        }
+        kernel.center = 1.0 / sum;
+        for pair in &mut kernel.pairs[..kernel.count] {
+            pair[1] /= sum;
+        }
+        kernel
     }
 }
 
@@ -261,6 +279,7 @@ impl Draw {
             copy: Program::new("copy", shaders::COPY_FRAGMENT),
             idle_print: Program::new("idle paper", shaders::IDLE_PRINT_FRAGMENT),
             blur: Program::new("blur", shaders::BLUR_FRAGMENT),
+            liquid_blur: Program::new("Liquid Gaussian blur", shaders::LIQUID_BLUR_FRAGMENT),
             backdrop: Program::new("backdrop", shaders::BACKDROP_FRAGMENT),
             lens: Program::new("lens", shaders::LENS_FRAGMENT),
             gloss: Program::new("gloss", shaders::GLOSS_FRAGMENT),
@@ -351,12 +370,13 @@ impl Draw {
         self.gfx.scissor(x, y, w, h);
     }
 
-    /// Retain the scissor for geometry and hit testing. Fade only the UI
-    /// drawn inside it, over the real scene (including a transparent overlay).
-    pub(crate) fn clip_scroll(&self, area: (f32, f32, f32, f32), fades: [f32; 2]) {
-        self.clip(Some(area));
-        if fades != [0.0; 2] {
-            self.gfx.set_vertical_fade([area.1, area.1 + area.3, fades[0], fades[1]]);
+    /// Fade only the scroll content outward from the fully visible area.
+    /// Callers keep their original hit boxes and scroll limits.
+    pub(crate) fn clip_scroll(&self, area: (f32, f32, f32, f32), gutters: [f32; 2]) {
+        let (outer, fade) = scroll_paint_bounds(area, gutters);
+        self.clip(Some(outer));
+        if fade[2] > 0.0 || fade[3] > 0.0 {
+            self.gfx.set_vertical_fade(fade);
         }
     }
 
@@ -517,10 +537,29 @@ impl Draw {
     }
 
     pub fn glass_bent(&self, g: &Glass, depth: f32, bend: f32) {
-        if let Some((scene, uv)) = self.glass_home_scene {
-            return self.draw_glass(g, depth, bend, scene, uv, None, None);
+        self.draw_glass_from_scene(g, depth, bend, None, 1.0);
+    }
+
+    fn draw_glass_from_scene(&self, g: &Glass, depth: f32, bend: f32, scene: Option<GlassScene>, finish: f32) {
+        if let Some((sampled, uv)) = scene.or(self.glass_home_scene) {
+            return self.draw_glass(g, depth, bend, sampled, uv, None, None, finish);
         }
-        self.draw_glass(g, depth, bend, self.glass_backdrop, [1.0, 1.0, 0.0, 0.0], self.glass_wallpaper_fade, self.glass_home_veil);
+        self.draw_glass(g, depth, bend, self.glass_backdrop, [1.0, 1.0, 0.0, 0.0], self.glass_wallpaper_fade, self.glass_home_veil, finish);
+    }
+
+    pub(crate) fn control_list_glass(&self, mut g: Glass, depth: f32, bend: f32, scene: Option<GlassScene>, finish: f32) {
+        let finish = if self.see_through {
+            // Overlay cannot sample the compositor; preserve its existing
+            // transparent row treatment instead of pretending to blur it.
+            g.alpha *= finish;
+            1.0
+        } else {
+            // Cover the sharp backdrop even when the row's finish is at 50%.
+            // g.alpha still belongs to the list's opening/closing animation.
+            g.blur = 1.0;
+            finish
+        };
+        self.draw_glass_from_scene(&g, depth, bend, scene, finish);
     }
 
     pub fn glass_over(&self, g: &Glass, sampled: Tex, uv: [f32; 4]) {
@@ -528,10 +567,10 @@ impl Draw {
     }
 
     pub(crate) fn glass_bent_over(&self, g: &Glass, depth: f32, bend: f32, (sampled, uv): GlassScene) {
-        self.draw_glass(g, depth, bend, sampled, uv, None, None);
+        self.draw_glass(g, depth, bend, sampled, uv, None, None, 1.0);
     }
 
-    fn draw_glass(&self, g: &Glass, depth: f32, bend: f32, backdrop: Tex, [sx, sy, dx, dy]: [f32; 4], previous: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>) {
+    fn draw_glass(&self, g: &Glass, depth: f32, bend: f32, backdrop: Tex, [sx, sy, dx, dy]: [f32; 4], previous: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, finish: f32) {
         let p = &self.p.glass;
         if let Some((old, _)) = previous {
             p.bind(1, c"u_prev_glass", old.tex);
@@ -553,7 +592,8 @@ impl Draw {
         p.set4(c"u_look", g.radius, blur, g.sheen * self.look.sheen, g.rim * self.look.rim_light);
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
         p.set1(c"u_alpha", g.alpha);
-        p.set1(c"u_shadow_strength", self.look.glass_shadow);
+        p.set1(c"u_finish_strength", finish);
+        p.set1(c"u_shadow_strength", self.look.glass_shadow * finish);
         p.set2(c"u_bend", self.bend(), self.look.bezel);
         p.set3(c"u_shape", [self.look.edge_shape, self.magnify(), self.look.glow]);
         let [lx, ly] = self.light();
@@ -765,39 +805,57 @@ impl Draw {
         self.gfx.quad(&self.p.blur, 0.0, 0.0, DESIGN_W, DESIGN_H);
     }
 
-    pub(crate) fn soften_panel_scene(&self, (scene, uv): GlassScene, filter: &mut [Tex; 2]) -> Option<GlassScene> {
-        let (w, h) = ((scene.w / 2).max(1), (scene.h / 2).max(1));
-        self.soften_scene(scene, filter, panel_blur_steps(self.liquid, self.look.liquid_blur, w, h, uv))
-            .map(|texture| (texture, uv))
+    fn draw_liquid_blur_pass(&self, from: Tex, into: &Tex, horizontal: bool, kernel: &LiquidKernel) {
+        self.gfx.stretched_over(into);
+        let p = &self.p.liquid_blur;
+        p.bind(0, c"u_tex", from.tex);
+        let x = if horizontal { 1.0 / from.w as f32 } else { 0.0 };
+        let y = if horizontal { 0.0 } else { 1.0 / from.h as f32 };
+        p.set2(c"u_texel", x, y);
+        p.set2(c"u_kernel", kernel.center, kernel.count as f32);
+        p.set4v(c"u_pairs", &kernel.pairs);
+        self.gfx.quad(p, 0.0, 0.0, DESIGN_W, DESIGN_H);
     }
 
-    fn soften_scene(&self, scene: Tex, filter: &mut [Tex; 2], (x_step, y_step): (f32, f32)) -> Option<Tex> {
-        if scene.tex == 0 {
-            return None;
-        }
-        if x_step == 0.0 && y_step == 0.0 {
-            return Some(scene);
-        }
+    pub(crate) fn soften_panel_scene(&self, (scene, uv): GlassScene, filter: &mut [Tex; 2]) -> Option<GlassScene> {
+        if scene.tex == 0 { return None; }
+        if self.liquid && self.look.liquid_blur == 0.0 { return Some((scene, uv)); }
         let (w, h) = ((scene.w / 2).max(1), (scene.h / 2).max(1));
         for target in filter.iter_mut() {
             if target.tex == 0 || (target.w, target.h) != (w, h) {
                 self.gfx.free(target);
                 *target = self.gfx.blank(w, h);
             }
-            if target.tex == 0 {
-                return None;
-            }
+            if target.tex == 0 { return None; }
         }
-        // Preserve the capture's UV mapping and restore the main target.
         unsafe { glDisable(GL_BLEND) };
-        self.draw_blur_pass(scene, &filter[0], (x_step, 0.0), 1.0);
-        self.draw_blur_pass(filter[0], &filter[1], (0.0, y_step), 1.0);
+        if self.liquid {
+            let kernel = LiquidKernel::from_reach(self.look.liquid_blur);
+            // Establish the half-res texel grid once. Both Gaussian passes
+            // must read adjacent texels on that same grid.
+            self.gfx.stretched_over(&filter[1]);
+            self.copy_whole(scene, 1.0, 1.0, 0.0, 0.0);
+            self.draw_liquid_blur_pass(filter[1], &filter[0], true, &kernel);
+            self.draw_liquid_blur_pass(filter[0], &filter[1], false, &kernel);
+        } else {
+            let (x_step, y_step) = ordinary_panel_blur_steps(uv);
+            self.draw_blur_pass(scene, &filter[0], (x_step, 0.0), 1.0);
+            self.draw_blur_pass(filter[0], &filter[1], (0.0, y_step), 1.0);
+        }
         self.gfx.into_screen();
         unsafe { glEnable(GL_BLEND) };
-        Some(filter[1])
+        Some((filter[1], uv))
+    }
+
+    pub(crate) fn blurred_liquid(&self, from: Tex, halvings: i32, passes: i32, reach: f32) -> Tex {
+        self.blur_texture(from, halvings, passes, reach, 1.0, Some(LiquidKernel::from_reach(reach)))
     }
 
     pub fn blurred(&self, from: Tex, halvings: i32, passes: i32, reach: f32, mul: f32) -> Tex {
+        self.blur_texture(from, halvings, passes, reach, mul, None)
+    }
+
+    fn blur_texture(&self, from: Tex, halvings: i32, passes: i32, reach: f32, mul: f32, liquid: Option<LiquidKernel>) -> Tex {
         let mut current = Tex::default();
         let mut source = from;
         let mut made = 0;
@@ -811,10 +869,17 @@ impl Draw {
             source = current;
             made += 1;
         }
+        if liquid.as_ref().is_some_and(|k| k.count == 0) { return current; }
         let mut other = self.gfx.blank(current.w, current.h);
-        for pass in 0..passes {
-            for (into, from, step, mul) in [(&other, &current, (reach / current.w as f32, 0.0), 1.0), (&current, &other, (0.0, reach / current.h as f32), if pass == passes - 1 { mul } else { 1.0 })] {
-                self.draw_blur_pass(*from, into, step, mul);
+        if let Some(kernel) = liquid {
+            for _ in 0..passes {
+                self.draw_liquid_blur_pass(current, &other, true, &kernel);
+                self.draw_liquid_blur_pass(other, &current, false, &kernel);
+            }
+        } else {
+            for pass in 0..passes {
+                self.draw_blur_pass(current, &other, (reach / current.w as f32, 0.0), 1.0);
+                self.draw_blur_pass(other, &current, (0.0, reach / current.h as f32), if pass == passes - 1 { mul } else { 1.0 });
             }
         }
         self.gfx.free(&mut other);
@@ -842,26 +907,28 @@ mod panel_blur_tests {
     }
 
     #[test]
-    fn captured_liquid_glass_uses_the_stronger_shared_wallpaper_blur() {
-        let look = Look::defaults();
-        let (w, h) = (480, 540);
-        let right_half = [2.0, -1.0, -1.0, 1.0];
-        let liquid = panel_blur_steps(true, look.liquid_blur, w, h, right_half);
-        let ordinary = panel_blur_steps(false, look.liquid_blur, w, h, right_half);
-        // A right-half capture samples at the same pixel spacing as the full
-        // wallpaper's half-resolution texture.
-        assert_eq!(liquid, (1.25 / w as f32, 1.25 / h as f32));
-        let old = panel_blur_steps(true, 0.1, w, h, right_half);
-        assert!(liquid.0 > 10.0 * old.0 && liquid.1 > 10.0 * old.1);
-        assert_eq!(ordinary, (3.5 / (DESIGN_W * 0.5), 3.5 / DESIGN_H));
-        assert_eq!(panel_blur_steps(true, 0.0, w, h, right_half), (0.0, 0.0));
-        assert_eq!(panel_blur_steps(false, 0.0, w, h, right_half), ordinary);
+    fn liquid_kernel_stays_monotone_and_preserves_light_across_the_full_slider_range() {
+        for step in 0..=80 {
+            let reach = step as f32 * 0.05;
+            let k = LiquidKernel::from_reach(reach);
+            let mut impulse = vec![k.center];
+            for &[offset, weight, _, _] in &k.pairs[..k.count] {
+                assert_eq!(offset.floor(), impulse.len() as f32);
+                impulse.push(weight * (1.0 - offset.fract()));
+                impulse.push(weight * offset.fract());
+            }
+            assert!(impulse.windows(2).all(|w| w[0] + 1e-6 >= w[1]), "{reach}: {impulse:?}");
+            let sum = impulse[0] + 2.0 * impulse[1..].iter().sum::<f32>();
+            assert!((sum - 1.0).abs() < 1e-6, "{reach}: sum={sum}");
+        }
+        let k = LiquidKernel::from_reach(Look::defaults().liquid_blur);
+        assert_eq!(k.count, 4); // nine lookups per direction at the default
     }
 
     #[test]
     fn ordinary_scene_blur_keeps_the_same_design_space_reach_across_crops() {
         let uv = [4.0, -3.0, -0.5, 1.5];
-        let (x, y) = panel_blur_steps(false, 0.1, 240, 180, uv);
+        let (x, y) = ordinary_panel_blur_steps(uv);
         assert_eq!(x * DESIGN_W / uv[0].abs(), 3.5);
         assert_eq!(y * DESIGN_H / uv[1].abs(), 3.5);
     }
@@ -870,18 +937,23 @@ mod panel_blur_tests {
 
 #[cfg(test)]
 mod scroll_fade_tests {
-    use super::clipped_row_fades;
+    use super::scroll_paint_bounds;
 
     #[test]
-    fn only_cut_rows_fade_and_full_rows_at_the_scroll_stops_remain_clear() {
-        // Three 70px rows and 30px gaps fill a 275px viewport, with more below.
-        let ends = [0.0, 275.0];
-        let check = |scroll: f32| clipped_row_fades(ends, -scroll, 100.0, 70.0, 10, 40.0);
-        assert_eq!(check(0.0), [0.0, 0.0]);
-        assert_eq!(check(12.0), [40.0, 0.0]);
-        assert_eq!(check(35.0), [40.0, 40.0]);
-        assert_eq!(check(80.0), [0.0, 40.0]);
-        assert_eq!(check(695.0), [0.0, 0.0]);
-        assert_eq!(clipped_row_fades(ends, 0.0, 100.0, 70.0, 0, 40.0), [0.0, 0.0]);
+    fn stationary_scroll_masks_fade_outside_the_fully_visible_content() {
+        let area = (10.0, 170.0, 820.0, 720.0);
+        let (outer, fade) = scroll_paint_bounds(area, [16.0, 40.0]);
+        assert_eq!(outer, (10.0, 154.0, 820.0, 776.0));
+        assert_eq!(fade, [154.0, 930.0, 16.0, 40.0]);
+        assert_eq!(fade[0] + fade[2], area.1);
+        assert_eq!(fade[1] - fade[3], area.1 + area.3);
+    }
+
+    #[test]
+    fn scroll_fade_uses_only_space_available_inside_the_screen() {
+        let (outer, fade) = scroll_paint_bounds((0.0, 8.0, 100.0, 1060.0), [40.0; 2]);
+        assert_eq!(outer, (0.0, 0.0, 100.0, 1080.0));
+        assert_eq!(fade, [0.0, 1080.0, 8.0, 12.0]);
+        assert_eq!(scroll_paint_bounds((0.0, 8.0, 100.0, 41.0), [0.0; 2]).1, [8.0, 49.0, 0.0, 0.0]);
     }
 }

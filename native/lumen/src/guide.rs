@@ -2,7 +2,7 @@ use crate::liquid::{focus_row, FocusSet, PressShape};
 use crate::anim::{Anim, ButtonPress, Spring, EASE_OUT, EASE_SCROLL};
 use crate::card::{Card, GRID_CARD, GUIDE_CARD};
 use crate::clock::clock_text;
-use crate::draw::{clipped_row_fades, Draw, Plate, Style};
+use crate::draw::{Draw, Plate, Style};
 use crate::ffi::*;
 use crate::gfx::{DESIGN_H, DESIGN_W};
 use crate::home::Key;
@@ -179,7 +179,7 @@ fn window_top(count: usize, at: usize, in_view: usize, focus_at: usize) -> usize
 
 fn rows_in_view(scroll: f32, in_view: usize, count: usize) -> std::ops::Range<usize> {
     let first = (scroll.floor().max(0.0) as usize).min(count);
-    first..(first + in_view + 1).min(count)
+    first.saturating_sub(1)..(first + in_view + 1).min(count)
 }
 
 fn in_window(list: &[Programme], win: u64, win_end: u64) -> Vec<&Programme> {
@@ -841,9 +841,8 @@ impl Guide {
         let (in_view, _) = self.list_window();
         let top = self.scroll.at(now);
         let rows = rows_in_view(top, in_view, live.channels.len());
-        let first_y = view_y + 12.0 - top * ROW_STEP;
-        let fades = clipped_row_fades([view_y, view_y + view_h], first_y, ROW_STEP, ROW_H, live.channels.len(), 40.0);
-        d.clip_scroll((view_x, view_y, view_w, view_h), fades);
+        let gutters = if live.channels.len() > in_view { [18.0, 40.0] } else { [0.0; 2] };
+        d.clip_scroll((view_x, view_y, view_w, view_h), gutters);
         let order: Vec<usize> = rows.clone().filter(|&i| i != self.at).chain(rows.filter(|&i| i == self.at)).collect();
         for i in order {
             let y = view_y + 12.0 + (i as f32 - top) * ROW_STEP;
@@ -1047,9 +1046,9 @@ impl Guide {
         let top = self.scroll.at(now);
         let clip_y = Some([FG_TOP, FG_TOP + 570.0]);
         let full_view = (EDGE - 30.0, FG_TOP, DESIGN_W - 2.0 * EDGE + 60.0, 570.0);
-        let fades = clipped_row_fades([FG_TOP, FG_TOP + full_view.3], FG_TOP + 10.0 - top * FG_STEP,
-            FG_STEP, FG_ROW_H, live.channels.len(), 40.0);
-        d.clip_scroll(full_view, fades);
+        // Leave the pinned hour labels above the top fade.
+        let gutters = if live.channels.len() > FG_IN_VIEW { [12.0, 40.0] } else { [0.0; 2] };
+        d.clip_scroll(full_view, gutters);
         for i in rows_in_view(top, FG_IN_VIEW, live.channels.len()) {
             let c = &live.channels[i];
             let y = FG_TOP + 10.0 + (i as f32 - top) * FG_STEP;
@@ -1382,10 +1381,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_rows_in_view_and_one_more_while_scrolling_are_drawn() {
+    fn guide_draws_one_neighbor_per_side_for_fixed_edge_fades() {
         assert_eq!(rows_in_view(0.0, 6, 40), 0..7);
-        assert_eq!(rows_in_view(12.5, 6, 40), 12..19);
-        assert_eq!(rows_in_view(36.0, 6, 40), 36..40);
+        assert_eq!(rows_in_view(12.5, 6, 40), 11..19);
+        assert_eq!(rows_in_view(36.0, 6, 40), 35..40);
         assert_eq!(rows_in_view(0.0, 6, 3), 0..3);
         assert_eq!(rows_in_view(0.0, 6, 0), 0..0);
     }

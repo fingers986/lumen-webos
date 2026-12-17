@@ -3,7 +3,7 @@ use crate::anim::{tile_release_scale, tile_reorder_angle, Anim, ButtonPress, Spr
 use crate::tile_motion::{Axis, TileMotion};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
-use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Glass, GlassScene, Plate, Shape, Style};
+use crate::draw::{decoded, Decoded, Draw, Glass, GlassScene, Plate, Shape, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::livetv::{self, Programme};
@@ -913,7 +913,6 @@ pub struct Home {
     zone: Zone,
     top_index: usize,
     top_pointer_expanded: bool,
-    top_pointer_recheck: bool,
     top: [Spring; TOP_ITEMS.len()],
     top_reveal: Spring,
     notification_count: Option<u64>,
@@ -941,7 +940,7 @@ pub struct Home {
     pub print: bool,
     glass: Tex,
     veil: Tex,
-    blurs_made_with: [i32; 5],
+    blurs_made_with: [i32; 6],
     bar_made_with: f32,
     bar_ends_painted: DockEnds,
     plates_made_with: [f32; 11],
@@ -1339,7 +1338,6 @@ impl Home {
             zone: Zone::Rows,
             top_index: CONTROLS_BUTTON,
             top_pointer_expanded: false,
-            top_pointer_recheck: false,
             top: [Spring::still(0.0); TOP_ITEMS.len()],
             top_reveal: Spring::still(0.0),
             notification_count: None,
@@ -1367,7 +1365,7 @@ impl Home {
             print: false,
             glass: Tex::default(),
             veil: Tex::default(),
-            blurs_made_with: [0; 5],
+            blurs_made_with: [0; 6],
             bar_made_with: 0.0,
             bar_ends_painted: DockEnds::default(),
             plates_made_with: [0.0; 11],
@@ -1435,9 +1433,9 @@ impl Home {
         }
     }
 
-    fn blur_strengths(d: &Draw) -> [i32; 5] {
+    fn blur_strengths(d: &Draw) -> [i32; 6] {
         let glass_reach = if d.liquid { d.look.liquid_blur } else { 1.0 };
-        [d.look.glass_halvings as i32, d.look.glass_passes as i32, d.look.veil_halvings as i32, d.look.veil_passes as i32, (glass_reach * 1000.0) as i32]
+        [d.look.glass_halvings as i32, d.look.glass_passes as i32, d.look.veil_halvings as i32, d.look.veil_passes as i32, (glass_reach * 1000.0) as i32, i32::from(d.liquid)]
     }
 
     fn ambient_sharp(sharp: Tex, idle: Tex) -> Tex {
@@ -1512,7 +1510,12 @@ impl Home {
         let strengths = Self::blur_strengths(d);
         d.gfx.free(&mut self.glass);
         d.gfx.free(&mut self.veil);
-        self.glass = d.blurred(half, strengths[0], strengths[1], strengths[4] as f32 / 1000.0, 1.0);
+        let reach = strengths[4] as f32 / 1000.0;
+        self.glass = if d.liquid {
+            d.blurred_liquid(half, strengths[0], strengths[1], reach)
+        } else {
+            d.blurred(half, strengths[0], strengths[1], reach, 1.0)
+        };
         self.veil = d.blurred(half, strengths[2], strengths[3], 1.0, 1.0 - VEIL_TINT);
         d.gfx.free(&mut half);
         d.gfx.into_screen();
@@ -2173,7 +2176,6 @@ impl Home {
         let was_in_rows = self.in_rows().then_some(self.focus);
         if source == KeySource::Dpad {
             self.top_pointer_expanded = false;
-            self.top_pointer_recheck = false;
         }
         let reveal_only = self.resume_tile_navigation(&key);
         let action = if reveal_only { None } else { self.react_at(key, now) };
@@ -2603,13 +2605,7 @@ impl Home {
         true
     }
 
-    pub(crate) fn take_shortcut_pointer_recheck(&mut self, now: u32) -> bool {
-        self.top_pointer_expanded && self.top_reveal.at(now) >= 0.94
-            && std::mem::take(&mut self.top_pointer_recheck)
-    }
-
     fn exit_top_pointer(&mut self) -> bool {
-        self.top_pointer_recheck = false;
         if !std::mem::take(&mut self.top_pointer_expanded) { return false; }
         if self.zone == Zone::Top {
             self.zone = Zone::Rows;
@@ -2629,12 +2625,13 @@ impl Home {
         match region {
             Some(PointerRegion::TopReveal) => {
                 let fresh = !std::mem::replace(&mut self.top_pointer_expanded, true);
-                self.top_pointer_recheck |= fresh;
                 // Hovering the launcher opens the row, not one of its actions.
-                (fresh, true)
+                (self.focus_at_pointer(Some(PointerRegion::TopReveal)) || fresh, true)
             }
             Some(PointerRegion::Top(_)) => (!std::mem::replace(&mut self.top_pointer_expanded, true), false),
-            None if self.top_shortcuts_expanded() && shortcut_hover_lane(x, y) => (false, true),
+            None if self.top_shortcuts_expanded() && shortcut_hover_lane(x, y) => {
+                (self.focus_at_pointer(Some(PointerRegion::TopReveal)), true)
+            }
             _ => (self.exit_top_pointer(), false),
         }
     }
@@ -2644,7 +2641,7 @@ impl Home {
         let region = hit.map(|(target, _, _)| target.region);
         let (shortcuts_changed, handled) = self.point_top_shortcuts(region, x, y);
         if handled && !shortcuts_changed { return false; }
-        let focus_changed = self.focus_at_pointer(region);
+        let focus_changed = !handled && self.focus_at_pointer(region);
         if focus_changed && self.tile_press.as_ref().is_some_and(|press| press.launching) {
             self.reset_tile_press();
         }
@@ -2799,7 +2796,6 @@ impl Home {
         }
         if target == PointerRegion::TopReveal {
             self.top_pointer_expanded = true;
-            self.top_pointer_recheck = true;
             self.focus_at_pointer(Some(target));
             self.animate_focus(d, now);
             return None;
@@ -2875,8 +2871,8 @@ impl Home {
         }
         match target {
             Some(PointerRegion::TopReveal) => {
-                self.zone = Zone::Top;
-                self.top_index = CONTROLS_BUTTON;
+                self.zone = Zone::Rows;
+                self.tile_hover = TileHover::OutsideTile;
                 self.in_live = false;
             }
             Some(PointerRegion::Top(at)) => {
@@ -2929,7 +2925,6 @@ impl Home {
 
     pub fn go_to_grid(&mut self, d: &Draw, now: u32) {
         self.top_pointer_expanded = false;
-        self.top_pointer_recheck = false;
         self.tile_hover = TileHover::Navigation;
         if self.tiles.len() <= self.bar_count {
             return;
@@ -2945,7 +2940,6 @@ impl Home {
 
     pub fn go_home(&mut self, d: &Draw, now: u32) {
         self.top_pointer_expanded = false;
-        self.top_pointer_recheck = false;
         self.tile_hover = TileHover::Navigation;
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.zone = Zone::Rows;
@@ -3842,12 +3836,12 @@ impl Home {
         let clip_top = top + 6.0 * panel_scale;
         let clip_bottom = top + (menu_height(items.len()) - 6.0) * panel_scale;
         if clip_rows {
-            let fades = clipped_row_fades([clip_top, clip_bottom],
-                top + (MENU_PAD - first * MENU_ITEM_STEP) * panel_scale,
-                MENU_ITEM_STEP * panel_scale, MENU_ITEM_H * panel_scale, items.len(), 14.0 * panel_scale);
-            d.clip_scroll((left - 8.0 * panel_scale, clip_top, (MENU_W + 16.0) * panel_scale, clip_bottom - clip_top), fades);
+            // Use the popup's existing padding, not the visible text rows.
+            d.clip_scroll((left - 8.0 * panel_scale, clip_top, (MENU_W + 16.0) * panel_scale, clip_bottom - clip_top), [6.0 * panel_scale; 2]);
         }
-        let visible = (first.floor() as usize)..items.len().min(first.ceil() as usize + MENU_VISIBLE_ROWS);
+        let pad_rows = usize::from(clip_rows);
+        let visible = (first.floor() as usize).saturating_sub(pad_rows)
+            ..items.len().min(first.ceil() as usize + MENU_VISIBLE_ROWS + pad_rows);
         let order = visible.clone().filter(|i| Some(*i) != selected).chain(visible.filter(|i| Some(*i) == selected));
         for i in order {
             let row = i as f32 - first;
@@ -3969,11 +3963,11 @@ impl Home {
         if clipped {
             // The opened folder is its own scrollable popup; the Home
             // rows behind it do not get a fade.
-            let first = map(left, grid_top - scroll * FOLDER_ROW_STEP).1;
-            let row_height = if self.hide_names { FOLDER_TILE_H } else { FOLDER_TILE_H + 39.0 };
-            let fades = clipped_row_fades([clip_top, clip_bottom], first, FOLDER_ROW_STEP * sy,
-                row_height * sy, rows, 40.0 * sy);
-            d.clip_scroll((0.0, clip_top, DESIGN_W, (clip_bottom - clip_top).max(0.0)), fades);
+            // Preserve the full tile and its label, using the gap just
+            // above the glass edge for the bottom feather.
+            let bottom_gutter = 10.0 * sy;
+            d.clip_scroll((0.0, clip_top, DESIGN_W, (clip_bottom - bottom_gutter - clip_top).max(0.0)),
+                [14.0 * sy, bottom_gutter]);
         }
         let focus_ms = self.ms(d.look.focus_ms);
         let selected = (self.zone == Zone::Folder || self.zone == Zone::Menu).then_some(self.folder_index);
@@ -5829,17 +5823,26 @@ mod tests {
         assert_eq!(x + w, PILLS_RIGHT);
         assert_eq!(h, PILL);
         assert_eq!(home.point_top_shortcuts(Some(PointerRegion::TopReveal), x + w / 2.0, y + h / 2.0), (true, true));
-        assert!(home.focus_at_pointer(Some(PointerRegion::TopReveal)));
         assert!(home.top_shortcuts_expanded());
         assert!(home.pointer_region(PointerRegion::TopReveal).is_none());
-        assert!(home.pointer_region(PointerRegion::Top(2)).is_some());
-        assert!(!home.take_shortcut_pointer_recheck(0), "do not hit-test invisible segments");
+        assert!(home.pointer_region(PointerRegion::Top(CONTROLS_BUTTON)).is_some());
         home.top_reveal.set(1.0);
-        assert!(home.take_shortcut_pointer_recheck(200), "resample even if the pointer has not moved");
-        assert!(!home.take_shortcut_pointer_recheck(210), "only resample once");
+        let look = crate::look::Look::defaults();
+        home.reduce_motion = true;
+        home.update_top_focus(&look, 200);
+        assert_eq!(home.zone, Zone::Rows, "expanding does not select a button");
+        assert!(home.top.iter().all(|lift| lift.at(200) == 0.0));
+
+        let controls_x = pill_left(CONTROLS_BUTTON) + PILL / 2.0;
+        assert_eq!(home.point_top_shortcuts(Some(PointerRegion::Top(CONTROLS_BUTTON)), controls_x, y + h / 2.0), (false, false));
+        assert!(home.focus_at_pointer(Some(PointerRegion::Top(CONTROLS_BUTTON))));
+        home.update_top_focus(&look, 201);
+        assert_eq!(home.pill_focus(CONTROLS_BUTTON, 201), 1.0);
 
         let gap = pill_left(0) + PILL + PILL_GAP / 2.0;
-        assert_eq!(home.point_top_shortcuts(None, gap, y + h / 2.0), (false, true));
+        assert_eq!(home.point_top_shortcuts(None, gap, y + h / 2.0), (true, true));
+        home.update_top_focus(&look, 202);
+        assert!(home.top.iter().all(|lift| lift.at(202) == 0.0));
         assert!(home.top_shortcuts_expanded());
         assert_eq!(home.point_top_shortcuts(None, gap, y + h + 20.0), (true, false));
         assert!(!home.top_shortcuts_expanded());

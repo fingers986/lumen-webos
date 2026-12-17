@@ -2951,7 +2951,6 @@ fn run() -> i32 {
         let draw_from = unsafe { SDL_GetPerformanceCounter() };
         app.prepare_launch_tile_return(now);
         app.draw_frame(now);
-        app.pointer_entry_pending |= app.home.take_shortcut_pointer_recheck(now);
         app.sample_pointer_entry(now);
         if app.draw.look.finish != 0.0 || app.lab.is_some() {
             unsafe { glFinish() }

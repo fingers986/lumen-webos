@@ -119,6 +119,24 @@ void main() {
 }
 "#;
 
+// ceil(3 * 1.8 * max_reach) = 22 texels; two adjacent texels per pair.
+pub const LIQUID_BLUR_PAIRS: usize = 11;
+
+pub const LIQUID_BLUR_FRAGMENT: &str = r#"uniform sampler2D u_tex;
+uniform vec2 u_texel;
+uniform vec2 u_kernel; // centre weight and active pair count
+uniform vec4 u_pairs[11];
+void main() {
+  vec3 col = texture2D(u_tex, v_uv).rgb * u_kernel.x;
+  for (int i = 0; i < 11; ++i) {
+    if (float(i) >= u_kernel.y) break;
+    vec2 offset = u_texel * u_pairs[i].x;
+    col += (texture2D(u_tex, v_uv + offset).rgb + texture2D(u_tex, v_uv - offset).rgb) * u_pairs[i].y;
+  }
+  gl_FragColor = vec4(col, 1.0);
+}
+"#;
+
 pub const BACKDROP_FRAGMENT: &str = r#"uniform sampler2D u_wall;
 uniform sampler2D u_veil;
 uniform sampler2D u_old_wall;
@@ -522,6 +540,7 @@ uniform sampler2D u_prev_home_veil;
 uniform float u_home_veil_mix;
 uniform float u_live_tint;
 uniform float u_liquid_finish;
+uniform float u_finish_strength;
 uniform float u_wall_fade;
 uniform float u_shadow_strength;
 uniform vec4 u_box;
@@ -628,6 +647,9 @@ void main() {
   float spark = clamp(u_light.z * (pow(max(facing, 0.0), 6.0) * (smoothstep(-4.0, -0.5, d) + 0.35 * glow) + 0.5 * pow(max(-facing, 0.0), 6.0) * smoothstep(-4.0, -0.5, d)), 0.0, 1.0);
   col = col * (1.0 - spark) + spark;
   alpha = alpha + (1.0 - alpha) * spark;
+  // Option rows dial back the decoration against the already-blurred
+  // sample instead of making the row translucent over the sharp scene.
+  col = mix(seen, col, u_finish_strength);
   gl_FragColor = vec4(col * a, alpha * a + (1.0 - alpha * a) * shadow) * u_alpha;
 }
 "#;

@@ -1,6 +1,6 @@
 use crate::anim::{tile_reorder_angle, Anim, ButtonPress, Spring, TileTap, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
-use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Plate, Style};
+use crate::draw::{decoded, Decoded, Draw, Plate, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{Key, KeySource};
@@ -34,6 +34,8 @@ const ROW_PAD: f32 = 34.0;
 const SHADOW_ROOM: f32 = 48.0;
 const LIST_ROWS_IN_VIEW: usize = ((VIEW_H - SHADOW_ROOM) / ROW_STEP) as usize;
 const FADE: f32 = 40.0;
+const GRID_TOP_FADE: f32 = 8.0; // keep the header hint clear
+const WP_TOP_FADE: f32 = 22.0;  // Wallpaper has more space below the header
 const VALUE_MAX: f32 = 380.0;
 const SIDE_W: f32 = 640.0;
 const CARD: f32 = 480.0;
@@ -84,6 +86,7 @@ const KEY_ROWS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm.
 const KEY_ACTIONS: [&str; 4] = ["ABC", "Delete", "Clear", "Save"];
 const FOLDER_KEYS: [&str; 5] = ["ABC", "Space", "Delete", "Clear", "Done"];
 const FOLDER_NAME_ENTRY: &str = "folder-name";
+const FOLDER_NAME_ICON: &str = "M3.5 7.5q0-2 2-2h4l2 2.5h7q2 0 2 2v7q0 2-2 2h-13q-2 0-2-2z";
 const HINT_SELECT: &str = "OK adds or removes an item · Select Reorder to move items · Back returns";
 const HINT_REORDER: &str = "OK picks up or drops an item · Select Done to finish";
 const HINT_HOLDING: &str = "Arrows move it · OK puts it down · Back cancels";
@@ -261,8 +264,8 @@ struct ListPage {
     acts: Vec<Activate>,
 }
 
-// The left description always changes in place, with at most one string
-// visible. Preserve the painted alpha when interrupted by rapid navigation.
+// Sidebar descriptions and icon keys change in place, with at most one
+// value visible. Preserve the painted alpha on rapid navigation.
 struct DescriptionFade {
     from: String,
     target: String,
@@ -322,6 +325,15 @@ fn list_transition(from: Page, to: Page) -> bool {
     matches!((from, to),
         (Page::Root, Page::Group(_)) | (Page::Group(_), Page::Root)
         | (Page::Group(_), Page::Choice(_)) | (Page::Choice(_), Page::Group(_)))
+}
+
+fn sidebar_plate_alpha(incoming: bool, outgoing: bool, entering: f32, leaving: f32) -> f32 {
+    match (incoming, outgoing) {
+        (true, true) => 1.0,
+        (true, false) => entering,
+        (false, true) => leaving,
+        (false, false) => 0.0,
+    }
 }
 
 fn list_motion(progress: f32, direction: f32) -> [(f32, f32); 2] {
@@ -467,6 +479,7 @@ pub struct SettingsScreen {
     press: ButtonPress<SettingButton>,
     pressed_button: Option<SettingButton>,
     description: Option<DescriptionFade>,
+    sidebar_icon: Option<DescriptionFade>,
     scroll: Anim,
     lifts: Vec<Lift>,
     row_timing: (f32, f32),
@@ -685,6 +698,7 @@ impl SettingsScreen {
             press: ButtonPress::settings(),
             pressed_button: None,
             description: Some(DescriptionFade::steady("")),
+            sidebar_icon: None,
             scroll: Anim::still(0.0),
             lifts: vec![Lift { index: 0, anim: FocusMotion::Row(Spring::still(1.0)) }],
             row_timing: {
@@ -1323,15 +1337,6 @@ impl SettingsScreen {
     }
 
     fn choose(&mut self, o: &Opt, index: usize) -> Outcome {
-        if o.id == opts::TV_POWER_ON {
-            let Kind::List { values, .. } = &o.kind else { return Outcome::Stay };
-            let id = match values.get(index).and_then(Value::as_str) {
-                Some("last-input") => "tv-power-on-last-input",
-                Some("lumen") => "tv-power-on-lumen",
-                _ => return Outcome::Stay,
-            };
-            return self.action(id);
-        }
         match opts::chosen(o, index, &self.config, &self.cities) {
             Ok(changes) => self.changed(changes),
             Err(why) => Outcome::Toast(why, false),
@@ -1417,18 +1422,14 @@ impl SettingsScreen {
             "overlay-dock" => "overlayDockOn",
             "tv-home" if lumen(&s.home) => "nativeOff",
             "tv-home" => "nativeOn",
-            "tv-power-on" => return Outcome::Toast(s.power_on_why().into(), false),
-            "tv-power-on-last-input" if s.power_on == "foreign" => return Outcome::Toast(s.power_on_why().into(), false),
-            "tv-power-on-last-input" if s.power_on == "off" => return Outcome::Stay,
-            "tv-power-on-last-input" => "powerOnOff",
+            opts::TV_POWER_ON if lumen(&s.power_on) => "powerOnOff",
+            opts::TV_POWER_ON if !s.power_on_why().is_empty() => return Outcome::Toast(s.power_on_why().into(), false),
+            opts::TV_POWER_ON => "powerOnOn",
             opts::TV_INPUT => match s.tv_input {
                 Some(true) => "tvInputOff",
                 Some(false) => "tvInputOn",
                 None => return Outcome::Toast("Could not read the TV input list.".into(), false),
             },
-            "tv-power-on-lumen" if lumen(&s.power_on) => return Outcome::Stay,
-            "tv-power-on-lumen" if !s.power_on_why().is_empty() => return Outcome::Toast(s.power_on_why().into(), false),
-            "tv-power-on-lumen" => "powerOnOn",
             "privacy-agreements" if s.agreements == Some(0) && !s.backup => return Outcome::Toast("Already withdrawn. LG's own menus can give them again.".into(), false),
             "privacy-agreements" if s.agreements == Some(0) => "agreementsRestore",
             "privacy-agreements" => "agreementsOff",
@@ -1445,9 +1446,8 @@ impl SettingsScreen {
             "privacy-updates" => "updatesOn",
             _ => return Outcome::Stay,
         };
-        if ["tv-home", "tv-power-on-last-input", "tv-power-on-lumen", opts::TV_INPUT, "lg-home", "retire-web"].contains(&id) || id.starts_with("overlay-") {
-            let job = if id.starts_with("tv-power-on-") { opts::TV_POWER_ON } else { id };
-            tv::run_job(live, job, dir, move |done| root::home_setup(action, done));
+        if ["tv-home", opts::TV_POWER_ON, opts::TV_INPUT, "lg-home", "retire-web"].contains(&id) || id.starts_with("overlay-") {
+            tv::run_job(live, id, dir, move |done| root::home_setup(action, done));
         } else {
             tv::run_job(live, id, dir, move |done| root::privacy(action, done));
         }
@@ -1932,6 +1932,7 @@ impl SettingsScreen {
                 || self.grid_unwobble.as_ref().is_some_and(|h| now.wrapping_sub(h.since) < GRID_SWAY_STOP_MS)
                 || self.grid_moves.values().any(|v| v.iter().any(|a| a.busy(now)))))
             || self.description.as_ref().is_some_and(|fade| fade.progress.busy(now))
+            || self.sidebar_icon.as_ref().is_some_and(|fade| fade.progress.busy(now))
             || self.lifts.iter().any(|l| l.anim.busy(now))
             || self.wp_transition.as_ref().is_some_and(|t| t.progress(now) < 1.0)
             || self.grid_transition.as_ref().is_some_and(|t| t.progress(now) < 1.0)
@@ -2102,6 +2103,14 @@ impl SettingsScreen {
             self.departing_key = None;
         }
         let [out, input] = list_motion(alpha, self.page_direction);
+        let list = self.list_page();
+        let glyph = match self.page() {
+            Page::Text(FOLDER_NAME_ENTRY) => Some(FOLDER_NAME_ICON),
+            Page::Text(id) => self.options().iter().find(|o| o.id == id).map(|o| group_named(o.group).1),
+            _ => list.as_ref().map(|list| list.glyph),
+        };
+        let had_sidebar = self.departing.is_some() || outgoing_text.is_some();
+        self.draw_sidebar_art(d, glyph, sidebar_plate_alpha(glyph.is_some(), had_sidebar, alpha, out.1), now);
         // The content is the only moving part; headings and header controls
         // keep their anchors. An outgoing layer is never hit-testable.
         let above = self.page_direction < 0.0;
@@ -2136,8 +2145,8 @@ impl SettingsScreen {
             }
             Page::Text(id) => self.draw_text_page(d, id, input.0, alpha, now, true),
             _ => {
-                if let Some(list) = self.list_page() {
-                    self.draw_list(d, &list, alpha, now);
+                if let Some(list) = list.as_ref() {
+                    self.draw_list(d, list, alpha, now);
                 }
             }
         }
@@ -2164,7 +2173,7 @@ impl SettingsScreen {
         let (outgoing_grid, outgoing_tiles) = frozen_grid.unzip();
         if let Some(old) = self.departing.take_if(|old| old.separate_page) {
             let detail = old.list.descriptions.get(old.focus).map_or("", String::as_str);
-            self.draw_side(d, &old.list.title, old.list.glyph, detail, 0.0, out.1);
+            self.draw_side_text(d, &old.list.title, detail, out.1);
             self.draw_rows(d, &old.list, old.focus, old.offset, out, Some(old.lift), now);
             self.departing = Some(old);
         }
@@ -2181,11 +2190,29 @@ impl SettingsScreen {
         }
     }
 
-    fn draw_side(&mut self, d: &mut Draw, title: &str, glyph: &str, description: &str, dx: f32, alpha: f32) {
-        self.draw_title(d, title, dx, alpha);
-        self.draw_side_plate(d, dx, alpha);
-        self.draw_side_icon(d, glyph, dx, alpha);
-        self.draw_description(d, description, dx, alpha);
+    fn draw_side_text(&mut self, d: &mut Draw, title: &str, description: &str, alpha: f32) {
+        self.draw_title(d, title, 0.0, alpha);
+        self.draw_description(d, description, 0.0, alpha);
+    }
+
+    fn track_sidebar_icon(&mut self, glyph: &str, now: u32) {
+        let ms = if self.reduce_motion { 0.0 } else { self.ms(220.0) };
+        self.sidebar_icon.get_or_insert_with(|| DescriptionFade::steady(glyph)).retarget(glyph, ms, now);
+    }
+
+    fn draw_sidebar_art(&mut self, d: &mut Draw, glyph: Option<&str>, plate_alpha: f32, now: u32) {
+        if let Some(glyph) = glyph {
+            self.track_sidebar_icon(glyph, now);
+        } else if plate_alpha <= 0.0 {
+            self.sidebar_icon = None;
+        }
+        if plate_alpha <= 0.0 { return; }
+        // Paint the container once, with no icon transition applied to it.
+        self.draw_side_plate(d, 0.0, plate_alpha);
+        if let Some(fade) = self.sidebar_icon.as_ref() {
+            let (glyph, opacity) = fade.visible(now);
+            if !glyph.is_empty() { self.draw_side_icon(d, glyph, 0.0, opacity * plate_alpha); }
+        }
     }
 
     fn draw_title(&self, d: &mut Draw, title: &str, dx: f32, alpha: f32) {
@@ -2237,7 +2264,6 @@ impl SettingsScreen {
         self.description = Some(fade);
         if let Some(old) = self.departing.take_if(|old| !old.separate_page) {
             let [outgoing, incoming] = list_motion(alpha, old.direction);
-            self.draw_side_plate(d, 0.0, 1.0);
             // Fade through the change at the same coordinates; never slide or double-print text.
             let old_alpha = (1.0 - 2.0 * alpha).max(0.0);
             let new_alpha = (2.0 * alpha - 1.0).max(0.0);
@@ -2246,12 +2272,6 @@ impl SettingsScreen {
             } else {
                 self.draw_title(d, &old.list.title, 0.0, old_alpha);
                 self.draw_title(d, &list.title, 0.0, new_alpha);
-            }
-            if old.list.glyph == list.glyph {
-                self.draw_side_icon(d, list.glyph, 0.0, 1.0);
-            } else {
-                self.draw_side_icon(d, old.list.glyph, 0.0, old_alpha);
-                self.draw_side_icon(d, list.glyph, 0.0, new_alpha);
             }
             // Keep the child list on top in both directions and during a quick reversal.
             if old.direction > 0.0 {
@@ -2263,7 +2283,7 @@ impl SettingsScreen {
             }
             self.departing = Some(old);
         } else {
-            self.draw_side(d, &list.title, list.glyph, "", 0.0, alpha);
+            self.draw_title(d, &list.title, 0.0, alpha);
             let pose = if self.entering_from_full { list_motion(alpha, self.page_direction)[1] } else { (0.0, alpha) };
             self.draw_rows(d, list, focus, self.scroll.at(now), pose, None, now);
         }
@@ -2273,10 +2293,10 @@ impl SettingsScreen {
     fn draw_rows(&mut self, d: &mut Draw, list: &ListPage, focus: usize, offset: f32, (dx, alpha): (f32, f32), frozen_lift: Option<f32>, now: u32) {
         let n = list.rows.len();
         let first = ((offset / ROW_STEP).floor() as usize).saturating_sub(1);
-        let last = (((offset + VIEW_H) / ROW_STEP).ceil() as usize + 1).min(n);
+        let last = (((offset + VIEW_H + FADE) / ROW_STEP).ceil() as usize + 1).min(n);
         let view_bottom = VIEW_TOP + VIEW_H;
-        let fades = clipped_row_fades([VIEW_TOP, view_bottom], VIEW_TOP + TRACK_TOP - offset, ROW_STEP, ROW_H, n, FADE);
-        d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H), fades);
+        let gutters = if n > LIST_ROWS_IN_VIEW { [FADE; 2] } else { [0.0; 2] };
+        d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H), gutters);
         let ticks = list.rows.iter().any(|r| r.ticked.is_some());
         let order: Vec<usize> = (first..last).filter(|i| *i != focus).chain((first..last).filter(|i| *i == focus)).collect();
         for i in order {
@@ -2354,12 +2374,12 @@ impl SettingsScreen {
             } else {
                 ("Rename Folder", "Change how this folder is named on Home and in Move to…")
             };
-            self.draw_side(d, title, "M3.5 7.5q0-2 2-2h4l2 2.5h7q2 0 2 2v7q0 2-2 2h-13q-2 0-2-2z", detail, 0.0, alpha);
+            self.draw_side_text(d, title, detail, alpha);
             "Folder name"
         } else {
             let all = self.options();
             let Some(o) = all.iter().find(|o| o.id == id).cloned() else { return };
-            self.draw_side(d, &o.label, group_named(o.group).1, &o.description, 0.0, alpha);
+            self.draw_side_text(d, &o.label, &o.description, alpha);
             match &o.kind {
                 Kind::Text { placeholder, .. } => *placeholder,
                 _ => "",
@@ -2580,9 +2600,8 @@ impl SettingsScreen {
         let view_top = CONTENT_TOP - LIFT_ROOM;
         let view_bottom = CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD;
         let rows = items.len().div_ceil(GRID_COLUMNS);
-        let fades = clipped_row_fades([view_top, view_bottom], CONTENT_TOP + GRID_PAD - offset,
-            GRID_STEP, GRID_STEP - GRID_GAP, rows, FADE);
-        d.clip_scroll((0.0, view_top, DESIGN_W, view_bottom - view_top), fades);
+        let gutters = if rows as f32 * GRID_STEP - GRID_GAP > GRID_VIEW_H { [GRID_TOP_FADE, FADE] } else { [0.0; 2] };
+        d.clip_scroll((0.0, view_top, DESIGN_W, view_bottom - view_top), gutters);
         let lifted = if interactive { self.held.as_ref().map(|h| h.index) } else { None };
         let order: Vec<usize> = (0..items.len()).filter(|i| Some(*i) != focused && Some(*i) != lifted).chain(focused).chain(lifted.filter(|l| Some(*l) != focused)).collect();
         for i in order {
@@ -2592,7 +2611,7 @@ impl SettingsScreen {
                 let (x, y) = grid_cell_origin(i); (x, y - offset)
             };
             let x = x + dx;
-            if y + TILE_H + 80.0 < CONTENT_TOP || y - 80.0 > CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD {
+            if y + TILE_H + 80.0 < view_top - gutters[0] || y - 80.0 > view_bottom + gutters[1] {
                 continue;
             }
             let checked = !grid.reorder && shown.iter().any(|s| s.key == item.key);
@@ -2716,16 +2735,20 @@ impl SettingsScreen {
         let list = self.wp_list(view.category);
         let offset = view.offset;
         let focused = view.focused;
+        let rows = list.len().div_ceil(WP_COLUMNS);
+        let scrolls = rows.saturating_sub(1) as f32 * WP_ROW_STEP + WP_ROW_END > WP_VIEW_H;
+        let gutters = if scrolls { [WP_TOP_FADE, FADE] } else { [0.0; 2] };
         let visible = wallpaper_visible_indices(offset, list.len());
+        let paint_last = if scrolls { (visible.end + WP_COLUMNS).min(list.len()) } else { visible.end };
+        let visible = visible.start..paint_last;
         let edges = [top - 20.0, top + WP_VIEW_H];
-        let fades = clipped_row_fades(edges, top - offset, WP_ROW_STEP, WP_ROW_END, list.len().div_ceil(WP_COLUMNS), FADE);
-        d.clip_scroll((0.0, edges[0], DESIGN_W, edges[1] - edges[0]), fades);
+        d.clip_scroll((0.0, edges[0], DESIGN_W, edges[1] - edges[0]), gutters);
         let order: Vec<usize> = visible.clone().filter(|i| Some(*i) != focused).chain(focused.filter(|f| visible.contains(f))).collect();
         for i in order {
             let entry = &list[i];
             let x = wallpaper_cell_x(i) + dx;
             let y = top + (i / WP_COLUMNS) as f32 * WP_ROW_STEP - offset;
-            if y + WP_ROW_STEP < top - 20.0 || y > top + WP_VIEW_H {
+            if y + WP_ROW_STEP < edges[0] - gutters[0] || y - 28.0 > edges[1] + gutters[1] {
                 continue;
             }
             let f = if interactive { self.lift_of(i, now) } else { f32::from(focused == Some(i)) };
@@ -3440,19 +3463,6 @@ mod tests {
     }
 
     #[test]
-    fn grids_fade_partial_rows_without_dimming_three_settled_wallpaper_rows() {
-        let settings = [CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD];
-        assert_eq!(clipped_row_fades(settings, CONTENT_TOP + GRID_PAD - 90.0,
-            GRID_STEP, GRID_STEP - GRID_GAP, 10, FADE), [FADE, FADE]);
-
-        let wallpaper = [WP_GRID_TOP - 20.0, WP_GRID_TOP + WP_VIEW_H];
-        assert_eq!(clipped_row_fades(wallpaper, WP_GRID_TOP,
-            WP_ROW_STEP, WP_ROW_END, 10, FADE), [0.0, 0.0]);
-        assert_eq!(clipped_row_fades(wallpaper, WP_GRID_TOP - 80.0,
-            WP_ROW_STEP, WP_ROW_END, 10, FADE), [FADE, FADE]);
-    }
-
-    #[test]
     fn settings_header_button_crossfades_without_a_blank_frame() {
         assert_eq!(header_label_opacity(0.0), (1.0, 0.0));
         assert_eq!(header_label_opacity(0.5), (0.5, 0.5));
@@ -3508,6 +3518,28 @@ mod tests {
         assert_eq!(screen.wp_index, third_row);
         assert_eq!(screen.grid_scroll.to_value(), 0.0);
         assert_eq!(wallpaper_visible_indices(screen.grid_scroll.at(1), 24), before);
+    }
+
+    #[test]
+    fn sidebar_icon_fades_when_root_focus_changes_with_a_steady_container() {
+        let mut s = SettingsScreen::new(json!({}), Vec::new(), 0);
+        s.skip_enter();
+        let glyph = s.list_page().unwrap().glyph;
+        s.track_sidebar_icon(glyph, 1000);
+        assert_eq!(s.sidebar_icon.as_ref().unwrap().visible(1000), (opts::GRID, 1.0));
+        s.set_focus(1, 1010);
+        let glyph = s.list_page().unwrap().glyph;
+        assert_eq!(glyph, opts::INPUTS);
+        s.track_sidebar_icon(glyph, 1010);
+        assert_eq!(s.sidebar_icon.as_ref().unwrap().visible(1010), (opts::GRID, 1.0));
+        assert!(s.moving(1050));
+        assert_eq!(s.sidebar_icon.as_ref().unwrap().visible(1230), (opts::INPUTS, 1.0));
+        for entering in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert_eq!(sidebar_plate_alpha(true, true, entering, 1.0 - entering), 1.0);
+        }
+        s.reduce_motion = true;
+        s.track_sidebar_icon(opts::GEAR, 1231);
+        assert_eq!(s.sidebar_icon.as_ref().unwrap().visible(1231), (opts::GEAR, 1.0));
     }
 
     #[test]

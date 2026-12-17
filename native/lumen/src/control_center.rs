@@ -485,8 +485,8 @@ impl Drop for ControlCenter {
     }
 }
 
-// Fade only the plate; labels, icons and pointer hit-testing are independent.
-fn option_plate_opacity(chosen: bool, focus: f32) -> f32 {
+// Fade the finish only; the blur, labels, icons and hit-testing are independent.
+fn option_finish_strength(chosen: bool, focus: f32) -> f32 {
     if chosen { 1.0 } else { 0.5 + 0.5 * focus.clamp(0.0, 1.0) }
 }
 
@@ -1664,14 +1664,10 @@ impl ControlCenter {
                 if s.alpha > 0.05 {
                     self.pointer_bounds.add([s.cx - s.hw, s.cy - s.hh, 2.0 * s.hw, 2.0 * s.hh]);
                 }
-                let plate = option_plate_opacity(list[j].0 == chosen_value, f);
-                let glass = Self::cell_glass(s.cx, s.cy, 2.0 * s.hw, 2.0 * s.hh, f, s.alpha * plate);
+                let finish = option_finish_strength(list[j].0 == chosen_value, f);
+                let glass = Self::cell_glass(s.cx, s.cy, 2.0 * s.hw, 2.0 * s.hh, f, s.alpha);
                 let (depth, bend) = (d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
-                if let Some(scene) = submenu_scene {
-                    d.glass_bent_over(&glass, depth, bend, scene);
-                } else {
-                    d.glass_bent(&glass, depth, bend);
-                }
+                d.control_list_glass(glass, depth, bend, submenu_scene, finish);
             }
         }
         let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
@@ -1895,10 +1891,10 @@ mod tests {
 
     #[test]
     fn submenu_plate_is_half_strength_only_when_neither_chosen_nor_focused() {
-        assert_eq!(option_plate_opacity(false, 0.0), 0.5);
-        assert_eq!(option_plate_opacity(true, 0.0), 1.0);
-        assert_eq!(option_plate_opacity(false, 1.0), 1.0);
-        assert_eq!(option_plate_opacity(false, 0.5), 0.75);
+        assert_eq!(option_finish_strength(false, 0.0), 0.5);
+        assert_eq!(option_finish_strength(true, 0.0), 1.0);
+        assert_eq!(option_finish_strength(false, 1.0), 1.0);
+        assert_eq!(option_finish_strength(false, 0.5), 0.75);
     }
 
     #[test]
