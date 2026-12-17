@@ -74,9 +74,9 @@ const CONTROL_READ_WAIT_MS: u32 = 450;
 const SOUND_OUTPUT_CHECK_MS: u32 = 2_000;
 const OPT_H: f32 = 72.0;
 const OPT_GAP: f32 = 12.0;
-// Preserve the previous vertical lift for each kind of Control Center row.
+// Focus budgets before aspect-ratio compensation (not raw row scales).
 const FOCUS_LIFT: f32 = 1.1;
-const OPTION_LIFT: f32 = 1.03;
+const OPTION_LIFT: f32 = 1.25;
 const BUTTON: f32 = 58.0;
 const DOUBLE_DOWN_MS: u32 = 1000;
 const BACKLIGHT_STEP: i32 = 5;
@@ -189,21 +189,39 @@ fn cell_index(grid: Grid, cell: Cell) -> usize {
     grid.iter().flat_map(|cells| cells.iter()).position(|c| c.0 == cell).unwrap_or(0)
 }
 
-// Control Center bars grow by the same number of pixels along both axes.
-// Use painted dimensions so the growth remains even during the panel entrance.
+// Focus scales the whole silhouette uniformly. Keep the existing horizontal
+// growth budget for bars, rather than letting wide controls dominate the motion.
 fn focused_extent(w: f32, h: f32, lift: f32, shape: PressShape) -> (f32, f32) {
-    let extra_h = h * (lift - 1.0);
-    match shape {
-        PressShape::Bar => (w + extra_h, h + extra_h),
-        PressShape::Circle => (w * lift, h * lift),
-    }
+    let scale = match shape {
+        PressShape::Bar if w > 0.0 && h > 0.0 => 1.0 + (lift - 1.0) * h.min(w) / h.max(w),
+        PressShape::Bar => 1.0,
+        PressShape::Circle => lift,
+    };
+    (w * scale, h * scale)
 }
 
-// Text follows each axis of the actual unpressed plate. The base scale
-// belongs to the panel/morph, not the transient press squash.
-fn focused_text_scale(base_scale: f32, [w, h]: [f32; 2], [fw, fh]: [f32; 2]) -> [f32; 2] {
-    let axis = |base: f32, focused: f32| base_scale * if base > 0.0 { focused / base } else { 1.0 };
-    [axis(w, fw), axis(h, fh)]
+// Keep the circle and two-column control budgets; limit the extra
+// pixel growth for the wider Backlight control.
+fn control_focus_lift(w: f32, h: f32, focus: f32) -> f32 {
+    if w <= h || h <= 0.0 {
+        return 1.0 + (FOCUS_LIFT - 1.0) * focus;
+    }
+    let t = ((w / h - 2.2) / 1.2).clamp(0.0, 1.0);
+    let budget = 4.0 / 3.0 + (1.0 / 3.0) * t * t * (3.0 - 2.0 * t);
+    1.0 + (FOCUS_LIFT - 1.0) * focus * budget
+}
+
+// Use the same focus factor and centre for the glass and all its contents.
+fn focused_content_scale(base: f32, plate_width: f32, focused_width: f32) -> f32 {
+    base * if plate_width > 0.0 { focused_width / plate_width } else { 1.0 }
+}
+
+fn stacked_label_baselines(cy: f32, scale: f32, upper: [f32; 2], lower: [f32; 2]) -> [f32; 2] {
+    let [name, value] = [-5.2, 21.2];
+    // Actual ink bounds centre the block; the baseline distance and its
+    // visible gap both scale in lockstep with the icon.
+    let centre = (name + upper[0] + value + lower[1]) * 0.5;
+    [cy + (name - centre) * scale, cy + (value - centre) * scale]
 }
 
 fn cell_label(cell: Cell) -> &'static str {
@@ -727,6 +745,12 @@ impl ControlCenter {
             Cell::Sleep => values.sleep.is_some(),
             _ => true, // Clock is local; the remaining buttons are actions.
         }
+    }
+
+    pub(crate) fn allows_home_shortcuts_at(&self, x: f32, y: f32) -> bool {
+        // The visible panel owns its full footprint, including gaps and
+        // temporarily disabled rows. Uncovered Home icons remain usable.
+        self.is_controls() && !self.closing && !self.pointer_bounds.contains(x, y)
     }
 
     pub(crate) fn backdrop_at(&self, x: f32, y: f32) -> bool {
@@ -1519,41 +1543,43 @@ impl ControlCenter {
         d.inked_picture(picture, cx - s / 2.0, cy - s / 2.0, s, s, [ink[0], ink[1], ink[2], alpha]);
     }
 
-    fn row_inside(d: &mut Draw, row: &Row, cx: f32, cy: f32, text_scale: [f32; 2], alpha: f32) {
-        Self::row_inside_with_label_alpha(d, row, cx, cy, text_scale, alpha, alpha);
+    fn row_inside(d: &mut Draw, row: &Row, cx: f32, cy: f32, scale: f32, alpha: f32) {
+        Self::row_inside_with_label_alpha(d, row, cx, cy, scale, alpha, alpha);
     }
 
-    fn row_inside_with_label_alpha(d: &mut Draw, row: &Row, cx: f32, cy: f32, text_scale @ [sx, sy]: [f32; 2], alpha: f32, label_alpha: f32) {
+    fn row_inside_with_label_alpha(d: &mut Draw, row: &Row, cx: f32, cy: f32, scale: f32, alpha: f32, label_alpha: f32) {
         let left = -row.width / 2.0 + ROW_LEFT_INSET;
-        let (mx, glyph_alpha) = (cx + (left + row.mark_box / 2.0) * sx, if row.ink == GLYPH_INK { GLYPH_ALPHA } else { 1.0 });
+        let (mx, glyph_alpha) = (cx + (left + row.mark_box / 2.0) * scale, if row.ink == GLYPH_INK { GLYPH_ALPHA } else { 1.0 });
         let (icon_centre, tag_baseline) = tile_mark_positions(row.mark_box, row.signal_tag.is_some());
-        // Icons keep their own proportions even when the plate grows unevenly.
-        let glyph_scale = PressShape::focus_ink_scale(sx, sy);
         match row.mark {
-            Mark::Glyph(path, size) => Self::mark(d, path, size, mx, cy + icon_centre * sy, glyph_scale, row.ink, glyph_alpha * alpha),
+            Mark::Glyph(path, size) => Self::mark(d, path, size, mx, cy + icon_centre * scale, scale, row.ink, glyph_alpha * alpha),
             Mark::Picture(picture) => {
-                let s = 50.0 * glyph_scale;
+                let s = 50.0 * scale;
                 d.inked_picture(picture, mx - s / 2.0, cy - s / 2.0, s, s, [1.0, 1.0, 1.0, GLYPH_ALPHA * alpha]);
             }
         }
         if label_alpha <= 0.0 {
             return;
         }
-        let tx = cx + (left + row.mark_box + ROW_MARK_GAP) * sx;
+        let tx = cx + (left + row.mark_box + ROW_MARK_GAP) * scale;
         if let Some(sub) = row.sub.as_deref() {
             let max_w = tile_label_budget(row.width, row.mark_box);
-            if let Some(text) = d.text_fit(row.name, &NAME, max_w) {
-                text.draw_scaled_axes(d, tx, cy - 5.2 * sy, text_scale, label_alpha);
+            let name = d.text_fit(row.name, &NAME, max_w);
+            let sub = tile_label_candidate(sub, |full| d.text(full, &SUB).is_some_and(|t| t.advance <= max_w));
+            let value = d.text_fit(sub, &SUB, max_w);
+            let [name_y, value_y] = stacked_label_baselines(cy, scale,
+                name.map_or([-16.0, 4.0], |t| t.ink_y), value.map_or([-16.0, 4.0], |t| t.ink_y));
+            if let Some(text) = name {
+                text.draw_scaled(d, tx, name_y, scale, label_alpha);
             }
             if let Some(tag) = row.signal_tag.and_then(|tag| d.text_fit(tag, &SIGNAL_TAG, row.mark_box)) {
-                tag.draw_scaled_axes(d, mx - tag.advance * sx / 2.0, cy + tag_baseline * sy, text_scale, 0.8 * label_alpha);
+                tag.draw_scaled(d, mx - tag.advance * scale / 2.0, cy + tag_baseline * scale, scale, 0.8 * label_alpha);
             }
-            let sub = tile_label_candidate(sub, |full| d.text(full, &SUB).is_some_and(|t| t.advance <= max_w));
-            if let Some(text) = d.text_fit(sub, &SUB, max_w) {
-                text.draw_scaled_axes(d, tx, cy + 21.2 * sy, text_scale, 0.7 * label_alpha);
+            if let Some(text) = value {
+                text.draw_scaled(d, tx, value_y, scale, 0.7 * label_alpha);
             }
         } else if let Some(text) = d.text(row.name, &NAME) {
-            text.draw_scaled_axes(d, tx, cy + 8.0 * sy, text_scale, label_alpha);
+            text.draw_scaled(d, tx, cy + 8.0 * scale, scale, label_alpha);
         }
     }
 
@@ -1578,7 +1604,7 @@ impl ControlCenter {
         }
     }
 
-    fn draw_cell(&self, d: &mut Draw, cell: Cell, cx: f32, cy: f32, w: f32, h: f32, content_w: f32, text_scale @ [sx, sy]: [f32; 2], f: f32, alpha: f32, ink: f32, label_ink: f32, values: &Controls) {
+    fn draw_cell(&self, d: &mut Draw, cell: Cell, cx: f32, cy: f32, w: f32, h: f32, content_w: f32, sx: f32, f: f32, alpha: f32, ink: f32, label_ink: f32, values: &Controls) {
         if alpha <= 0.004 {
             return;
         }
@@ -1593,7 +1619,7 @@ impl ControlCenter {
             Cell::Sound | Cell::Picture | Cell::Clock | Cell::Sleep => {
                 let mut row = self.tile_row(cell, values);
                 row.width = content_w / sx.max(0.001);
-                Self::row_inside_with_label_alpha(d, &row, cx, cy, text_scale, ink, label_ink);
+                Self::row_inside_with_label_alpha(d, &row, cx, cy, sx, ink, label_ink);
             }
             Cell::Backlight => {
                 let (_, _, bw, bh) = cell_box(self.grid, cell);
@@ -1602,18 +1628,18 @@ impl ControlCenter {
                     d.picture_in_glass(fill, &glass, (FILL_UNFOCUSED + (1.0 - FILL_UNFOCUSED) * f) * ink);
                 }
                 let left = cx - content_w / 2.0 + 22.0 * sx;
-                Self::mark(d, SUN, 34, left + 17.0 * sx, cy, PressShape::focus_ink_scale(sx, sy), GLYPH_INK, GLYPH_ALPHA * ink);
+                Self::mark(d, SUN, 34, left + 17.0 * sx, cy, sx, GLYPH_INK, GLYPH_ALPHA * ink);
                 if let Some(text) = d.text(cell_label(cell), &NAME) {
-                    text.draw_scaled_axes(d, left + (34.0 + 12.0) * sx, cy + 8.0 * sy, text_scale, label_ink);
+                    text.draw_scaled(d, left + (34.0 + 12.0) * sx, cy + 8.0 * sx, sx, label_ink);
                 }
                 let level = values.backlight.map_or_else(|| "—".into(), |level| level.to_string());
                 if let Some(text) = d.text(&level, &NUMBER) {
-                    text.draw_scaled_axes(d, cx + content_w / 2.0 - (26.0 + text.advance) * sx, cy + 8.0 * sy, text_scale, label_ink);
+                    text.draw_scaled(d, cx + content_w / 2.0 - (26.0 + text.advance) * sx, cy + 8.0 * sx, sx, label_ink);
                 }
             }
             _ => {
                 let size = if cell == Cell::Input { INPUT_GLYPH_SIZE } else { 44 };
-                Self::mark(d, circle_glyph(cell), size, cx, cy, PressShape::focus_ink_scale(sx, sy), GLYPH_INK, GLYPH_ALPHA * ink);
+                Self::mark(d, circle_glyph(cell), size, cx, cy, sx, GLYPH_INK, GLYPH_ALPHA * ink);
             }
         }
     }
@@ -1671,7 +1697,7 @@ impl ControlCenter {
                 let f = if enabled { bead.lift.at(now) } else { 0.0 };
                 let p = if enabled { bead.press.at(now).max(self.physical_depth((0, at), now)) } else { 0.0 };
                 let shape = PressShape::for_button(w, h);
-                let lift = 1.0 + (FOCUS_LIFT - 1.0) * f;
+                let lift = control_focus_lift(w, h, f);
                 let (px, py) = shape.axes(p);
                 let (mut content_scale, mut alpha) = (1.0, shown);
                 if let Some(menu) = &self.menu {
@@ -1685,7 +1711,8 @@ impl ControlCenter {
                 let base = rk * content_scale;
                 let [bw, bh] = [w * base * place.sx, h * base * place.sy];
                 let (hit_w, hit_h) = focused_extent(bw, bh, lift, shape);
-                let text_scale = focused_text_scale(base * place.ink(), [bw, bh], [hit_w, hit_h]);
+                let ink_base = base * place.ink();
+                let content_scale = focused_content_scale(ink_base, bw, hit_w);
                 let (w, h) = (hit_w * px, hit_h * py);
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 if alpha > 0.05 {
@@ -1696,7 +1723,7 @@ impl ControlCenter {
                     }
                 }
                 let alpha = if enabled { alpha } else { alpha * 0.48 };
-                self.draw_cell(d, cell, cx, cy, w, h, hit_w, text_scale, f.clamp(0.0, 1.0), alpha, ink, label_ink, &values);
+                self.draw_cell(d, cell, cx, cy, w, h, hit_w, content_scale, f.clamp(0.0, 1.0), alpha, ink, label_ink, &values);
             }
         }
         if let Some((caption, opacity)) = self.animated_caption(&values, now).filter(|(_, opacity)| *opacity > 0.0) {
@@ -1756,20 +1783,20 @@ impl ControlCenter {
             }
         }
         let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
-        let (tile_shape, [tile_hw, tile_hh]) = shapes[menu.chosen];
+        let (tile_shape, [tile_hw, _]) = shapes[menu.chosen];
         if tile_ink > 0.0 {
             // Preserve the parent's icon/text size through the same morph.
             let (_, _, base_hw, base_hh, _) = rects[menu.chosen];
             let [bw, bh] = [base_hw * place.sx, base_hh * place.sy];
             let base = (bh / (UNIT / 2.0)).min(bw / (cell_box(self.grid, cell).2 / 2.0));
-            let text_scale @ [sx, sy] = focused_text_scale(base, [bw, bh], [tile_hw, tile_hh]);
+            let sx = focused_content_scale(base, bw, tile_hw);
             if cell == Cell::Input {
-                Self::mark(d, INPUT_GLYPH, INPUT_GLYPH_SIZE, tile_shape.cx, tile_shape.cy, PressShape::focus_ink_scale(sx, sy),
+                Self::mark(d, INPUT_GLYPH, INPUT_GLYPH_SIZE, tile_shape.cx, tile_shape.cy, sx,
                     GLYPH_INK, GLYPH_ALPHA * tile_ink * shown);
             } else {
                 let mut row = self.tile_row(cell, values);
                 row.width = 2.0 * tile_hw / sx.max(0.001);
-                Self::row_inside(d, &row, tile_shape.cx, tile_shape.cy, text_scale, tile_ink * shown);
+                Self::row_inside(d, &row, tile_shape.cx, tile_shape.cy, sx, tile_ink * shown);
             }
         }
         if ink <= 0.0 {
@@ -1788,12 +1815,12 @@ impl ControlCenter {
             let (_, _, base_hw, base_hh, _) = rects[j];
             let [bw, bh] = [base_hw * place.sx, base_hh * place.sy];
             let base = (bh / (OPT_H / 2.0)).min(bw / (menu.width / 2.0));
-            let text_scale = focused_text_scale(base, [bw, bh], [hw, hh]);
+            let scale = focused_content_scale(base, bw, hw);
             let (mark, mark_box) = if let Some(icon) = menu.input_icons.get(j) {
                 (Mark::Picture(Self::input_icon(d, icon)), 48.0)
             } else { (Mark::Glyph(if cell == Cell::Input { INPUT_GLYPH } else { list_glyph(cell) }, 34), 34.0) };
-            let row = Row { width: 2.0 * hw / text_scale[0].max(0.001), mark, mark_box, name: label, sub: None, signal_tag: None, ink: if cell != Cell::Input && *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
-            Self::row_inside(d, &row, s.cx, s.cy, text_scale, a);
+            let row = Row { width: 2.0 * hw / scale.max(0.001), mark, mark_box, name: label, sub: None, signal_tag: None, ink: if cell != Cell::Input && *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
+            Self::row_inside(d, &row, s.cx, s.cy, scale, a);
         }
     }
 
@@ -1837,7 +1864,7 @@ impl ControlCenter {
             let [bw, bh] = [INPUTS_W * rk * place.sx, OPT_H * rk * place.sy];
             let (hit_w, hit_h) = focused_extent(bw, bh, lift, PressShape::Bar);
             let (w, h) = (hit_w * px, hit_h * py);
-            let text_scale = focused_text_scale(rk * place.ink(), [bw, bh], [hit_w, hit_h]);
+            let scale = focused_content_scale(rk * place.ink(), bw, hit_w);
             if seen > 0.05 {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 self.pointer_bounds.add(rect);
@@ -1845,8 +1872,8 @@ impl ControlCenter {
             }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
             let icon = Self::input_icon(d, &input.icon);
-            let row = Row { width: hit_w / text_scale[0].max(0.001), mark: Mark::Picture(icon), mark_box: 48.0, name: &input.label, sub: None, signal_tag: None, ink: GLYPH_INK };
-            Self::row_inside(d, &row, cx, cy, text_scale, seen * ink);
+            let row = Row { width: hit_w / scale.max(0.001), mark: Mark::Picture(icon), mark_box: 48.0, name: &input.label, sub: None, signal_tag: None, ink: GLYPH_INK };
+            Self::row_inside(d, &row, cx, cy, scale, seen * ink);
         }
     }
 
@@ -1954,7 +1981,7 @@ fn backlight_fill(d: &mut Draw, w: f32, h: f32, percent: i32) -> Tex {
     if let Some(picture) = d.pictures.find(&key) {
         return picture;
     }
-    let (w, h) = focused_extent(w, h, FOCUS_LIFT, PressShape::Bar);
+    let (w, h) = focused_extent(w, h, control_focus_lift(w, h, 1.0), PressShape::Bar);
     let (pw, ph) = (w.round() as usize, h.round() as usize);
     let rgba = backlight_fill_pixels(pw, ph, percent.clamp(0, 100) as f32 / 100.0, FOCUS_LIFT);
     let picture = d.gfx.upload_rgba(&rgba, pw as i32, ph as i32);
@@ -2291,6 +2318,45 @@ mod tests {
     }
 
     #[test]
+    fn stacked_ink_scales_as_one_centred_group_with_the_plate_width() {
+        let cy = 200.0;
+        let upper = [-16.0, 0.0];
+        let lower = [-17.0, 3.0];
+        for base in [0.18, 0.62, 1.0] {
+            let (w, h) = (198.0 * base, 90.0 * base);
+            for lift in [1.0, 1.03, 1.07, 1.10] {
+                let (fw, _) = focused_extent(w, h, lift, PressShape::Bar);
+                let scale = focused_content_scale(base, w, fw);
+                let [name, value] = stacked_label_baselines(cy, scale, upper, lower);
+                let midpoint = (name + upper[0] * scale + value + lower[1] * scale) * 0.5;
+                let gap = value + lower[0] * scale - (name + upper[1] * scale);
+                assert!((midpoint - cy).abs() < 0.001);
+                assert!((gap / scale - 9.4).abs() < 0.001);
+                assert!((198.0 * scale - fw).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn home_shortcuts_cannot_steal_the_open_panel_hover_or_its_gaps() {
+        let mut p = panel();
+        p.pointer_bounds.add([1500.0, 160.0, 150.0, 85.0]);
+        p.pointer_bounds.add([1660.0, 160.0, 150.0, 85.0]);
+        p.pointer_hits.add(PointerTarget::Cell(0, 2), [1660.0, 160.0, 150.0, 85.0], None);
+        assert!(p.allows_home_shortcuts_at(1750.0, 93.0));
+        assert!(p.allows_home_shortcuts_at(1900.0, 0.0));
+        for (x, y) in [(1690.0, 170.0), (1655.0, 180.0), (1500.0, 160.0)] {
+            assert!(!p.allows_home_shortcuts_at(x, y));
+        }
+        assert!(p.pointer_hit(1655.0, 180.0).is_none(), "the gap belongs to the panel too");
+        assert_eq!(p.pointer_hit(1690.0, 170.0), Some(PointerTarget::Cell(0, 2)));
+        assert!(p.point(1690.0, 170.0, 100));
+        assert!(!p.pointer_outside);
+        p.close(101, &Look::defaults());
+        assert!(!p.allows_home_shortcuts_at(1750.0, 93.0));
+    }
+
+    #[test]
     fn pointer_releases_control_lift_in_empty_space_but_keeps_the_dpad_cell() {
         for grid in [GRID, QUICK_GRID] {
             let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &Look::defaults());
@@ -2463,35 +2529,66 @@ mod tests {
     }
 
     #[test]
-    fn control_bars_add_as_many_pixels_wide_as_tall_at_every_focus_depth() {
+    fn control_bars_preserve_shape_and_their_existing_horizontal_growth_budget() {
         for (w, h, target) in [(198.0, 90.0, FOCUS_LIFT), (306.0, 90.0, FOCUS_LIFT),
             (414.0, 72.0, OPTION_LIFT), (306.0, 72.0, OPTION_LIFT), (160.0, 55.0, FOCUS_LIFT)] {
             for f in [0.0, 0.25, 0.6, 1.0, 1.04] {
                 let lift = 1.0 + (target - 1.0) * f;
                 let (fw, fh) = focused_extent(w, h, lift, PressShape::Bar);
-                assert!(((fw - w) - (fh - h)).abs() < 0.0001);
-                assert!((fh - h * lift).abs() < 0.0001);
+                assert!(((fw - w) - h * (lift - 1.0)).abs() < 0.0001);
+                assert!((fw / w - fh / h).abs() < 0.0001);
             }
         }
+        let (short, _) = focused_extent(198.0, 90.0, FOCUS_LIFT, PressShape::Bar);
+        let (long, _) = focused_extent(306.0, 90.0, FOCUS_LIFT, PressShape::Bar);
         let (w, h) = focused_extent(90.0, 90.0, FOCUS_LIFT, PressShape::Circle);
+        assert!(w / 90.0 > short / 198.0 && short / 198.0 > long / 306.0);
         assert_eq!((w.round(), h.round()), (99.0, 99.0));
+        assert_eq!(focused_extent(0.0, 90.0, FOCUS_LIFT, PressShape::Bar), (0.0, 90.0));
     }
 
     #[test]
-    fn control_text_matches_each_unpressed_axis_without_using_the_press_shape() {
+    fn backlight_gains_height_uniformly_and_stays_clear_of_the_next_button() {
+        let scaled = |w, f| focused_extent(w, 90.0, control_focus_lift(w, 90.0, f), PressShape::Bar);
+        let (short_w, short_h) = scaled(198.0, 1.0);
+        let (long_w, long_h) = scaled(306.0, 1.0);
+        assert!((short_w - 210.0).abs() < 0.001);
+        assert!((long_w - 321.0).abs() < 0.001);
+        assert!((long_h / 90.0 - long_w / 306.0).abs() < 0.001);
+        assert!((long_h - short_h).abs() < 1.1 && long_h < 99.0);
+        assert!(scaled(306.0, 0.7).0 < long_w && long_w < scaled(306.0, 1.04).0);
+        let (circle_w, _) = focused_extent(90.0, 90.0, control_focus_lift(90.0, 90.0, 1.0), PressShape::Circle);
+        assert!((circle_w - 99.0).abs() < 0.001);
+        let peak_short = scaled(198.0, 1.15).0 - 198.0;
+        assert!(GAP - peak_short > 4.0, "even two overshooting neighbours keep a gap");
+        let max_circle = (circle_w - 90.0) / 2.0;
+        let max_long = (long_w - 306.0) / 2.0;
+        assert!(GAP - 1.15 * (max_circle + max_long) > 2.0);
+    }
+
+    #[test]
+    fn focused_menu_rows_gain_visible_width_without_closing_the_row_gap() {
+        for w in [CONTROLS_W, INPUTS_W] {
+            let (fw, fh) = focused_extent(w, OPT_H, OPTION_LIFT, PressShape::Bar);
+            assert!((fw - w - 18.0).abs() < 0.001);
+            assert!((fw / w - fh / OPT_H).abs() < 0.001);
+            let peak = 1.0 + (OPTION_LIFT - 1.0) * 1.15;
+            let (_, peak_h) = focused_extent(w, OPT_H, peak, PressShape::Bar);
+            assert!(OPT_GAP - (peak_h - OPT_H) > 7.0);
+        }
+    }
+
+    #[test]
+    fn text_and_icon_use_the_same_uniform_focus_as_the_unpressed_plate() {
         for (w, h, lift) in [(306.0, 90.0, FOCUS_LIFT), (198.0, 90.0, FOCUS_LIFT),
             (414.0, 72.0, OPTION_LIFT), (306.0, 72.0, OPTION_LIFT), (210.0, 40.0, OPTION_LIFT)] {
             for (base_scale, progress) in [(1.0, 1.0), (0.56, 0.3), (1.0, 0.0)] {
                 let (fw, fh) = focused_extent(w, h, 1.0 + (lift - 1.0) * progress, PressShape::Bar);
-                let [sx, sy] = focused_text_scale(base_scale, [w, h], [fw, fh]);
-                assert!((sx / base_scale * w - fw).abs() < 0.0001);
-                assert!((sy / base_scale * h - fh).abs() < 0.0001);
-                // 22px text plus equally anchored advances and baselines.
-                assert!((22.0 * sx * w / fw - 22.0 * base_scale).abs() < 0.0001);
-                assert!((22.0 * sy * h / fh - 22.0 * base_scale).abs() < 0.0001);
+                let scale = focused_content_scale(base_scale, w, fw);
+                assert!((scale / base_scale * w - fw).abs() < 0.0001);
+                assert!((scale / base_scale * h - fh).abs() < 0.0001);
             }
         }
-        assert_eq!(focused_text_scale(1.0, [306.0, 90.0], [315.0, 99.0]), [315.0 / 306.0, 99.0 / 90.0]);
     }
 
     #[test]

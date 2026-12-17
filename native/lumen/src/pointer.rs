@@ -39,6 +39,10 @@ impl Bounds {
         }
     }
 
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.0.is_some_and(|[l, t, r, b]| (l..r).contains(&x) && (t..b).contains(&y))
+    }
+
     pub fn is_outside(&self, x: f32, y: f32) -> bool {
         self.0.is_some_and(|[l, t, r, b]| x < l || x >= r || y < t || y >= b)
     }

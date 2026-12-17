@@ -79,7 +79,8 @@ const WP_VIEW_PAD: f32 = 4.0;
 const WP_VIEW_H: f32 = 2.0 * WP_ROW_STEP + WP_ROW_END + WP_VIEW_PAD;
 const WP_FOCUS_ROOM: f32 = 13.0;
 const WP_EDGE_FADE: f32 = DEFAULT_SCROLL_FADE;
-const WP_FADE_TOP: f32 = HEAD_BOTTOM + 22.0 * 1.2 + 4.0;
+const GRID_TOP_FADE_CORE: f32 = CONTENT_TOP + 5.0;
+const WP_FADE_TOP: f32 = GRID_TOP_FADE_CORE - WP_EDGE_FADE;
 const WP_PREVIOUS_END: f32 = WP_GRID_TOP + WP_VIEW_PAD - (WP_ROW_STEP - WP_ROW_END);
 const WP_NEXT_TOP: f32 = WP_GRID_TOP + 3.0 * WP_ROW_STEP;
 const GRID_VIEW: [f32; 2] = [CONTENT_TOP - 22.0, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD];
@@ -562,6 +563,11 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+fn settings_focus_shadow(lift: f32) -> [f32; 3] {
+    let [offset, blur, strength] = FOCUS_SHADOW;
+    [offset, blur, strength * lift.clamp(0.0, 1.0)]
+}
+
 fn header_label_opacity(progress: f32) -> (f32, f32) {
     let incoming = smoothstep(0.0, 1.0, progress);
     (1.0 - incoming, incoming)
@@ -676,7 +682,7 @@ impl TileFadeWindow {
     fn settings_grid(offset: f32, rows: usize) -> Self {
         let end = rows as f32 * GRID_STEP - GRID_GAP - GRID_VIEW_H;
         let sides = scroll_sides(offset, end);
-        let top = if sides[0] { CONTENT_TOP + 5.0 } else { GRID_VIEW[0] };
+        let top = if sides[0] { GRID_TOP_FADE_CORE } else { GRID_VIEW[0] };
         Self { core: [top, GRID_VIEW[1]], depth: DEFAULT_SCROLL_FADE, sides }
     }
 
@@ -2158,7 +2164,7 @@ impl SettingsScreen {
     }
 
     fn row_plate(d: &Draw, cx: f32, cy: f32, sx: f32, sy: f32, focused: bool, alpha: f32) {
-        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, FOCUS_SHADOW) }
+        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, settings_focus_shadow(1.0)) }
             else { ([1.0, 1.0, 1.0, 0.09], 1.0, [0.0; 3]) };
         let (w, h) = (ROW_W * sx, ROW_H * sy);
         Self::control_plate(d, [cx - w / 2.0, cy - h / 2.0, w, h], [ROW_W, ROW_H], ROW_H / 2.0, fill, rim, shadow, alpha);
@@ -2786,9 +2792,9 @@ impl SettingsScreen {
         if interactive && alpha > 0.05 {
             self.pointer_hits.add(PointerTarget::Button, PressShape::Bar.focus_rect(cx, cy, w, h, f), None);
         }
-        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, FOCUS_SHADOW) }
-            else { ([1.0, 1.0, 1.0, if reordering { 0.22 } else { 0.1 }], 1.0, [0.0; 3]) };
-        Self::control_plate(d, [x, y, sw, sh], [w, h], h / 2.0, fill, rim, shadow, alpha);
+        let (fill, rim) = if focused { ([1.0; 4], 0.0) }
+            else { ([1.0, 1.0, 1.0, if reordering { 0.22 } else { 0.1 }], 1.0) };
+        Self::control_plate(d, [x, y, sw, sh], [w, h], h / 2.0, fill, rim, settings_focus_shadow(f), alpha);
         let mut write = |text: &str, opacity: f32| {
             if opacity <= 0.0 { return; }
             let width = self.measure(d, text, style);
@@ -2812,13 +2818,8 @@ impl SettingsScreen {
         let chips = wallpaper_header_segments(categories.len());
         let [chips_x, chips_y, chips_w, chips_h] = wallpaper_header_control();
         let chips_focused = self.zone == Zone::Chips;
-        if !chips.is_empty() {
-            // The normal dark focus shadow is not the extra white halo.
-            Self::control_plate(d, [chips_x + dx, chips_y, chips_w, chips_h], [chips_w, chips_h], chips_h / 2.0,
-                [1.0, 1.0, 1.0, 0.1], 1.0, if chips_focused { [14.0, 30.0, 0.30] } else { [0.0; 3] }, alpha);
-        }
-        // Selection and focus share an edge-to-edge fill for the active segment.
-        if let Some(&(cx, cw)) = chips.get(self.wp_cat) {
+        let selected = chips.get(self.wp_cat).copied();
+        if let Some((cx, cw)) = selected {
             if self.pill_x.to_value() < 0.0 {
                 self.pill_x.set(cx);
                 self.pill_w.set(cw);
@@ -2827,8 +2828,16 @@ impl SettingsScreen {
                 self.pill_x.go(cx, self.ms(160.0), &EASE_SCROLL, now);
                 self.pill_w.go(cw, self.ms(160.0), &EASE_SCROLL, now);
             }
+        }
+        let lift = if interactive { self.chip_lift.at(now) } else { f32::from(chips_focused) };
+        if !chips.is_empty() {
+            // Shadow the whole control once, not the moving selection inside it.
+            Self::control_plate(d, [chips_x + dx, chips_y, chips_w, chips_h], [chips_w, chips_h], chips_h / 2.0,
+                [1.0, 1.0, 1.0, 0.1], 1.0, settings_focus_shadow(lift), alpha);
+        }
+        // Selection and focus share an edge-to-edge fill for the active segment.
+        if selected.is_some() {
             let (px, pw) = (self.pill_x.at(now), self.pill_w.at(now));
-            let lift = if interactive { self.chip_lift.at(now) } else { f32::from(chips_focused) };
             let (sx, sy) = categories.get(self.wp_cat).and_then(|name| category_button(name)).map_or((1.0, 1.0), |button| self.button_axes(button, PressShape::Bar, d.look.row_press_depth, now));
             let (w, h) = (pw * sx, chips_h * sy);
             Self::control_plate(d, [px + dx + (pw - w) / 2.0, chips_y + (chips_h - h) / 2.0, w, h],
@@ -3659,12 +3668,23 @@ mod tests {
     }
 
     #[test]
-    fn tile_fades_clear_the_header_and_leave_focused_faces_and_titles_opaque() {
-        let hint_bottom = HEAD_BOTTOM + 22.0 * 1.2;
+    fn header_shadow_uses_the_settings_row_profile_and_fades_with_focus() {
+        assert_eq!(settings_focus_shadow(1.0), FOCUS_SHADOW);
+        assert_eq!(settings_focus_shadow(0.5), [14.0, 28.0, 0.15]);
+        assert_eq!(settings_focus_shadow(-0.1)[2], 0.0);
+        assert_eq!(settings_focus_shadow(1.1), FOCUS_SHADOW);
+    }
+
+    #[test]
+    fn wallpaper_uses_the_grid_top_cut_and_leaves_focused_artwork_opaque() {
         let window = TileFadeWindow::wallpaper(273.0, 8);
         let [outer_top, outer_bottom] = window.paint_edges();
         assert_eq!(window.sides, [true, true]);
-        assert!(outer_top >= hint_bottom + 4.0);
+        let grid_cut = TileFadeWindow::settings_grid(GRID_STEP, 8).paint_edges()[0];
+        assert!((outer_top - grid_cut).abs() < 0.001);
+        assert!(outer_top < HEAD_BOTTOM + 22.0 * 1.2 + 4.0);
+        let [_, header_y, _, header_h] = wallpaper_header_control();
+        assert!(outer_top > header_y + header_h);
         assert!(outer_top < window.core[0] && window.core[1] < outer_bottom);
         assert!(outer_bottom < DESIGN_H);
         for age in 0..=crate::anim::TILE_RELEASE_MS {

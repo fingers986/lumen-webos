@@ -1736,7 +1736,11 @@ impl App {
         if let Some(panel) = self.panel.as_mut() {
             self.redraw |= self.home.clear_pointer_tilt();
             let (changed, on_shortcuts) = if self.side.is_none() && panel.is_controls() && !panel.closing() {
-                self.home.point_shortcut_over_panel(&self.draw, dx, dy, self.touched_at)
+                if panel.allows_home_shortcuts_at(dx, dy) {
+                    self.home.point_shortcut_over_panel(&self.draw, dx, dy, self.touched_at)
+                } else {
+                    (self.home.release_shortcut_hover(&self.draw, self.touched_at), false)
+                }
             } else { (false, false) };
             self.redraw |= changed;
             self.redraw |= if on_shortcuts { panel.pointer_left(self.touched_at) }
@@ -1769,14 +1773,15 @@ impl App {
             return screen.pointer_hit(x, y).map(PointerClick::Settings);
         }
         if let Some(panel) = self.panel.as_ref() {
-            // All three Home shortcuts take precedence over the open Control Center.
-            if self.side.is_none() && panel.is_controls() && !panel.closing() {
+            if let Some(target) = panel.pointer_hit(x, y) {
+                return Some(PointerClick::Panel(target));
+            }
+            if self.side.is_none() && panel.allows_home_shortcuts_at(x, y) {
                 if let Some(target) = self.home.shortcut_pointer_at(x, y) {
                     return Some(PointerClick::PanelShortcut(target));
                 }
             }
-            return panel.pointer_hit(x, y).map(PointerClick::Panel)
-                .or_else(|| panel.backdrop_at(x, y).then_some(PointerClick::Backdrop(self.side)));
+            return panel.backdrop_at(x, y).then_some(PointerClick::Backdrop(self.side));
         }
         if let Some(lab) = self.lab.as_ref() {
             return lab.pointer_hit(x, y).map(PointerClick::Lab);

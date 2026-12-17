@@ -56,6 +56,15 @@ pub struct Text {
     pub left: f32,
     pub baseline: f32,
     pub advance: f32,
+    pub(crate) ink_y: [f32; 2],
+}
+
+fn text_ink_y(line: &crate::text::Line) -> [f32; 2] {
+    let rows = line.rgba.chunks_exact((line.w.max(1) as usize) * 4);
+    let visible = |row: &[u8]| row.chunks_exact(4).any(|px| px[3] >= 32);
+    if let (Some(top), Some(bottom)) = (rows.clone().position(visible), rows.rev().position(visible)) {
+        [top as f32 - line.baseline as f32, (line.h - bottom as i32 - line.baseline) as f32]
+    } else { [0.0; 2] }
 }
 
 impl Text {
@@ -209,7 +218,7 @@ pub struct Draw {
     grid_control_glass: bool,
     pub veil_backdrop: Tex,
     pub(crate) veil_fade: Option<(Tex, f32)>,
-    measures: HashMap<String, (f32, f32, f32)>,
+    measures: HashMap<String, (f32, f32, f32, [f32; 2])>,
     fits: HashMap<String, String>,
 }
 
@@ -344,18 +353,18 @@ impl Draw {
             return None;
         }
         let key = format!("text:{}:{}:{}:{}:{:?}:{}", style.px, style.weight, style.spacing_em, style.feature, style.ink, text);
-        if let (Some(picture), Some(&(left, baseline, advance))) = (self.pictures.find(&key), self.measures.get(&key)) {
-            return Some(Text { picture, left, baseline, advance });
+        if let (Some(picture), Some(&(left, baseline, advance, ink_y))) = (self.pictures.find(&key), self.measures.get(&key)) {
+            return Some(Text { picture, left, baseline, advance, ink_y });
         }
         let line = self.fonts.line(text, style.px, style.weight, style.spacing_em * style.px as f32, style.feature)?;
         let shadowed = inked(&line, style.ink, style.shadows);
         let picture = self.keep_line(&key, &shadowed);
-        let made = (shadowed.left as f32, shadowed.baseline as f32, shadowed.advance as f32);
+        let made = (shadowed.left as f32, shadowed.baseline as f32, shadowed.advance as f32, text_ink_y(&line));
         if self.measures.len() > 2000 {
             self.measures.clear();
         }
         self.measures.insert(key, made);
-        Some(Text { picture, left: made.0, baseline: made.1, advance: made.2 })
+        Some(Text { picture, left: made.0, baseline: made.1, advance: made.2, ink_y: made.3 })
     }
 
     pub fn text_fit(&mut self, text: &str, style: &Style, max_w: f32) -> Option<Text> {
@@ -1020,4 +1029,16 @@ mod scroll_fade_tests {
         assert_eq!(outer, (0.0, 0.0, 100.0, 1080.0));
         assert_eq!(fade, [-13.0, 1089.0, 21.0, 21.0]);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn optical_ink_bounds_ignore_the_transparent_texture_margin() {
+    let mut rgba = vec![0; 3 * 8 * 4];
+    rgba[(2 * 3 + 1) * 4 + 3] = 220;
+    rgba[(5 * 3 + 1) * 4 + 3] = 127;
+    rgba[(7 * 3 + 1) * 4 + 3] = 1;
+    let line = crate::text::Line { rgba, w: 3, h: 8, left: 0, baseline: 5, advance: 3 };
+    assert_eq!(text_ink_y(&line), [-3.0, 1.0]);
 }
