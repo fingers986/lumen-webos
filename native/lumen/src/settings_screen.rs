@@ -1,6 +1,6 @@
 use crate::anim::{tile_reorder_angle, Anim, ButtonPress, Spring, TileTap, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
-use crate::draw::{decoded, Decoded, Draw, Plate, Style};
+use crate::draw::{scroll_sides, DEFAULT_SCROLL_FADE, decoded, Decoded, Draw, Plate, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{Key, KeySource};
@@ -1494,7 +1494,12 @@ impl SettingsScreen {
         self.reordering = next;
         self.held = None;
         let (target, _) = self.grid_list(tab);
-        self.grid_index = focused.and_then(|k| target.iter().position(|i| i.key == k)).unwrap_or(0);
+        if next {
+            self.grid_index = 0;
+            self.grid_scroll.set(0.0);
+        } else {
+            self.grid_index = focused.and_then(|k| target.iter().position(|i| i.key == k)).unwrap_or(0);
+        }
         if next && target.is_empty() {
             self.zone = Zone::Button;
         }
@@ -2291,9 +2296,10 @@ impl SettingsScreen {
     fn draw_rows(&mut self, d: &mut Draw, list: &ListPage, focus: usize, offset: f32, (dx, alpha): (f32, f32), frozen_lift: Option<f32>, now: u32) {
         let n = list.rows.len();
         let first = ((offset / ROW_STEP).floor() as usize).saturating_sub(1);
-        let last = (((offset + VIEW_H) / ROW_STEP).ceil() as usize + 1).min(n);
+        let last = (((offset + VIEW_H + DEFAULT_SCROLL_FADE) / ROW_STEP).ceil() as usize + 1).min(n);
         let view_bottom = VIEW_TOP + VIEW_H;
-        d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H), n > LIST_ROWS_IN_VIEW);
+        d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H),
+            scroll_sides(offset, n.saturating_sub(LIST_ROWS_IN_VIEW) as f32 * ROW_STEP));
         let ticks = list.rows.iter().any(|r| r.ticked.is_some());
         let order: Vec<usize> = (first..last).filter(|i| *i != focus).chain((first..last).filter(|i| *i == focus)).collect();
         for i in order {
@@ -2599,8 +2605,11 @@ impl SettingsScreen {
         let view_top = CONTENT_TOP - LIFT_ROOM;
         let view_bottom = CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD;
         let rows = items.len().div_ceil(GRID_COLUMNS);
-        let scrolls = rows as f32 * GRID_STEP - GRID_GAP > GRID_VIEW_H;
-        d.clip_scroll((0.0, view_top, DESIGN_W, view_bottom - view_top), scrolls);
+        let end = rows as f32 * GRID_STEP - GRID_GAP - GRID_VIEW_H;
+        let sides = scroll_sides(offset, end);
+        // Reserve the hint line above the paint gutter without moving the tiles.
+        let paint_top = if sides[0] { CONTENT_TOP + 5.0 } else { view_top };
+        d.clip_scroll((0.0, paint_top, DESIGN_W, view_bottom - paint_top), sides);
         let lifted = if interactive { self.held.as_ref().map(|h| h.index) } else { None };
         let order: Vec<usize> = (0..items.len()).filter(|i| Some(*i) != focused && Some(*i) != lifted).chain(focused).chain(lifted.filter(|l| Some(*l) != focused)).collect();
         for i in order {
@@ -2610,7 +2619,7 @@ impl SettingsScreen {
                 let (x, y) = grid_cell_origin(i); (x, y - offset)
             };
             let x = x + dx;
-            if y + TILE_H + 80.0 < view_top || y - 80.0 > view_bottom {
+            if y + TILE_H + 80.0 < view_top || y - 80.0 > view_bottom + DEFAULT_SCROLL_FADE {
                 continue;
             }
             let checked = !grid.reorder && shown.iter().any(|s| s.key == item.key);
@@ -2621,6 +2630,12 @@ impl SettingsScreen {
             let scale = if interactive { self.tile_press_scale(TilePressTarget::Grid(grid.tab, tile_key(&item.key)), now) } else { 1.0 };
             let turn = if interactive { self.grid_tile_turn(&item.key, now) } else { 0.0 };
             let (bx, by, w, h) = grid_tile_box(x, y, f, scale);
+            let content_bottom = if f > 0.0 {
+                (y + TILE_H + 22.0 + 18.0 * 2.4).max(by + h)
+            } else { by + h };
+            if by >= view_bottom || content_bottom <= paint_top {
+                continue;
+            }
             if interactive && alpha > 0.05 {
                 let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
                 self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
@@ -2735,22 +2750,25 @@ impl SettingsScreen {
         let offset = view.offset;
         let focused = view.focused;
         let rows = list.len().div_ceil(WP_COLUMNS);
-        let scrolls = rows.saturating_sub(1) as f32 * WP_ROW_STEP + WP_ROW_END > WP_VIEW_H;
+        let end = rows.saturating_sub(1) as f32 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H;
+        let sides = scroll_sides(offset, end);
         let visible = wallpaper_visible_indices(offset, list.len());
         let edges = [top - TILE_VIEW_TOP_ROOM, top + WP_VIEW_H];
-        d.clip_scroll((0.0, edges[0], DESIGN_W, edges[1] - edges[0]), scrolls);
+        d.clip_scroll((0.0, edges[0], DESIGN_W, edges[1] - edges[0]), sides);
         let order: Vec<usize> = visible.clone().filter(|i| Some(*i) != focused).chain(focused.filter(|f| visible.contains(f))).collect();
         for i in order {
             let entry = &list[i];
             let x = wallpaper_cell_x(i) + dx;
             let y = top + (i / WP_COLUMNS) as f32 * WP_ROW_STEP - offset;
-            if y + WP_ROW_STEP < edges[0] || y - 28.0 > edges[1] {
-                continue;
-            }
             let f = if interactive { self.lift_of(i, now) } else { f32::from(focused == Some(i)) };
             let press = if interactive { self.tile_press_scale(TilePressTarget::Wallpaper(tile_key(&entry.key)), now) } else { 1.0 };
             let scale = (1.0 + 0.1 * f) * press;
             let (tx, ty, w, h) = wallpaper_tile_box(x, y, f, press);
+            // A shoulder feathers a visible card's continuation, not a
+            // fourth preview whose entire card and title are off-screen.
+            if ty >= edges[1] || (y + WP_ROW_END).max(ty + h) <= edges[0] {
+                continue;
+            }
             if interactive && alpha > 0.05 {
                 let (hit_x, hit_y, hit_w, hit_h) = wallpaper_tile_box(x, y, f, 1.0);
                 self.pointer_hits.add(PointerTarget::Wallpaper(i), [hit_x, hit_y, hit_w, hit_h], Some([top - 20.0, top + WP_VIEW_H]));
@@ -3047,6 +3065,22 @@ mod tests {
             screen.set_mode(tab, true, 1250);
             assert!(screen.grid_transition.is_none());
             assert!(screen.reordering);
+        });
+    }
+
+    #[test]
+    fn entering_reorder_keeps_the_old_view_for_transition_but_opens_the_new_grid_at_top() {
+        with_all_settings_tile_grids(|tab, screen| {
+            screen.grid_index = 1;
+            screen.grid_scroll.scroll_to(4.0 * GRID_STEP, 240.0, 5);
+            let prior = screen.grid_scroll.at(150);
+            assert!(prior > 0.0);
+            screen.set_mode(tab, true, 150);
+            assert_eq!(screen.grid_transition.as_ref().unwrap().old.offset, prior);
+            assert_eq!(screen.grid_index, 0);
+            assert_eq!(screen.grid_scroll.at(150), 0.0);
+            assert_eq!(screen.grid_scroll.at(800), 0.0);
+            assert_eq!(screen.grid_scroll.to_value(), 0.0);
         });
     }
 

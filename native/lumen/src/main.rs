@@ -304,14 +304,6 @@ fn home_idle_left(since: &mut Option<u32>, eligible: bool, now: u32) -> Option<u
     Some(HOME_DOCK_IDLE_MS.saturating_sub(now.wrapping_sub(*since.get_or_insert(now))))
 }
 
-fn shortcut_input_id<'a>(configured: &'a [String], known: Option<&[inputs::Input]>) -> Option<&'a str> {
-    let [id] = configured else { return None };
-    if id.is_empty() || !known.is_none_or(|inputs| inputs.iter().any(|input| input.app_id == *id)) {
-        return None;
-    }
-    Some(id.as_str())
-}
-
 fn append_installed_apps(before: &[apps::App], after: &[apps::App], settings: &Settings) -> Option<Vec<String>> {
     // No previous roster on a first run: let Home choose its normal initial order.
     if before.is_empty() {
@@ -375,6 +367,7 @@ pub struct App {
     pending_home_button: Option<(home::HomePointerTarget, u32, KeySource)>,
     notification_probe_at: Option<u32>,
     notification_probe_active: bool,
+    opening_notifications: bool,
     pending_panel_button: Option<(control_center::HandoffTarget, u32)>,
     pending_lab_open: Option<u32>,
     pointer_entry_pending: bool,
@@ -863,13 +856,6 @@ impl App {
             Action::Guide => self.open_guide(self.settings.guide_full),
             Action::Channel(id) => self.watch(id),
             Action::Top("controls") => self.open_panel(control_center::Kind::Controls),
-            Action::Top("inputs") => {
-                if let Some(id) = shortcut_input_id(&self.settings.source_ids, inputs::last_read().as_deref()) {
-                    self.open(id.to_string());
-                } else {
-                    self.open_panel(control_center::Kind::Inputs(self.settings.source_ids.clone()));
-                }
-            }
             Action::Top("settings") => self.open_settings(),
             Action::Top("notifications") => self.open_lg_notifications(),
             Action::Top(which) => {
@@ -912,13 +898,18 @@ impl App {
 
     fn open_lg_notifications(&mut self) {
         const LG_NOTIFICATIONS: &str = "com.webos.app.notificationcenter";
+        if self.opening_notifications { return; }
+        self.opening_notifications = true;
+        self.redraw = true;
         bus::call(LAUNCH, json!({"id": LG_NOTIFICATIONS}), 5000, |reply| {
-            if !reply.is_ok_and(|response| response["returnValue"].as_bool() == Some(true)) {
-                post(|app| {
+            let opened = reply.is_ok_and(|response| response["returnValue"].as_bool() == Some(true));
+            post(move |app| {
+                app.opening_notifications = false;
+                if !opened {
                     app.home.toast("Could not open LG Notifications", true, ticks());
-                    app.redraw = true;
-                });
-            }
+                }
+                app.redraw = true;
+            });
         });
     }
 
@@ -951,8 +942,7 @@ impl App {
             ClockFormat::FollowTv => "auto",
         };
         let now = ticks();
-        let pill = if kind == control_center::Kind::Controls { home::CONTROLS_BUTTON } else { home::INPUTS_BUTTON };
-        let origin_x = home::pill_left(pill) + home::PILL / 2.0;
+        let origin_x = home::pill_left(home::CONTROLS_BUTTON) + home::PILL / 2.0;
         let mut panel = control_center::ControlCenter::new(kind, clock, &self.draw.look, 0.0, origin_x, now);
         panel.set_reduce_button_motion(self.settings.reduce_motion);
         self.panel = Some(panel);
@@ -1239,6 +1229,9 @@ impl App {
             self.panel = None;
             self.redraw = true;
             self.open(app_id);
+            if self.side.is_some() {
+                self.close_side();
+            }
         } else {
             self.panel_key(Key::Ok);
         }
@@ -1250,6 +1243,7 @@ impl App {
         self.redraw = true;
         match panel.key(&self.draw, key, ticks()) {
             control_center::Outcome::Stay => {}
+            control_center::Outcome::ShowInputs => panel.show_input_submenu(self.settings.source_ids.clone()),
             control_center::Outcome::Close => panel.close(ticks(), &self.draw.look),
             control_center::Outcome::CloseDown => {
                 panel.close(ticks(), &self.draw.look);
@@ -2188,6 +2182,7 @@ impl App {
                     self.redraw |= self.home.clear_pointer_tilt();
                 }
                 if let Some(panel) = self.panel.as_mut() {
+                    self.redraw |= self.home.release_shortcut_hover(&self.draw, ticks());
                     self.redraw |= panel.pointer_left(ticks());
                 }
                 if let Some(saver) = self.saver.as_mut() {
@@ -2354,7 +2349,10 @@ impl App {
 
     fn draw_home(&mut self, now: u32) -> bool {
         self.lab_tick(now);
-        self.home.panel_open = self.panel.as_ref().is_some_and(|p| !p.closing());
+        self.home.active_shortcut = self.panel.as_ref().filter(|p| !p.closing() && p.is_controls())
+            .map(|_| home::CONTROLS_BUTTON)
+            .or_else(|| self.screen.is_some().then_some(home::SETTINGS_BUTTON))
+            .or_else(|| self.opening_notifications.then_some(home::NOTIFICATIONS_BUTTON));
         let plain_home = self.panel.is_none() && self.curtain.is_none() && self.lab.is_none();
         let printed_notice = self.home.draw(&mut self.draw, now, plain_home);
         let liquid = self.draw.liquid;
@@ -2748,6 +2746,7 @@ fn run() -> i32 {
         pending_home_button: None,
         notification_probe_at: None,
         notification_probe_active: false,
+        opening_notifications: false,
         pending_panel_button: None,
         pending_lab_open: None,
         pointer_entry_pending: false,
@@ -3054,19 +3053,6 @@ mod tests {
         strip_from_folders(saved.as_object_mut().unwrap(), "x");
         assert_eq!(saved["folders"], json!([]));
         assert_eq!(saved["appIds"], json!(["a","b","c"]));
-    }
-
-    #[test]
-    fn input_shortcut_opens_only_an_explicit_single_available_source() {
-        let hdmi = "com.webos.app.hdmi1".to_string();
-        let other = "com.webos.app.hdmi2".to_string();
-        let available = [inputs::Input { app_id: hdmi.clone(), label: "HDMI 1".into(), icon: "hdmi.png".into() }];
-        let selected = [hdmi.clone()];
-        assert_eq!(shortcut_input_id(&selected, None), Some(hdmi.as_str()));
-        assert_eq!(shortcut_input_id(&selected, Some(&available)), Some(hdmi.as_str()));
-        assert_eq!(shortcut_input_id(&[other.clone()], Some(&available)), None);
-        assert_eq!(shortcut_input_id(&[], Some(&available)), None);
-        assert_eq!(shortcut_input_id(&[hdmi, other], Some(&available)), None);
     }
 
     #[test]

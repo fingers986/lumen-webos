@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 
 
-const DEFAULT_SCROLL_FADE: f32 = 40.0;
+pub(crate) const DEFAULT_SCROLL_FADE: f32 = 40.0;
 
 const GLASS_SHADOW_SIDE: f32 = 19.0;
 const GLASS_SHADOW_ABOVE: f32 = 11.0;
@@ -172,11 +172,20 @@ fn notice_capture_rect(shapes: &[Shape], bend: f32, magnify: f32, merge: f32) ->
     (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
-fn scroll_fade_edges((_, y, _, h): (f32, f32, f32, f32), depth: f32) -> [f32; 4] {
-    // A popup can be briefly compressed during a transition. The two edges
-    // only narrow if they would otherwise overlap in that tiny rectangle.
-    let width = depth.max(0.0).min(h.max(0.0) * 0.5);
-    [y, y + h, width, width]
+/// A stationary viewport still fades the sides with remaining scroll room.
+pub(crate) fn scroll_sides(offset: f32, end: f32) -> [bool; 2] {
+    const EPS: f32 = 0.001;
+    [end > EPS && offset > EPS, end > EPS && offset < end - EPS]
+}
+
+fn scroll_fade_edges((x, y, w, h): (f32, f32, f32, f32), depth: f32, [above, below]: [bool; 2])
+    -> ((f32, f32, f32, f32), [f32; 4])
+{
+    let (upper, lower) = (if above { depth } else { 0.0 }, if below { depth } else { 0.0 });
+    let (top, bottom) = (y - upper, y + h + lower);
+    // The framebuffer may end inside the fade; do not move the gradient inward.
+    let (clip_top, clip_bottom) = (top.max(0.0), bottom.min(DESIGN_H));
+    ((x, clip_top, w, (clip_bottom - clip_top).max(0.0)), [top, bottom, upper, lower])
 }
 
 pub struct Draw {
@@ -373,19 +382,18 @@ impl Draw {
         self.gfx.scissor(x, y, w, h);
     }
 
-    /// Keep the original scissor rectangle. Feather toward the inside
-    /// on both edges of an overflowing list, independent of scroll position.
-    pub(crate) fn clip_scroll(&self, area: (f32, f32, f32, f32), scrolls: bool) {
-        if scrolls {
-            self.clip_scroll_faded(area, DEFAULT_SCROLL_FADE);
-        } else {
-            self.clip(Some(area));
-        }
+    /// Keep the viewport fully opaque. Only paint the portions outside it
+    /// into the fade shoulders; the caller's input bounds stay unchanged.
+    pub(crate) fn clip_scroll(&self, area: (f32, f32, f32, f32), sides: [bool; 2]) {
+        self.clip_scroll_faded(area, DEFAULT_SCROLL_FADE, sides);
     }
 
-    pub(crate) fn clip_scroll_faded(&self, area: (f32, f32, f32, f32), depth: f32) {
-        self.clip(Some(area));
-        self.gfx.set_vertical_fade(scroll_fade_edges(area, depth));
+    pub(crate) fn clip_scroll_faded(&self, area: (f32, f32, f32, f32), depth: f32, sides: [bool; 2]) {
+        let (outer, fade) = scroll_fade_edges(area, depth, sides);
+        self.clip(Some(outer));
+        if sides != [false; 2] {
+            self.gfx.set_vertical_fade(fade);
+        }
     }
 
     fn screen_pixel(&self) -> [f32; 2] {
@@ -955,19 +963,37 @@ mod panel_blur_tests {
 
 #[cfg(test)]
 mod scroll_fade_tests {
-    use super::{scroll_fade_edges, DEFAULT_SCROLL_FADE};
+    use super::{scroll_fade_edges, scroll_sides, DEFAULT_SCROLL_FADE};
+    const CORE: (f32, f32, f32, f32) = (10.0, 170.0, 820.0, 720.0);
 
     #[test]
-    fn old_scroll_fade_width_stays_inside_original_edges() {
-        let fade = scroll_fade_edges((10.0, 170.0, 820.0, 720.0), DEFAULT_SCROLL_FADE);
-        assert_eq!(fade, [170.0, 890.0, 40.0, 40.0]);
-        assert_eq!(fade[0] + fade[2], 210.0);
-        assert_eq!(fade[1] - fade[3], 850.0);
+    fn full_width_shoulders_preserve_every_pixel_in_the_viewport() {
+        let (outer, fade) = scroll_fade_edges(CORE, DEFAULT_SCROLL_FADE, [true; 2]);
+        assert_eq!(outer, (10.0, 130.0, 820.0, 800.0));
+        assert_eq!(fade, [130.0, 930.0, 40.0, 40.0]);
+        assert_eq!(fade[0] + fade[2], CORE.1);
+        assert_eq!(fade[1] - fade[3], CORE.1 + CORE.3);
     }
 
     #[test]
-    fn popup_fade_respects_its_own_scale_and_does_not_overlap_in_short_clips() {
-        assert_eq!(scroll_fade_edges((0.0, 8.0, 100.0, 1060.0), 14.0 * 1.5), [8.0, 1068.0, 21.0, 21.0]);
-        assert_eq!(scroll_fade_edges((0.0, 8.0, 100.0, 20.0), DEFAULT_SCROLL_FADE), [8.0, 28.0, 10.0, 10.0]);
+    fn stopped_scroll_retains_only_the_sides_with_more_rows() {
+        for (pos, end, expected) in [(0.0, 11.0, [false, true]),
+            (3.0, 11.0, [true, true]), (11.0, 11.0, [true, false]),
+            (0.0, 0.0, [false, false]), (10.9995, 11.0, [true, false])]
+        {
+            let (outer, fade) = scroll_fade_edges(CORE, 40.0, scroll_sides(pos, end));
+            assert_eq!([fade[2] > 0.0, fade[3] > 0.0], expected);
+            assert_eq!(fade[0] + fade[2], CORE.1);
+            assert_eq!(fade[1] - fade[3], CORE.1 + CORE.3);
+            assert_eq!(outer.1, if expected[0] { 130.0 } else { 170.0 });
+            assert_eq!(outer.1 + outer.3, if expected[1] { 930.0 } else { 890.0 });
+        }
+    }
+
+    #[test]
+    fn scaled_popup_keeps_its_width_and_screen_edge_never_moves_fade_inward() {
+        let (outer, fade) = scroll_fade_edges((0.0, 8.0, 100.0, 1060.0), 14.0 * 1.5, [true; 2]);
+        assert_eq!(outer, (0.0, 0.0, 100.0, 1080.0));
+        assert_eq!(fade, [-13.0, 1089.0, 21.0, 21.0]);
     }
 }

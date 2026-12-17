@@ -2,7 +2,7 @@ use crate::liquid::{focus_row, FocusSet, PressShape};
 use crate::anim::{Anim, ButtonPress, Spring, EASE_OUT, EASE_SCROLL};
 use crate::card::{Card, GRID_CARD, GUIDE_CARD};
 use crate::clock::clock_text;
-use crate::draw::{Draw, Plate, Style};
+use crate::draw::{scroll_sides, Draw, Plate, Style};
 use crate::ffi::*;
 use crate::gfx::{DESIGN_H, DESIGN_W};
 use crate::home::Key;
@@ -786,10 +786,10 @@ impl Guide {
                 }
                 let cols = style(22, "500", 0.0, WHITE);
                 if let Some(text) = d.text(&format!("Now · {}", clock(t)), &cols) {
-                    text.draw(d, EDGE + 330.0, 181.0, 0.75);
+                    text.draw(d, EDGE + 330.0, 149.0, 0.75);
                 }
                 if let Some(text) = d.text("Next", &cols) {
-                    text.draw(d, EDGE + 1160.0, 181.0, 0.75);
+                    text.draw(d, EDGE + 1160.0, 149.0, 0.75);
                 }
                 self.draw_rows(d, now, live, t, &clock);
             }
@@ -841,10 +841,12 @@ impl Guide {
         let (in_view, _) = self.list_window();
         let top = self.scroll.at(now);
         let rows = rows_in_view(top, in_view, live.channels.len());
-        d.clip_scroll((view_x, view_y, view_w, view_h), live.channels.len() > in_view);
+        d.clip_scroll((view_x, view_y, view_w, view_h),
+            scroll_sides(top, live.channels.len().saturating_sub(in_view) as f32));
         let order: Vec<usize> = rows.clone().filter(|&i| i != self.at).chain(rows.filter(|&i| i == self.at)).collect();
         for i in order {
             let y = view_y + 12.0 + (i as f32 - top) * ROW_STEP;
+            if y >= view_y + view_h || y + ROW_H <= view_y { continue; }
             let [x, y, w, h] = self.draw_row(d, now, live, t, clock, i, (row_x, y, row_w));
             let l = x.max(view_x);
             let r = (x + w).min(view_x + view_w);
@@ -1032,7 +1034,7 @@ impl Guide {
         }
         for k in 0..4u64 {
             if let Some(text) = d.text(&clock(win + k * HALF_HOUR), &white(22, "500")) {
-                text.draw(d, FG_LINE + k as f32 * GRID_W / 4.0, 431.0, 0.75);
+                text.draw(d, FG_LINE + k as f32 * GRID_W / 4.0, 405.0, 0.75);
             }
         }
         if live.channels.is_empty() {
@@ -1045,10 +1047,11 @@ impl Guide {
         let top = self.scroll.at(now);
         let clip_y = Some([FG_TOP, FG_TOP + 570.0]);
         let full_view = (EDGE - 30.0, FG_TOP, DESIGN_W - 2.0 * EDGE + 60.0, 570.0);
-        d.clip_scroll(full_view, live.channels.len() > FG_IN_VIEW);
+        d.clip_scroll(full_view, scroll_sides(top, live.channels.len().saturating_sub(FG_IN_VIEW) as f32));
         for i in rows_in_view(top, FG_IN_VIEW, live.channels.len()) {
             let c = &live.channels[i];
             let y = FG_TOP + 10.0 + (i as f32 - top) * FG_STEP;
+            if y >= FG_TOP + full_view.3 || y + FG_ROW_H <= FG_TOP { continue; }
             let is_at = i == self.at;
             let p = self.button_press.sample_for(PressTarget::Channel(channel_key(&c.id)), now) * d.look.row_press_depth;
             let (sx, sy) = PressShape::Bar.axes(p);

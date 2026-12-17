@@ -353,7 +353,7 @@ pub fn read_sound_output() {
 
 impl Controls {
     pub fn ready(&self, show_sleep: bool) -> bool {
-        self.picture.is_some() && self.backlight.is_some() && self.eye_comfort.is_some()
+        self.picture.is_some() && self.backlight.is_some()
             && self.sound_output.is_some()
             && (!show_sleep || self.sleep.is_some())
     }

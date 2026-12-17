@@ -3,7 +3,7 @@ use crate::liquid::{focus_row, Bead, PressShape};
 use crate::look::Look;
 use crate::draw::{decoded, Draw, Glass, GlassScene, Shape, Style};
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
-use crate::home::{pill_left, Key, CONTROLS_BUTTON, INPUTS_BUTTON};
+use crate::home::{pill_left, Key, CONTROLS_BUTTON, INPUTS as INPUT_GLYPH};
 use crate::inputs::{self, Input};
 use crate::root::{self, PictureChoices, PictureSignal, SoundOutputChoices, PICTURE_MODES};
 use crate::text::Shadow;
@@ -23,6 +23,7 @@ pub enum Outcome {
     Stay,
     Close,
     CloseDown,
+    ShowInputs,
     Open(String),
     Action(&'static str),
     Setting(&'static str, Value),
@@ -39,7 +40,7 @@ enum Cell {
     ScreenOff,
     Settings,
     Backlight,
-    Eye,
+    Input,
     Restart,
 }
 
@@ -50,11 +51,11 @@ const GRID: Grid = &[
     &[(Cell::Sound, 2), (Cell::Picture, 2)],
     &[(Cell::Clock, 2), (Cell::Sleep, 2)],
     SMALL_ROW,
-    &[(Cell::Backlight, 3), (Cell::Eye, 1)],
+    &[(Cell::Backlight, 3), (Cell::Input, 1)],
 ];
 const QUICK_GRID: Grid = &[
     &[(Cell::Sound, 2), (Cell::Picture, 2)],
-    &[(Cell::Backlight, 3), (Cell::Eye, 1)],
+    &[(Cell::Backlight, 3), (Cell::Input, 1)],
     SMALL_ROW,
 ];
 const COLUMNS: usize = 4;
@@ -113,7 +114,7 @@ const IMAGE: &str = "M3.5 5h17v14h-17zM3.5 15.5l5-5 4 4 3-3 5 5M15.5 9.3a.8.8 0 
 const POWER: &str = "M12 3.5v8M7 6.5a7.5 7.5 0 1 0 10 0";
 const RESTART: &str = "M19 12a7 7 0 1 1-2.2-5.1M19 4.5V8h-3.5";
 const SUN: &str = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4";
-const EYE: &str = "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z";
+const INPUT_GLYPH_SIZE: i32 = 54;
 const STAND_IN_ICON: &str = "hdmigeneric.png";
 
 static BACKLIGHT_WAITING: Mutex<Option<(u64, i32, tvcontrols::PictureEdit)>> = Mutex::new(None);
@@ -198,7 +199,7 @@ fn cell_label(cell: Cell) -> &'static str {
         Cell::ScreenOff => "Screen off",
         Cell::Settings => "Quick Settings",
         Cell::Backlight => "Backlight",
-        Cell::Eye => "Eye Comfort",
+        Cell::Input => "Inputs",
         Cell::Restart => "Restart",
     }
 }
@@ -209,7 +210,7 @@ fn circle_glyph(cell: Cell) -> &'static str {
         Cell::Art => IMAGE,
         Cell::ScreenOff => POWER,
         Cell::Restart => RESTART,
-        _ => EYE,
+        _ => INPUT_GLYPH,
     }
 }
 
@@ -363,6 +364,7 @@ pub(crate) enum HandoffTarget {
     QuickSettings,
     ScreenOff,
     Restart,
+    ShowInputs,
     Input { index: usize, app_id: String },
 }
 
@@ -469,6 +471,7 @@ pub struct ControlCenter {
     look: Look,
     bottom_down: Option<u32>,
     inputs: Arc<Mutex<Option<Vec<Input>>>>,
+    input_submenu: bool,
     input_index: usize,
     input_beads: Vec<Bead>,
     drawn_at_rest: bool,
@@ -510,15 +513,7 @@ impl ControlCenter {
             Kind::Inputs(ids) => {
                 let (ids, shown) = (ids.clone(), panel.inputs.clone());
                 panel.pour(wait, now);
-                inputs::read(move |read| match read {
-                    Ok(all) => {
-                        if let Ok(mut shown) = shown.lock() {
-                            *shown = Some(inputs::chosen(&all, &ids));
-                        }
-                        crate::wake();
-                    }
-                    Err(_) => toast_later("Could not read the inputs"),
-                });
+                Self::read_inputs(ids, shown);
             }
         }
         panel
@@ -532,7 +527,6 @@ impl ControlCenter {
             Kind::Inputs(ids) => inputs::last_read().map(|all| inputs::chosen(&all, ids)),
             Kind::Controls => None,
         };
-        let button = if kind == Kind::Controls { CONTROLS_BUTTON } else { INPUTS_BUTTON };
         ControlCenter {
             focus_caption: CaptionFade::new(),
             quick_backdrop: None,
@@ -556,7 +550,7 @@ impl ControlCenter {
             beads,
             reduce_button_motion: false,
             physical_press: Default::default(),
-            origin: (pill_left(button) + BUTTON / 2.0, crate::home::CC_LANDING_Y),
+            origin: (pill_left(CONTROLS_BUTTON) + BUTTON / 2.0, crate::home::CC_LANDING_Y),
             open_x: Spring::still(1.0),
             open_y: Spring::still(1.0),
             shown: Spring::still(1.0),
@@ -565,12 +559,52 @@ impl ControlCenter {
             look: look.clone(),
             bottom_down: None,
             inputs: Arc::new(Mutex::new(shown)),
+            input_submenu: false,
             input_index: 0,
             input_beads: Vec::new(),
             drawn_at_rest: false,
             closing: false,
             close_label_ink: None,
         }
+    }
+
+    fn read_inputs(ids: Vec<String>, shown: Arc<Mutex<Option<Vec<Input>>>>) {
+        inputs::read(move |read| {
+            match read {
+                Ok(all) => {
+                    if let Ok(mut current) = shown.lock() {
+                        *current = Some(inputs::chosen(&all, &ids));
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut current) = shown.lock() {
+                        current.get_or_insert_with(Vec::new);
+                    }
+                    toast_later("Could not read the inputs");
+                }
+            }
+            crate::wake();
+        });
+    }
+
+    fn showing_inputs(&self) -> bool {
+        self.input_submenu || matches!(self.kind, Kind::Inputs(_))
+    }
+
+    pub(crate) fn show_input_submenu(&mut self, ids: Vec<String>) {
+        self.input_submenu = true;
+        self.input_index = 0;
+        self.input_beads.clear();
+        self.bottom_down = None;
+        self.pointer_outside = false;
+        self.pointer_seen = false;
+        self.pointer_hits.clear();
+        self.physical_press.clear();
+        self.focus_caption = CaptionFade::new();
+        self.drawn_at_rest = false;
+        let shown = inputs::last_read().map(|all| inputs::chosen(&all, &ids));
+        self.inputs = Arc::new(Mutex::new(shown));
+        Self::read_inputs(ids, self.inputs.clone());
     }
 
     pub fn quick(look: &Look, now: u32) -> ControlCenter {
@@ -622,11 +656,7 @@ impl ControlCenter {
     }
 
     pub(crate) fn dismisses_from(&self, shortcut: Option<&str>) -> bool {
-        let opening_button = match &self.kind {
-            Kind::Controls => "controls",
-            Kind::Inputs(_) => "inputs",
-        };
-        !self.closing && shortcut == Some(opening_button)
+        !self.closing && self.is_controls() && shortcut == Some("controls")
     }
 
     pub(crate) fn sound_output_wait_ms(&mut self, now: u32) -> Option<u32> {
@@ -655,7 +685,6 @@ impl ControlCenter {
             Cell::Picture => values.picture.is_some(),
             Cell::Sound => values.sound_output.is_some(),
             Cell::Backlight => values.backlight.is_some(),
-            Cell::Eye => values.eye_comfort.is_some(),
             Cell::Sleep => values.sleep.is_some(),
             _ => true, // Clock is local; the remaining buttons are actions.
         }
@@ -748,19 +777,20 @@ impl ControlCenter {
             self.lift_focused(before, now);
             return Outcome::Stay;
         }
-        let outcome = match self.kind {
-            Kind::Controls => self.controls_key(key, now, &tvcontrols::values()),
-            Kind::Inputs(_) => self.inputs_key(key, now),
+        let outcome = if self.showing_inputs() {
+            self.inputs_key(key, now)
+        } else {
+            self.controls_key(key, now, &tvcontrols::values())
         };
         self.lift_focused(before, now);
         outcome
     }
 
     fn focused_bead(&self) -> (u8, usize) {
-        match (&self.kind, &self.menu) {
-            (Kind::Inputs(_), _) => (2, self.input_index),
-            (_, Some(menu)) => (1, menu.index),
-            _ => (0, cell_index(self.grid, cell_at(self.grid, self.row, self.x).0)),
+        if self.showing_inputs() { return (2, self.input_index); }
+        match &self.menu {
+            Some(menu) => (1, menu.index),
+            None => (0, cell_index(self.grid, cell_at(self.grid, self.row, self.x).0)),
         }
     }
 
@@ -772,19 +802,18 @@ impl ControlCenter {
         {
             return None;
         }
-        match self.kind {
-            Kind::Controls => match cell_at(self.grid, self.row, self.x).0 {
-                Cell::Art => Some(HandoffTarget::Screensaver),
-                Cell::Settings => Some(HandoffTarget::QuickSettings),
-                Cell::ScreenOff => Some(HandoffTarget::ScreenOff),
-                Cell::Restart if self.restart_asked => Some(HandoffTarget::Restart),
-                _ => None,
-            },
-            Kind::Inputs(_) => {
-                let inputs = self.inputs.lock().ok()?;
-                let input = inputs.as_ref()?.get(self.input_index)?;
-                Some(HandoffTarget::Input { index: self.input_index, app_id: input.app_id.clone() })
-            }
+        if self.showing_inputs() {
+            let inputs = self.inputs.lock().ok()?;
+            let input = inputs.as_ref()?.get(self.input_index)?;
+            return Some(HandoffTarget::Input { index: self.input_index, app_id: input.app_id.clone() });
+        }
+        match cell_at(self.grid, self.row, self.x).0 {
+            Cell::Art => Some(HandoffTarget::Screensaver),
+            Cell::Settings => Some(HandoffTarget::QuickSettings),
+            Cell::ScreenOff => Some(HandoffTarget::ScreenOff),
+            Cell::Restart if self.restart_asked => Some(HandoffTarget::Restart),
+            Cell::Input => Some(HandoffTarget::ShowInputs),
+            _ => None,
         }
     }
 
@@ -814,6 +843,7 @@ impl ControlCenter {
             HandoffTarget::QuickSettings => self.press_cell_feedback(Cell::Settings, now),
             HandoffTarget::ScreenOff => self.press_cell_feedback(Cell::ScreenOff, now),
             HandoffTarget::Restart => self.press_cell_feedback(Cell::Restart, now),
+            HandoffTarget::ShowInputs => self.press_cell_feedback(Cell::Input, now),
             HandoffTarget::Input { index, .. } => {
                 let count = self.input_count();
                 self.press_input_feedback(*index, count, now);
@@ -826,7 +856,7 @@ impl ControlCenter {
         if reduce && !self.reduce_button_motion {
             self.physical_press.clear();
             // Don't touch the original card-to-menu or menu-pick springs.
-            for cell in [Cell::Art, Cell::ScreenOff, Cell::Settings, Cell::Backlight, Cell::Eye, Cell::Restart] {
+            for cell in [Cell::Art, Cell::ScreenOff, Cell::Settings, Cell::Backlight, Cell::Input, Cell::Restart] {
                 self.beads[cell_index(self.grid, cell)].press.set(0.0);
             }
             for bead in &mut self.input_beads {
@@ -1042,20 +1072,11 @@ impl ControlCenter {
             self.request_sound_menu();
             return Outcome::Stay;
         }
-        if matches!(cell, Cell::Eye | Cell::Art | Cell::Settings | Cell::ScreenOff | Cell::Restart) {
+        if matches!(cell, Cell::Input | Cell::Art | Cell::Settings | Cell::ScreenOff | Cell::Restart) {
             self.press_cell_feedback(cell, now);
         }
         match cell {
-            Cell::Eye => {
-                let Some(before) = values.eye_comfort else { return Outcome::Stay };
-                let on = !before;
-                tvcontrols::set_eye_comfort(on, before, move |done| {
-                    if done.is_err() {
-                        toast_later("Couldn't change Eye Comfort");
-                    }
-                });
-                Outcome::Stay
-            }
+            Cell::Input => Outcome::ShowInputs,
             Cell::Sound | Cell::Picture | Cell::Clock | Cell::Sleep => {
                 self.open_menu(cell, now);
                 Outcome::Stay
@@ -1340,6 +1361,13 @@ impl ControlCenter {
     fn inputs_key(&mut self, key: Key, now: u32) -> Outcome {
         let shown = self.inputs.lock().ok().and_then(|l| l.clone()).unwrap_or_default();
         match key {
+            Key::Back | Key::Up if self.input_submenu && (key == Key::Back || self.input_index == 0) => {
+                self.input_submenu = false;
+                self.pointer_hits.clear();
+                self.physical_press.clear();
+                self.bottom_down = None;
+                Outcome::Stay
+            }
             Key::Up if self.input_index == 0 => Outcome::Close,
             Key::Up => {
                 self.input_index -= 1;
@@ -1351,6 +1379,7 @@ impl ControlCenter {
                 self.bottom_down = None;
                 Outcome::Stay
             }
+            Key::Down if self.input_submenu => Outcome::Stay,
             Key::Down => self.double_down(now),
             Key::Back => Outcome::Close,
             Key::Ok => {
@@ -1519,25 +1548,20 @@ impl ControlCenter {
                 }
             }
             _ => {
-                let on = cell == Cell::Eye && values.eye_comfort == Some(true);
-                Self::mark(d, circle_glyph(cell), 44, cx, cy, k, if on { ACCENT_ON } else { GLYPH_INK }, if on { ink } else { GLYPH_ALPHA * ink });
+                let size = if cell == Cell::Input { INPUT_GLYPH_SIZE } else { 44 };
+                Self::mark(d, circle_glyph(cell), size, cx, cy, k, GLYPH_INK, GLYPH_ALPHA * ink);
             }
         }
     }
 
-    fn caption(&self, values: &Controls) -> Option<Caption> {
+    fn caption(&self, _values: &Controls) -> Option<Caption> {
         if self.menu.is_some() || self.pointer_outside {
             return None;
         }
         let cell = cell_at(self.grid, self.row, self.x).0;
         let text = match cell {
             Cell::Restart if self.restart_asked => "Press OK again",
-            Cell::Eye => match values.eye_comfort {
-                Some(true) => "Eye Comfort: On",
-                Some(false) => "Eye Comfort: Off",
-                None => "Eye Comfort",
-            },
-            Cell::Settings | Cell::Art | Cell::ScreenOff | Cell::Restart => cell_label(cell),
+            Cell::Input | Cell::Settings | Cell::Art | Cell::ScreenOff | Cell::Restart => cell_label(cell),
             _ => return None,
         };
         Some((cell, text))
@@ -1702,12 +1726,13 @@ impl ControlCenter {
     }
 
     fn draw_inputs(&mut self, d: &mut Draw, now: u32) {
-        let Some(shown) = self.inputs.lock().ok().and_then(|l| l.clone()) else { return };
+        let shown = self.inputs.lock().ok().and_then(|l| l.clone());
         let place = self.place(now);
         let (seen, ink) = (self.shown.at(now).clamp(0.0, 1.0), self.ink.at(now).clamp(0.0, 1.0));
         let (left, top) = (DESIGN_W - self.corner.0 - INPUTS_W, self.corner.1);
-        if shown.is_empty() {
-            if let Some(text) = d.text("No inputs selected: add some in Settings > Sources", &CAPTION) {
+        if shown.as_ref().is_none_or(Vec::is_empty) {
+            let message = if shown.is_none() { "Loading inputs…" } else { "No inputs selected: add some in Settings > Sources" };
+            if let Some(text) = d.text(message, &CAPTION) {
                 let (cx, cy) = place.at(left + INPUTS_W / 2.0, top + CAPTION_H / 2.0);
                 let k = place.ink();
                 self.pointer_bounds.add([cx - text.advance * k / 2.0, cy - CAPTION_H * k / 2.0, text.advance * k, CAPTION_H * k]);
@@ -1716,7 +1741,7 @@ impl ControlCenter {
             return;
         }
         let step = OPT_H + OPT_GAP;
-        for (i, input) in shown.iter().enumerate() {
+        for (i, input) in shown.iter().flatten().enumerate() {
             let bead = self.input_beads.get(i).copied().unwrap_or(Bead::still(if !self.pointer_outside && i == self.input_index { 1.0 } else { 0.0 }));
             let f = bead.lift.at(now);
             let p = bead.press.at(now).max(self.physical_depth((2, i), now));
@@ -1736,7 +1761,7 @@ impl ControlCenter {
             }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
             let icon = Self::input_icon(d, &input.icon);
-            let row = Row { width: INPUTS_W, mark: Mark::Picture(icon), mark_box: 40.0, name: &input.label, sub: None, signal_tag: None, ink: GLYPH_INK };
+            let row = Row { width: INPUTS_W, mark: Mark::Picture(icon), mark_box: 48.0, name: &input.label, sub: None, signal_tag: None, ink: GLYPH_INK };
             Self::row_inside(d, &row, cx, cy, k, seen * ink);
         }
     }
@@ -1784,9 +1809,10 @@ impl ControlCenter {
         self.settle(now);
         self.reveal_picture_menu(now);
         self.reveal_sound_menu(now);
-        match self.kind {
-            Kind::Controls => self.draw_controls(d, now, submenu_scene),
-            Kind::Inputs(_) => self.draw_inputs(d, now),
+        if self.showing_inputs() {
+            self.draw_inputs(d, now);
+        } else {
+            self.draw_controls(d, now, submenu_scene);
         }
         self.drawn_at_rest = !self.busy(now);
     }
@@ -1812,8 +1838,8 @@ impl ControlCenter {
     }
 
     pub fn where_now(&self) -> Value {
-        match &self.kind {
-            Kind::Controls => {
+        match self.showing_inputs() {
+            false => {
                 let focused = match &self.menu {
                     Some(menu) => {
                         let label = menu.options.get(menu.index).map(|o| o.1.clone()).unwrap_or_default();
@@ -1823,7 +1849,7 @@ impl ControlCenter {
                 };
                 json!({"panel": "controls", "focused": [focused]})
             }
-            Kind::Inputs(_) => {
+            true => {
                 let shown = self.inputs.lock().ok().and_then(|l| l.clone()).unwrap_or_default();
                 let focused: Vec<Value> = shown.get(self.input_index).map(|i| json!({"part": "input", "label": i.label, "id": i.app_id, "index": self.input_index})).into_iter().collect();
                 json!({"panel": "inputs", "focused": focused})
@@ -2079,6 +2105,29 @@ mod tests {
     }
 
     #[test]
+    fn inputs_reuses_the_source_picker_and_back_returns_to_its_control_in_both_layouts() {
+        for grid in [GRID, QUICK_GRID] {
+            let mut p = panel();
+            p.grid = grid;
+            let row = grid.iter().position(|cells| cells.last().is_some_and(|&(c, _)| c == Cell::Input)).unwrap();
+            p.go_to(row, 3);
+            assert_eq!(p.focused_handoff_target(), Some(HandoffTarget::ShowInputs));
+            assert_eq!(p.react(Key::Ok, 100), Outcome::ShowInputs);
+            // Seed the same state as an Inputs read without depending on a TV.
+            p.input_submenu = true;
+            *p.inputs.lock().unwrap() = Some(vec![Input { app_id: "com.webos.app.hdmi2".into(),
+                label: "HDMI 2".into(), icon: "HDMI_2.png".into() }]);
+            assert_eq!(p.where_now()["panel"], "inputs");
+            assert_eq!(p.focused_handoff_target(), Some(HandoffTarget::Input { index: 0, app_id: "com.webos.app.hdmi2".into() }));
+            assert_eq!(p.react(Key::Ok, 200), Outcome::Open("com.webos.app.hdmi2".into()));
+            assert_eq!(p.react(Key::Back, 300), Outcome::Stay);
+            assert!(!p.showing_inputs());
+            assert_eq!(cell_at(grid, p.row, p.x).0, Cell::Input);
+            assert_eq!(p.caption(&Controls::default()), Some((Cell::Input, "Inputs")));
+        }
+    }
+
+    #[test]
     fn neither_controls_panel_shows_missing_tv_values_as_defaults() {
         for grid in [GRID, QUICK_GRID] {
             let mut panel = panel();
@@ -2089,13 +2138,13 @@ mod tests {
                 assert!(!ControlCenter::value_ready(cell, &values));
             }
             assert!(!ControlCenter::value_ready(Cell::Backlight, &values));
-            assert!(!ControlCenter::value_ready(Cell::Eye, &values));
+            assert!(ControlCenter::value_ready(Cell::Input, &values));
             assert!(ControlCenter::value_ready(Cell::Clock, &values));
             assert!(ControlCenter::value_ready(Cell::Settings, &values));
-            let eye_row = grid.iter().position(|cells| cells.iter().any(|&(c, _)| c == Cell::Eye)).unwrap();
-            let eye_index = grid[eye_row].iter().position(|&(c, _)| c == Cell::Eye).unwrap();
-            panel.go_to(eye_row, start_of(grid, eye_row, eye_index));
-            assert_eq!(panel.caption(&values), Some((Cell::Eye, "Eye Comfort")));
+            let input_row = grid.iter().position(|cells| cells.iter().any(|&(c, _)| c == Cell::Input)).unwrap();
+            let input_index = grid[input_row].iter().position(|&(c, _)| c == Cell::Input).unwrap();
+            panel.go_to(input_row, start_of(grid, input_row, input_index));
+            assert_eq!(panel.caption(&values), Some((Cell::Input, "Inputs")));
             values.sound_output = Some("external_arc".into());
             assert_eq!(panel.tile_row(Cell::Sound, &values).sub.as_deref(), Some("HDMI ARC"));
             assert!(ControlCenter::value_ready(Cell::Sound, &values));
@@ -2124,7 +2173,7 @@ mod tests {
         let inputs = ControlCenter::fresh(Kind::Inputs(Vec::new()), "auto", &look);
         assert!(controls.dismisses_from(Some("controls")));
         assert!(!controls.dismisses_from(Some("inputs")));
-        assert!(inputs.dismisses_from(Some("inputs")));
+        assert!(!inputs.dismisses_from(Some("inputs")));
         assert!(!inputs.dismisses_from(Some("controls")));
         assert!(!inputs.dismisses_from(Some("settings")));
         assert!(!inputs.dismisses_from(None));
@@ -2358,12 +2407,12 @@ mod tests {
     }
 
     #[test]
-    fn down_keeps_the_column_so_restart_leads_to_eye_comfort_and_screen_off_to_the_backlight() {
+    fn down_keeps_the_column_so_restart_leads_to_inputs_and_screen_off_to_the_backlight() {
         let mut p = panel();
         press(&mut p, &[Key::Down, Key::Down, Key::Right, Key::Right, Key::Right, Key::Right], 0);
         assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Restart);
         press(&mut p, &[Key::Down], 0);
-        assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Eye);
+        assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Input);
         press(&mut p, &[Key::Up, Key::Left], 0);
         assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::ScreenOff);
         press(&mut p, &[Key::Down], 0);
@@ -2485,7 +2534,7 @@ mod tests {
     fn caption_fade_ignores_abandoned_targets_and_keeps_live_text_on_the_same_button() {
         let mut fade = CaptionFade::new();
         let a = Some((Cell::Art, "Screensaver"));
-        let b = Some((Cell::Eye, "Eye Comfort: Off"));
+        let b = Some((Cell::Input, "Inputs"));
         let c = Some((Cell::Restart, "Restart"));
         assert_eq!(fade.sample(a, 220.0, 0), Some(("Screensaver", 0.0)));
         assert_eq!(fade.sample(a, 220.0, 400), Some(("Screensaver", 1.0)));
@@ -2513,7 +2562,7 @@ mod tests {
         assert_eq!(p.focused_handoff_target(), Some(HandoffTarget::ScreenOff));
         press(&mut p, &[Key::Right], 0);
         press(&mut p, &[Key::Up], 0);
-        assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Eye);
+        assert_eq!(cell_at(p.grid, p.row, p.x).0, Cell::Input);
     }
 
     #[test]
