@@ -33,21 +33,16 @@ const float GLASS_RIM_GAIN = 0.35;
 float glass_rim_boost(float inset) {
   return 1.0 + GLASS_RIM_GAIN * (1.0 - smoothstep(0.0, GLASS_RIM_WIDTH, max(0.0, inset)));
 }
-// A premultiplied matte coating over the live compositor layer, not a
-// screenshot or a backdrop blur. Shared by the two independent overlays.
-vec4 overlay_frost(vec2 uv, vec4 edge) {
-  float grad = clamp(dot(uv, vec2(0.28, 0.72)), 0.0, 1.0);
-  float opacity = 0.60;
-  vec3 tint = mix(vec3(0.043), vec3(0.020), grad);
-  return vec4(tint * opacity, opacity) * (1.0 - edge.a) + edge;
-}
-// Coat sampled Liquid surfaces without adding another blur or changing the
-// capture. The composited overlays and the Dock keep their existing finishes.
-vec4 panel_frost(vec4 base, float enabled) {
+// The original dark Frost over premultiplied tint. This coats the
+// material only; it never changes the sampled texture or blur radius.
+vec4 dark_frost(vec4 base) {
   const float opacity = 0.24;
   const vec3 matte = vec3(0.032);
-  float a = enabled * opacity;
-  return vec4(matte * a, a) + base * (1.0 - a);
+  return vec4(matte * opacity, opacity) + base * (1.0 - opacity);
+}
+// When webOS owns the background, composite the same finish without sampling it.
+vec4 live_tint(float opacity, vec4 edge) {
+  return dark_frost(vec4(0.0, 0.0, 0.0, opacity)) * (1.0 - edge.a) + edge;
 }
 "#;
 
@@ -194,75 +189,49 @@ void main() {
 "#;
 
 pub const BAR_MIDDLE_FRAGMENT: &str = r#"uniform sampler2D u_glass;
-uniform sampler2D u_veil;
 uniform sampler2D u_gloss;
 uniform sampler2D u_prev_glass;
-uniform sampler2D u_prev_veil;
 uniform float u_t;
 uniform float u_wall_fade;
 uniform vec4 u_plate;
 uniform vec3 u_tone;
 vec3 behind(vec2 uv) {
-  vec3 current;
-  if (u_t <= 0.0) current = texture2D(u_glass, uv).rgb;
-  else if (u_t >= 1.0) current = texture2D(u_veil, uv).rgb;
-  else current = mix(texture2D(u_glass, uv).rgb, texture2D(u_veil, uv).rgb, u_t);
-  if (u_wall_fade >= 1.0) return current;
-  vec3 old;
-  if (u_t <= 0.0) old = texture2D(u_prev_glass, uv).rgb;
-  else if (u_t >= 1.0) old = texture2D(u_prev_veil, uv).rgb;
-  else old = mix(texture2D(u_prev_glass, uv).rgb, texture2D(u_prev_veil, uv).rgb, u_t);
-  return mix(old, current, u_wall_fade);
+  vec3 current = texture2D(u_glass, uv).rgb;
+  if (u_wall_fade < 1.0) current = mix(texture2D(u_prev_glass, uv).rgb, current, u_wall_fade);
+  return current * u_t;
 }
-uniform float u_frost;
 uniform vec3 u_mag;
 uniform float u_clear;
 vec4 glazed(vec3 col, vec2 q) {
   col = clamp(mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, u_tone.x) * u_tone.y, 0.0, 1.0) * (1.0 - u_tone.z);
-  float a = 1.0;
-  col = col * (1.0 - u_frost) + u_frost;
-  a = a + (1.0 - a) * u_frost;
   vec4 g = texture2D(u_gloss, q);
-  return vec4(col * (1.0 - g.a) + g.rgb, a * (1.0 - g.a) + g.a);
+  return dark_frost(vec4(col, 1.0)) * (1.0 - g.a) + g;
 }
 void main() {
   vec2 q = (v_px - u_plate.xy) / u_plate.zw;
-  if (u_clear > 0.0) { gl_FragColor = overlay_frost(q, texture2D(u_gloss, q) * 0.48); return; }
+  if (u_clear > 0.0) { gl_FragColor = live_tint(u_tone.z, texture2D(u_gloss, q) * 0.48); return; }
   gl_FragColor = glazed(behind(v_uv + (u_mag.xy - v_px) * u_mag.z / vec2(1920.0, 1080.0)), q);
 }
 "#;
 
 pub const BAR_RIM_FRAGMENT: &str = r#"uniform sampler2D u_glass;
-uniform sampler2D u_veil;
 uniform sampler2D u_gloss;
 uniform sampler2D u_prev_glass;
-uniform sampler2D u_prev_veil;
 uniform float u_t;
 uniform float u_wall_fade;
 uniform vec4 u_plate;
 uniform vec3 u_tone;
 vec3 behind(vec2 uv) {
-  vec3 current;
-  if (u_t <= 0.0) current = texture2D(u_glass, uv).rgb;
-  else if (u_t >= 1.0) current = texture2D(u_veil, uv).rgb;
-  else current = mix(texture2D(u_glass, uv).rgb, texture2D(u_veil, uv).rgb, u_t);
-  if (u_wall_fade >= 1.0) return current;
-  vec3 old;
-  if (u_t <= 0.0) old = texture2D(u_prev_glass, uv).rgb;
-  else if (u_t >= 1.0) old = texture2D(u_prev_veil, uv).rgb;
-  else old = mix(texture2D(u_prev_glass, uv).rgb, texture2D(u_prev_veil, uv).rgb, u_t);
-  return mix(old, current, u_wall_fade);
+  vec3 current = texture2D(u_glass, uv).rgb;
+  if (u_wall_fade < 1.0) current = mix(texture2D(u_prev_glass, uv).rgb, current, u_wall_fade);
+  return current * u_t;
 }
-uniform float u_frost;
 uniform vec3 u_mag;
 uniform float u_clear;
 vec4 glazed(vec3 col, vec2 q) {
   col = clamp(mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, u_tone.x) * u_tone.y, 0.0, 1.0) * (1.0 - u_tone.z);
-  float a = 1.0;
-  col = col * (1.0 - u_frost) + u_frost;
-  a = a + (1.0 - a) * u_frost;
   vec4 g = texture2D(u_gloss, q);
-  return vec4(col * (1.0 - g.a) + g.rgb, a * (1.0 - g.a) + g.a);
+  return dark_frost(vec4(col, 1.0)) * (1.0 - g.a) + g;
 }
 uniform sampler2D u_lens;
 uniform float u_bend;
@@ -281,11 +250,11 @@ void main() {
   float signed_inset = -rr(at, half_bar, radius);
   if (u_clear > 0.0) {
     float inset = signed_inset;
-    // Soften the gray coating just inside the edge without changing
+    // Shape the tint just inside the edge without changing
     // either the glass silhouette or the separate directional gloss.
     float bevel = smoothstep(1.5, 4.0, inset) * (1.0 - smoothstep(4.0, 12.0, inset));
-    vec4 coat = overlay_frost(q, vec4(0.0));
-    coat.rgb *= 1.0 - 0.09 * bevel;
+    vec4 coat = live_tint(u_tone.z, vec4(0.0));
+    coat.a += 0.09 * bevel * coat.a * (1.0 - coat.a);
     vec4 gloss = texture2D(u_gloss, q) * 0.48;
     vec4 c = coat * (1.0 - gloss.a) + gloss;
     gl_FragColor = vec4(c.rgb * lens.b, c.a * lens.b + (1.0 - lens.b) * lens.a);
@@ -484,6 +453,62 @@ void main() {
 }
 "#;
 
+// Evaluate coverage in the destination framebuffer, not in a cached plate.
+pub const PLATE_FRAGMENT: &str = r#"uniform vec4 u_box;
+uniform vec2 u_inverse_scale;
+uniform vec2 u_pixel;
+uniform vec4 u_style; // radius, rim, ring, Settings finish
+uniform vec4 u_fill;
+uniform vec3 u_shadow;
+uniform float u_alpha;
+void main() {
+  vec2 hs = u_box.zw * u_inverse_scale * 0.5;
+  vec2 p = (v_px - (u_box.xy + u_box.zw * 0.5)) * u_inverse_scale;
+  float r = min(u_style.x, min(hs.x, hs.y));
+  float d = rr(p, hs, r);
+  vec2 n = rr_normal(p, hs, r);
+  float pixel = max(0.0001, dot(abs(n), u_pixel * u_inverse_scale));
+  float cover = clamp(0.5 - d / pixel, 0.0, 1.0);
+  if (u_style.z > 0.0) cover -= clamp(0.5 - (d + u_style.z) / pixel, 0.0, 1.0);
+  float shadow = 0.0;
+  if (u_shadow.z > 0.0) {
+    float sd = rr(p - vec2(0.0, u_shadow.x), hs, r);
+    float blur = max(1.0, u_shadow.y);
+    float falloff = 1.0 - clamp((sd + 0.6 * blur) / (1.6 * blur), 0.0, 1.0);
+    shadow = u_shadow.z * (u_style.w > 0.5 ? 1.0 - smoothstep(-blur * 0.5, blur * 0.5, sd) : falloff * falloff);
+  }
+  float edge = u_style.w > 0.5 ? 1.0 - smoothstep(0.0, 2.0, -d) : 1.0 - clamp((-d - 0.5) / 1.5, 0.0, 1.0);
+  float rim = u_style.y * edge * (0.45 * max(-n.y, 0.0) + 0.2 * max(-n.x, 0.0));
+  vec4 face = vec4(u_fill.rgb * u_fill.a, u_fill.a);
+  if (u_style.w > 0.5) {
+    vec4 base = face * cover;
+    base.a += shadow * (1.0 - base.a);
+    gl_FragColor = mix(base, vec4(1.0), clamp(rim * cover, 0.0, 1.0)) * u_alpha;
+  } else {
+    face = mix(face, vec4(1.0), rim) * cover;
+    face.a += shadow * (1.0 - face.a);
+    gl_FragColor = face * u_alpha;
+  }
+}
+"#;
+
+pub const ROUNDED_ART_FRAGMENT: &str = r#"uniform sampler2D u_tex;
+uniform vec4 u_box;
+uniform vec2 u_pixel;
+uniform float u_radius;
+uniform float u_alpha;
+void main() {
+  vec2 hs = u_box.zw * 0.5;
+  vec2 p = v_px - (u_box.xy + hs);
+  float r = min(u_radius, min(hs.x, hs.y));
+  float d = rr(p, hs, r);
+  vec2 n = rr_normal(p, hs, r);
+  float pixel = max(0.0001, dot(abs(n), u_pixel));
+  float cover = clamp(0.5 - d / pixel, 0.0, 1.0);
+  gl_FragColor = texture2D(u_tex, (v_px - u_box.xy) / u_box.zw) * (cover * u_alpha);
+}
+"#;
+
 pub const INK_FRAGMENT: &str = r#"uniform sampler2D u_tex;
 uniform vec4 u_box;
 uniform vec4 u_ink;
@@ -495,8 +520,8 @@ uniform sampler2D u_prev_glass;
 uniform sampler2D u_home_veil;
 uniform sampler2D u_prev_home_veil;
 uniform float u_home_veil_mix;
-uniform float u_overlay_frost;
-uniform float u_panel_frost;
+uniform float u_live_tint;
+uniform float u_liquid_finish;
 uniform float u_wall_fade;
 uniform float u_shadow_strength;
 uniform vec4 u_box;
@@ -504,7 +529,7 @@ uniform vec4 u_look;
 uniform vec3 u_tone;
 uniform float u_alpha;
 uniform vec2 u_bend;
-uniform vec4 u_shape;
+uniform vec3 u_shape;
 uniform vec3 u_light;
 uniform vec2 u_side;
 uniform vec2 u_depth;
@@ -538,10 +563,10 @@ void main() {
   float shadow = u_shadow_strength * (1.0 - smoothstep(-10.0, 18.0, rr(p - vec2(0.0, 8.0), hs, r)));
   if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow * u_alpha); return; }
   vec2 n = rr_normal(p, hs, r);
-  if (u_overlay_frost > 0.0) {
+  if (u_live_tint > 0.0) {
     float light_edge = 1.0 - smoothstep(0.0, 1.6, -d);
     float line = light_edge * mix(0.12, 0.29, clamp(0.5 + 0.5 * dot(n, u_light.xy), 0.0, 1.0));
-    vec4 c = overlay_frost(p / max(hs * 2.0, vec2(1.0)) + 0.5, vec4(line));
+    vec4 c = live_tint(u_tone.z, vec4(line));
     gl_FragColor = vec4(c.rgb * a, c.a * a + (1.0 - c.a * a) * shadow) * u_alpha;
     return;
   }
@@ -585,19 +610,19 @@ void main() {
   float blur = u_look.y;
   vec3 col = seen * (1.0 - u_tone.z) * blur;
   float alpha = mix(u_tone.z, 1.0, blur);
-  vec4 base = panel_frost(vec4(col, alpha), u_panel_frost);
-  col = base.rgb;
-  alpha = base.a;
+  if (u_liquid_finish > 0.5) {
+    vec4 material = dark_frost(vec4(col, alpha));
+    col = material.rgb;
+    alpha = material.a;
+  }
   float g = dot(p / max(hs, vec2(1.0)), vec2(0.574, 0.819)) * 0.5 + 0.5;
   float sheen = u_look.z * (g < 0.42 ? mix(0.13, 0.03, g / 0.42) : mix(0.03, 0.08, (g - 0.42) / 0.58));
   col = col * (1.0 - sheen) + sheen;
   alpha = alpha + (1.0 - alpha) * sheen;
-  col = col * (1.0 - u_shape.z) + u_shape.z;
-  alpha = alpha + (1.0 - alpha) * u_shape.z;
   float facing = dot(n, u_light.xy);
   float edge = 1.0 - smoothstep(0.0, 2.0, -d);
   float glow = 1.0 - smoothstep(0.0, 14.0, -d);
-  float rim = clamp(u_look.w * (edge * (0.55 * max(facing, 0.0) + 0.25 * max(-facing, 0.0)) + 0.05 * u_shape.w * glow), 0.0, 1.0);
+  float rim = clamp(u_look.w * (edge * (0.55 * max(facing, 0.0) + 0.25 * max(-facing, 0.0)) + 0.05 * u_shape.z * glow), 0.0, 1.0);
   col = col * (1.0 - rim) + rim;
   alpha = alpha + (1.0 - alpha) * rim;
   float spark = clamp(u_light.z * (pow(max(facing, 0.0), 6.0) * (smoothstep(-4.0, -0.5, d) + 0.35 * glow) + 0.5 * pow(max(-facing, 0.0), 6.0) * smoothstep(-4.0, -0.5, d)), 0.0, 1.0);
@@ -658,7 +683,7 @@ uniform vec4 u_join;
 uniform vec4 u_look;
 uniform vec3 u_tone;
 uniform vec2 u_bend;
-uniform vec4 u_shape;
+uniform vec3 u_shape;
 uniform vec3 u_light;
 uniform vec2 u_side;
 float uneven(vec2 p, float r1, float r2, float h) {
@@ -737,7 +762,7 @@ void main() {
   if (u_join.w > 0.5) {
     float edge = 1.0 - smoothstep(0.0, 1.6, -d);
     float line = edge * mix(0.12, 0.29, clamp(0.5 + 0.5 * dot(n, u_light.xy), 0.0, 1.0));
-    vec4 c = overlay_frost(p / max(hs * 2.0, vec2(1.0)) + 0.5, vec4(line));
+    vec4 c = live_tint(u_tone.z, vec4(line));
     gl_FragColor = vec4(c.rgb * a, c.a * a + (1.0 - c.a * a) * shadow) * fade;
     return;
   }
@@ -757,19 +782,19 @@ void main() {
   float blur = u_look.y > 0.5 ? 1.0 : (u_look.y < -0.5 ? 0.0 : f);
   vec3 col = seen * (1.0 - u_tone.z) * blur;
   float alpha = mix(u_tone.z, 1.0, blur);
-  vec4 base = panel_frost(vec4(col, alpha), u_look.y > 0.5 ? 1.0 : 0.0);
-  col = base.rgb;
-  alpha = base.a;
+  if (u_look.y > 0.5) {
+    vec4 material = dark_frost(vec4(col, alpha));
+    col = material.rgb;
+    alpha = material.a;
+  }
   float g = dot(p / max(hs, vec2(1.0)), vec2(0.574, 0.819)) * 0.5 + 0.5;
   float sheen = u_look.z * (1.0 + 1.6 * f) * (g < 0.42 ? mix(0.13, 0.03, g / 0.42) : mix(0.03, 0.08, (g - 0.42) / 0.58));
   col = col * (1.0 - sheen) + sheen;
   alpha = alpha + (1.0 - alpha) * sheen;
-  col = col * (1.0 - u_shape.z) + u_shape.z;
-  alpha = alpha + (1.0 - alpha) * u_shape.z;
   float facing = dot(n, u_light.xy);
   float edge = 1.0 - smoothstep(0.0, 2.0, -d);
   float glow = 1.0 - smoothstep(0.0, 14.0, -d);
-  float rim = clamp(u_look.w * (1.0 + 0.6 * f) * (edge * (0.55 * max(facing, 0.0) + 0.25 * max(-facing, 0.0)) + 0.05 * u_shape.w * glow), 0.0, 1.0);
+  float rim = clamp(u_look.w * (1.0 + 0.6 * f) * (edge * (0.55 * max(facing, 0.0) + 0.25 * max(-facing, 0.0)) + 0.05 * u_shape.z * glow), 0.0, 1.0);
   col = col * (1.0 - rim) + rim;
   alpha = alpha + (1.0 - alpha) * rim;
   float spark = clamp(u_light.z * (pow(max(facing, 0.0), 6.0) * (smoothstep(-4.0, -0.5, d) + 0.35 * glow) + 0.5 * pow(max(-facing, 0.0), 6.0) * smoothstep(-4.0, -0.5, d)), 0.0, 1.0);

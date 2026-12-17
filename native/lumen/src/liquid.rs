@@ -37,8 +37,10 @@ impl PressShape {
         [cx - w / 2.0, cy - h / 2.0, w, h]
     }
 
-    pub(crate) fn text_scale(sx: f32, sy: f32) -> f32 {
-        (sx * sy).sqrt()
+    /// Uniform foreground scale from focus only. Never pass the squash axes:
+    /// press/release changes the plate, not its text or icon geometry.
+    pub(crate) fn focus_ink_scale(focus_x: f32, focus_y: f32) -> f32 {
+        (focus_x * focus_y).sqrt()
     }
 
     pub(crate) fn axes(self, depth: f32) -> (f32, f32) {

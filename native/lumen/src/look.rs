@@ -50,7 +50,7 @@ look! {
     show_top_wait_ms = 200.0, 0.0, 2000.0;
     glass_halvings = 0.0, 0.0, 4.0;
     glass_passes = 1.0, 1.0, 8.0;
-    liquid_blur = 0.1, 0.0, 4.0;
+    liquid_blur = 1.25, 0.0, 4.0;
     veil_halvings = 2.0, 0.0, 4.0;
     veil_passes = 3.0, 1.0, 8.0;
     bezel = 27.0, 1.0, 110.0;
@@ -120,7 +120,6 @@ look! {
     light_angle = -45.0, -180.0, 180.0;
     rim_light = 0.5, 0.0, 3.0;
     sheen = 1.0, 0.0, 3.0;
-    frost = 0.0, 0.0, 1.0;
     glow = 0.5, 0.0, 8.0;
     dock_glow = 1.2, 0.0, 8.0;
     dock_glow_reach = 20.0, 4.0, 120.0;

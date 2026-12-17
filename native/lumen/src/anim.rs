@@ -8,20 +8,26 @@ pub static EASE_SCROLL: Curve = [0.2, 0.7, 0.2, 1.0];
 struct PressMotion {
     attack_ms: u32,
     release_ms: u32,
+    pulse_release_ms: u32,
+    pulse_release_curve: Curve,
     contact_depth: f32,
-    resume_press: bool,
     attack_curve: Curve,
     release_curve: Curve,
 }
 
 impl PressMotion {
+    // Starts and finishes gently. A quick release still rebounds from the
+    // actual depth at key-up, not from the fully depressed pose.
+    const RELEASE_CURVE: Curve = [0.27, 0.0, 0.50, 1.0];
     const STANDARD: Self = Self {
-        attack_ms: 48, release_ms: 132, contact_depth: 0.22, resume_press: false,
-        attack_curve: [0.0, 0.0, 0.58, 1.0], release_curve: [0.0, 0.0, 0.58, 1.0],
+        attack_ms: 48, release_ms: 215, pulse_release_ms: 132,
+        pulse_release_curve: [0.0, 0.0, 0.58, 1.0], contact_depth: 0.22,
+        attack_curve: [0.0, 0.0, 0.58, 1.0], release_curve: Self::RELEASE_CURVE,
     };
     const SETTINGS: Self = Self {
-        attack_ms: 88, release_ms: 156, contact_depth: 0.15, resume_press: true,
-        attack_curve: [0.25, 0.12, 0.43, 1.0], release_curve: [0.22, 0.0, 0.43, 1.0],
+        attack_ms: 88, release_ms: 230, pulse_release_ms: 156,
+        pulse_release_curve: [0.22, 0.0, 0.43, 1.0], contact_depth: 0.15,
+        attack_curve: [0.25, 0.12, 0.43, 1.0], release_curve: Self::RELEASE_CURVE,
     };
 }
 
@@ -67,11 +73,7 @@ impl<T: Copy + PartialEq> ButtonPress<T> {
 
     pub(crate) fn begin(&mut self, target: T, now: u32) {
         if !self.held(target) {
-            let from = if self.motion.resume_press {
-                self.sample_for(target, now).max(self.motion.contact_depth)
-            } else {
-                self.motion.contact_depth
-            };
+            let from = self.sample_for(target, now).max(self.motion.contact_depth);
             self.last = None;
             self.physical = Some(HeldPress { target, down_at: now, from, release: None });
         }
@@ -102,8 +104,8 @@ impl<T: Copy + PartialEq> ButtonPress<T> {
     }
 
     pub(crate) fn active(&self, now: u32) -> bool {
-        let PressMotion { attack_ms, release_ms, .. } = self.motion;
-        self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < attack_ms + release_ms)
+        let PressMotion { attack_ms, release_ms, pulse_release_ms, .. } = self.motion;
+        self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < attack_ms + pulse_release_ms)
             || self.physical.is_some_and(|press| match press.release {
                 None => now.wrapping_sub(press.down_at) < attack_ms,
                 Some((up, _)) => now.wrapping_sub(up) < release_ms,
@@ -122,7 +124,9 @@ impl<T: Copy + PartialEq> ButtonPress<T> {
         if age < self.motion.attack_ms {
             self.attack(age, 0.0)
         } else {
-            self.rebound(age - self.motion.attack_ms, 1.0)
+            // Synthetic pulses still finish on their original schedule.
+            let t = (age - self.motion.attack_ms) as f32 / self.motion.pulse_release_ms as f32;
+            1.0 - eased(&self.motion.pulse_release_curve, t)
         }
     }
 
@@ -669,7 +673,7 @@ mod button_press_tests {
         press.trigger("a", 1000);
         assert!(!press.held("a"));
         assert_eq!(press.scale_for("a", 1000), down);
-        assert_eq!(press.scale_for("a", 1200), 1.0);
+        assert_eq!(press.scale_for("a", 1215), 1.0);
     }
 
     #[test]
@@ -694,8 +698,23 @@ mod button_press_tests {
         assert!(press.sample_for(1, 232) > first);
         assert_eq!(press.sample_for(1, 287), 1.0);
         press.release(287);
-        assert_eq!(press.sample_for(1, 443), 0.0);
-        assert!(!press.active(443));
+        assert_eq!(press.sample_for(1, 517), 0.0);
+        assert!(!press.active(517));
+    }
+
+    #[test]
+    fn releasing_a_button_eases_out_of_the_held_pose_and_repress_resumes() {
+        let mut press = ButtonPress::default();
+        press.begin(1, 100);
+        press.release(148);
+        assert_eq!(press.sample_for(1, 148), 1.0);
+        assert!(press.sample_for(1, 164) > 0.94, "no first-frame jump");
+        let moving = press.sample_for(1, 220);
+        assert!(moving > 0.5 && moving < 0.9);
+        assert!(press.sample_for(1, 280) > 0.0, "still easing past the old cutoff");
+        press.begin(1, 220);
+        assert_eq!(press.sample_for(1, 220), moving);
+        assert!(press.sample_for(1, 236) > moving);
     }
 
     #[test]

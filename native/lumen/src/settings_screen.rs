@@ -1,6 +1,6 @@
 use crate::anim::{tile_reorder_angle, Anim, ButtonPress, Spring, TileTap, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
-use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Style};
+use crate::draw::{clipped_row_fades, decoded, Decoded, Draw, Plate, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{Key, KeySource};
@@ -43,8 +43,7 @@ const DESCRIPTION_LINE: f32 = 26.0 * 1.45;
 const DESCRIPTION_TOP: f32 = CARD_TOP + CARD + 40.0;
 const DESCRIPTION_BOTTOM: f32 = VIEW_TOP + VIEW_H;
 const UNFOCUSED_ROW_PLATE_ALPHA: f32 = 0.50;
-const FOCUS_SHADOW: (f32, f32, f32) = (14.0, 28.0, 0.30);
-const SHAPE_MARGIN: f32 = 50.0;
+const FOCUS_SHADOW: [f32; 3] = [14.0, 28.0, 0.30];
 const GRID_COLUMNS: usize = 6;
 const TILE_W: f32 = 236.0;
 const TILE_H: f32 = 142.0;
@@ -66,7 +65,6 @@ const LIFT_ROOM: f32 = 22.0;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
 const SHADOW_LIFT: [f32; 3] = [26.0, 40.0, 0.46];
 const INPUT_TILE: [f32; 3] = [0.19, 0.2, 0.24];
-const CHIP_INSET_X: f32 = 10.0;
 const CHIP_H: f32 = 12.0 + 22.0 * 1.2 + 12.0;
 const HEADER_CONTROL_H: f32 = CHIP_H + 12.0;
 const WP_COLUMNS: usize = 4;
@@ -514,8 +512,8 @@ fn wallpaper_header_control() -> [f32; 4] {
 fn wallpaper_header_segments(n: usize) -> Vec<(f32, f32)> {
     if n == 0 { return Vec::new(); }
     let [x, _, w, _] = wallpaper_header_control();
-    let w = (w - 2.0 * CHIP_INSET_X) / n as f32;
-    (0..n).map(|i| (x + CHIP_INSET_X + w * i as f32, w)).collect()
+    let w = w / n as f32;
+    (0..n).map(|i| (x + w * i as f32, w)).collect()
 }
 
 fn grid_tile_box(x: f32, y: f32, focus: f32, press: f32) -> (f32, f32, f32, f32) {
@@ -534,24 +532,6 @@ fn baseline(top: f32, line: f32, px: f32) -> f32 {
     top + (line - 1.2 * px) / 2.0 + 0.95 * px
 }
 
-fn rr(px: f32, py: f32, hw: f32, hh: f32, r: f32) -> f32 {
-    let (qx, qy) = (px.abs() - hw + r, py.abs() - hh + r);
-    (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r
-}
-
-fn rr_normal(px: f32, py: f32, hw: f32, hh: f32, r: f32) -> (f32, f32) {
-    let (qx, qy) = (px.abs() - hw + r, py.abs() - hh + r);
-    let (nx, ny) = if qx > 0.0 && qy > 0.0 {
-        let l = qx.hypot(qy);
-        (qx / l, qy / l)
-    } else if qx > qy {
-        (1.0, 0.0)
-    } else {
-        (0.0, 1.0)
-    };
-    (nx * px.signum(), ny * py.signum())
-}
-
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -560,64 +540,6 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 fn header_label_opacity(progress: f32) -> (f32, f32) {
     let incoming = smoothstep(0.0, 1.0, progress);
     (1.0 - incoming, incoming)
-}
-
-struct ShapeLook {
-    fill: [f32; 4],
-    rim: f32,
-    shadow: Option<(f32, f32, f32)>,
-}
-
-fn shape_rgba(w: f32, h: f32, radius: f32, margin: f32, look: &ShapeLook) -> Decoded {
-    let (pw, ph) = ((w + 2.0 * margin).ceil() as usize, (h + 2.0 * margin).ceil() as usize);
-    let mut rgba = vec![0u8; pw * ph * 4];
-    let (hw, hh, r) = (w / 2.0, h / 2.0, radius.min(w / 2.0).min(h / 2.0));
-    for y in 0..ph {
-        for x in 0..pw {
-            let (px, py) = (x as f32 + 0.5 - margin - hw, y as f32 + 0.5 - margin - hh);
-            let d = rr(px, py, hw, hh, r);
-            let cover = (0.5 - d).clamp(0.0, 1.0);
-            let mut out = [0.0f32; 4];
-            if let Some((dy, blur, strength)) = look.shadow {
-                let ds = rr(px, py - dy, hw, hh, r);
-                out[3] = strength * (1.0 - smoothstep(-blur * 0.5, blur * 0.5, ds));
-            }
-            let fa = look.fill[3] * cover;
-            for c in 0..3 {
-                out[c] = look.fill[c] * fa + out[c] * (1.0 - fa);
-            }
-            out[3] = fa + out[3] * (1.0 - fa);
-            if look.rim > 0.0 && cover > 0.0 {
-                let (nx, ny) = rr_normal(px, py, hw, hh, r);
-                let edge = 1.0 - smoothstep(0.0, 2.0, -d);
-                let ra = (look.rim * cover * edge * (0.45 * (-ny).max(0.0) + 0.2 * (-nx).max(0.0))).clamp(0.0, 1.0);
-                for c in 0..3 {
-                    out[c] = ra + out[c] * (1.0 - ra);
-                }
-                out[3] = ra + out[3] * (1.0 - ra);
-            }
-            let at = (y * pw + x) * 4;
-            for c in 0..4 {
-                rgba[at + c] = (out[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-        }
-    }
-    Decoded { rgba, w: pw as i32, h: ph as i32 }
-}
-
-fn rounded_corners(picture: &mut Decoded, radius: f32) {
-    let (w, h) = (picture.w as f32, picture.h as f32);
-    for y in 0..picture.h as usize {
-        for x in 0..picture.w as usize {
-            let cover = (0.5 - rr(x as f32 + 0.5 - w / 2.0, y as f32 + 0.5 - h / 2.0, w / 2.0, h / 2.0, radius)).clamp(0.0, 1.0);
-            if cover < 1.0 {
-                let at = (y * picture.w as usize + x) * 4;
-                for c in 0..4 {
-                    picture.rgba[at + c] = (picture.rgba[at + c] as f32 * cover) as u8;
-                }
-            }
-        }
-    }
 }
 
 fn greyed(picture: &Decoded) -> Decoded {
@@ -2122,28 +2044,18 @@ impl SettingsScreen {
         }
     }
 
-    fn shape(d: &mut Draw, key: &str, w: f32, h: f32, radius: f32, margin: f32, look: ShapeLook) -> Tex {
-        if let Some(t) = d.pictures.find(key) {
-            return t;
-        }
-        let made = shape_rgba(w, h, radius, margin, &look);
-        let t = d.gfx.upload_rgba(&made.rgba, made.w, made.h);
-        d.keep(key, t);
-        t
+    fn control_plate(d: &Draw, rect: [f32; 4], base: [f32; 2], radius: f32,
+        fill: [f32; 4], rim: f32, shadow: [f32; 3], alpha: f32)
+    {
+        let plate = Plate { h: base[1], radius, fill, rim, shadow, ring: 0.0 };
+        d.settings_plate(&plate, rect, rect[2] / base[0], alpha);
     }
 
-    fn row_plate(d: &mut Draw, focused: bool) -> (Tex, f32) {
-        if focused {
-            (Self::shape(d, "set:row-focus", ROW_W, ROW_H, ROW_H / 2.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: Some(FOCUS_SHADOW) }), SHAPE_MARGIN)
-        } else {
-            (Self::shape(d, "set:row", ROW_W, ROW_H, ROW_H / 2.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 0.09], rim: 1.0, shadow: None }), 0.0)
-        }
-    }
-
-    fn plate(d: &Draw, (tex, margin): (Tex, f32), x: f32, y: f32, w: f32, h: f32, scale: f32, alpha: f32) {
-        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        let (sw, sh) = ((w + 2.0 * margin) * scale, (h + 2.0 * margin) * scale);
-        d.picture(tex, cx - sw / 2.0, cy - sh / 2.0, sw, sh, alpha);
+    fn row_plate(d: &Draw, cx: f32, cy: f32, sx: f32, sy: f32, focused: bool, alpha: f32) {
+        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, FOCUS_SHADOW) }
+            else { ([1.0, 1.0, 1.0, 0.09], 1.0, [0.0; 3]) };
+        let (w, h) = (ROW_W * sx, ROW_H * sy);
+        Self::control_plate(d, [cx - w / 2.0, cy - h / 2.0, w, h], [ROW_W, ROW_H], ROW_H / 2.0, fill, rim, shadow, alpha);
     }
 
     pub(crate) fn dim_backdrop(d: &Draw, shown: f32) {
@@ -2158,9 +2070,7 @@ impl SettingsScreen {
             self.tile_colours.clear();
             self.drop_tiles = false;
         }
-        for (id, mut picture) in self.thumbs.take_ready() {
-            let radius = 22.0 * picture.w as f32 / WP_THUMB_W;
-            rounded_corners(&mut picture, radius);
+        for (id, picture) in self.thumbs.take_ready() {
             let t = d.gfx.upload_rgba(&picture.rgba, picture.w, picture.h);
             d.keep(&format!("thumb:{id}"), t);
         }
@@ -2288,8 +2198,7 @@ impl SettingsScreen {
 
     fn draw_side_plate(&self, d: &mut Draw, dx: f32, alpha: f32) {
         let left = ROWS_EDGE + (SIDE_W - CARD) / 2.0 + dx;
-        let card = Self::shape(d, "set:card", CARD, CARD, 110.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 0.22], rim: 0.0, shadow: None });
-        d.picture(card, left, CARD_TOP, CARD, CARD, alpha);
+        Self::control_plate(d, [left, CARD_TOP, CARD, CARD], [CARD, CARD], 110.0, [1.0, 1.0, 1.0, 0.22], 0.0, [0.0; 3], alpha);
     }
 
     fn draw_side_icon(&self, d: &mut Draw, glyph: &str, dx: f32, alpha: f32) {
@@ -2389,18 +2298,16 @@ impl SettingsScreen {
             // spring as Control Center. Press changes the paint, not the hit area.
             for (has_focus, visibility) in [(false, UNFOCUSED_ROW_PLATE_ALPHA * (1.0 - opacity)), (true, opacity)] {
                 if visibility <= 0.0 { continue; }
-                let (plate, margin) = Self::row_plate(d, has_focus);
-                let (w, h) = ((ROW_W + 2.0 * margin) * sx, (ROW_H + 2.0 * margin) * sy);
-                d.picture(plate, cx - w / 2.0, cy - h / 2.0, w, h, a * visibility);
+                Self::row_plate(d, cx, cy, sx, sy, has_focus, a * visibility);
             }
             if frozen_lift.is_none() {
                 let left = (cx - ROW_W * fx / 2.0).max(LIST_LEFT);
                 let right = (cx + ROW_W * fx / 2.0).min(DESIGN_W);
                 self.pointer_hits.add(PointerTarget::Row(i), [left, cy - ROW_H * fy / 2.0, right - left, ROW_H * fy], Some([VIEW_TOP, view_bottom]));
             }
-            // Keep glyphs and text proportional; only the containing bar squashes.
-            let scale = PressShape::text_scale(sx, sy);
-            let at = |px: f32| cx + (px - cx) * sx;
+            // Press changes the plate only; the foreground follows focus and scroll.
+            let scale = PressShape::focus_ink_scale(fx, fy);
+            let at = |px: f32| cx + (px - cx) * fx;
             let base = cy + (baseline(y, ROW_H, 32.0) - cy) * scale;
             let ink = FOCUS_INK.map(|ink| 1.0 + (ink - 1.0) * opacity);
             let label_alpha = a * (0.94 + 0.06 * opacity);
@@ -2459,8 +2366,7 @@ impl SettingsScreen {
             }
         };
         let (x, y) = (ROW_X + dx, VIEW_TOP + TRACK_TOP);
-        let plate = Self::row_plate(d, true);
-        Self::plate(d, plate, x, y, ROW_W, ROW_H, 1.0, alpha);
+        Self::row_plate(d, x + ROW_W / 2.0, y + ROW_H / 2.0, 1.0, 1.0, true, alpha);
         let base = baseline(y, ROW_H, 32.0);
         let shown_text = if self.typed.is_empty() { placeholder.to_string() } else { self.typed.clone() };
         let room = ROW_W - 2.0 * ROW_PAD - 8.0;
@@ -2471,8 +2377,8 @@ impl SettingsScreen {
         let w = self.write(d, &shown, &ROW_FOCUS, x + ROW_PAD, base, alpha * if self.typed.is_empty() { 0.4 } else { 1.0 });
         if !self.typed.is_empty() || shown.is_empty() {
             let caret_x = x + ROW_PAD + if self.typed.is_empty() { 0.0 } else { w } + 3.0;
-            let caret = Self::shape(d, "set:caret", 3.0, 38.0, 1.5, 0.0, ShapeLook { fill: [0.067, 0.067, 0.067, 1.0], rim: 0.0, shadow: None });
-            d.picture(caret, caret_x, y + (ROW_H - 38.0) / 2.0, 3.0, 38.0, alpha);
+            Self::control_plate(d, [caret_x, y + (ROW_H - 38.0) / 2.0, 3.0, 38.0], [3.0, 38.0], 1.5,
+                [0.067, 0.067, 0.067, 1.0], 0.0, [0.0; 3], alpha);
         }
         let hint = if id == FOLDER_NAME_ENTRY { "Arrows and OK type · Done saves · Back cancels" }
             else { "Arrows and OK type · Save keeps it · Back cancels" };
@@ -2501,15 +2407,12 @@ impl SettingsScreen {
         let (fx, fy) = shape.focus_axes(kw, KEY_H, lift);
         let (px, py) = self.button_axes(SettingButton::Keyboard(id, r, c), shape, d.look.row_press_depth, now);
         let (sx, sy) = (fx * px, fy * py);
-        let scale = PressShape::text_scale(sx, sy);
-        let plate = if focused {
-            (Self::shape(d, &format!("set:key-focus:{kw}"), kw, KEY_H, 20.0, SHAPE_MARGIN, ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: Some(FOCUS_SHADOW) }), SHAPE_MARGIN)
-        } else {
-            (Self::shape(d, &format!("set:key:{kw}"), kw, KEY_H, 20.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 0.09], rim: 1.0, shadow: None }), 0.0)
-        };
-        let (tex, margin) = plate;
-        let (sw, sh) = ((kw + 2.0 * margin) * sx, (KEY_H + 2.0 * margin) * sy);
-        d.picture(tex, kx + (kw - sw) / 2.0, ky + (KEY_H - sh) / 2.0, sw, sh, alpha);
+        let scale = PressShape::focus_ink_scale(fx, fy);
+        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, FOCUS_SHADOW) }
+            else { ([1.0, 1.0, 1.0, 0.09], 1.0, [0.0; 3]) };
+        let (sw, sh) = (kw * sx, KEY_H * sy);
+        Self::control_plate(d, [kx + (kw - sw) / 2.0, ky + (KEY_H - sh) / 2.0, sw, sh],
+            [kw, KEY_H], 20.0, fill, rim, shadow, alpha);
         let label = self.key_label(r, c);
         let style = if focused { &KEY_FOCUS } else { &KEY_TEXT };
         let w = self.measure(d, &label, style);
@@ -2704,7 +2607,8 @@ impl SettingsScreen {
                 let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
                 self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
             }
-            if f <= 0.0 && turn == 0.0 && scale == 1.0 {
+            let travelling = dx != 0.0 || (interactive && (self.grid_scroll.busy(now) || self.grid_moves.contains_key(&item.key)));
+            if !travelling && f <= 0.0 && turn == 0.0 && scale == 1.0 {
                 d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN, tile_alpha);
             } else {
                 let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_LIFT[k] - SHADOW_REST[k]) * f);
@@ -2715,10 +2619,9 @@ impl SettingsScreen {
                 d.p.tile.set1(c"u_turn", 0.0);
             }
             if checked {
-                let badge = Self::shape(d, "set:badge", 34.0, 34.0, 17.0, 0.0, ShapeLook { fill: [0.933, 0.933, 0.933, 1.0], rim: 0.0, shadow: None });
                 let s = w / TILE_W;
                 let (kx, ky) = (bx + w - (12.0 + 34.0) * s, by + 12.0 * s);
-                d.picture(badge, kx, ky, 34.0 * s, 34.0 * s, alpha);
+                Self::control_plate(d, [kx, ky, 34.0 * s, 34.0 * s], [34.0; 2], 17.0, [0.933, 0.933, 0.933, 1.0], 0.0, [0.0; 3], alpha);
                 let tick = d.glyph(TICK, 20, 3.0);
                 d.inked_picture(tick, kx + 7.0 * s, ky + 7.0 * s, 20.0 * s, 20.0 * s, [0.0, 0.0, 0.0, alpha]);
             }
@@ -2741,25 +2644,19 @@ impl SettingsScreen {
         let (fx, fy) = PressShape::Bar.focus_axes(w, h, f);
         let (px, py) = self.button_axes(SettingButton::Reorder(tab), PressShape::Bar, d.look.row_press_depth, now);
         let (sx, sy) = (fx * px, fy * py);
-        let scale = PressShape::text_scale(sx, sy);
+        let scale = PressShape::focus_ink_scale(fx, fy);
         let (sw, sh) = (w * sx, h * sy);
         let (x, y) = (cx - sw / 2.0, cy - sh / 2.0);
         if interactive && alpha > 0.05 {
             self.pointer_hits.add(PointerTarget::Button, PressShape::Bar.focus_rect(cx, cy, w, h, f), None);
         }
-        let key = format!("set:button:{w}:{focused}:{reordering}");
-        let look = if focused {
-            ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: Some(FOCUS_SHADOW) }
-        } else {
-            ShapeLook { fill: [1.0, 1.0, 1.0, if reordering { 0.22 } else { 0.1 }], rim: 1.0, shadow: None }
-        };
-        let margin = if focused { SHAPE_MARGIN } else { 0.0 };
-        let plate = Self::shape(d, &key, w, h, h / 2.0, margin, look);
-        d.picture(plate, x - margin * sx, y - margin * sy, sw + 2.0 * margin * sx, sh + 2.0 * margin * sy, alpha);
+        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, FOCUS_SHADOW) }
+            else { ([1.0, 1.0, 1.0, if reordering { 0.22 } else { 0.1 }], 1.0, [0.0; 3]) };
+        Self::control_plate(d, [x, y, sw, sh], [w, h], h / 2.0, fill, rim, shadow, alpha);
         let mut write = |text: &str, opacity: f32| {
             if opacity <= 0.0 { return; }
             let width = self.measure(d, text, style);
-            let k = scale.min((sw - 24.0) / width.max(1.0));
+            let k = scale.min((w * fx - 24.0) / width.max(1.0));
             let base = cy + (baseline(cy - h / 2.0, h, 26.0) - cy) * k;
             Self::write_scaled(d, text, style, cx - width * k / 2.0, base, k, alpha * opacity);
         };
@@ -2777,18 +2674,13 @@ impl SettingsScreen {
         let (categories, _, _) = self.wallpaper_tab();
         let chips = wallpaper_header_segments(categories.len());
         let [chips_x, chips_y, chips_w, chips_h] = wallpaper_header_control();
-        let chip_y = HEADER_CONTROL_Y - CHIP_H / 2.0;
         let chips_focused = self.zone == Zone::Chips;
         if !chips.is_empty() {
             // The normal dark focus shadow is not the extra white halo.
-            let bar = Self::shape(d, &format!("set:chips:{}:{chips_focused}", chips_w as i32),
-                chips_w, chips_h, chips_h / 2.0, SHAPE_MARGIN, ShapeLook {
-                    fill: [1.0, 1.0, 1.0, 0.1], rim: 1.0,
-                    shadow: chips_focused.then_some((14.0, 30.0, 0.30)),
-                });
-            d.picture(bar, chips_x - SHAPE_MARGIN + dx, chips_y - SHAPE_MARGIN,
-                chips_w + 2.0 * SHAPE_MARGIN, chips_h + 2.0 * SHAPE_MARGIN, alpha);
+            Self::control_plate(d, [chips_x + dx, chips_y, chips_w, chips_h], [chips_w, chips_h], chips_h / 2.0,
+                [1.0, 1.0, 1.0, 0.1], 1.0, if chips_focused { [14.0, 30.0, 0.30] } else { [0.0; 3] }, alpha);
         }
+        // Selection and focus share an edge-to-edge fill for the active segment.
         if let Some(&(cx, cw)) = chips.get(self.wp_cat) {
             if self.pill_x.to_value() < 0.0 {
                 self.pill_x.set(cx);
@@ -2799,28 +2691,22 @@ impl SettingsScreen {
                 self.pill_w.go(cw, self.ms(160.0), &EASE_SCROLL, now);
             }
             let (px, pw) = (self.pill_x.at(now), self.pill_w.at(now));
-            let pill = Self::shape(d, &format!("set:pill:{}", cw as i32), cw, CHIP_H, CHIP_H / 2.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: None });
             let lift = if interactive { self.chip_lift.at(now) } else { f32::from(chips_focused) };
-            let (fx, fy) = PressShape::Bar.focus_axes(pw, CHIP_H, lift);
             let (sx, sy) = categories.get(self.wp_cat).and_then(|name| category_button(name)).map_or((1.0, 1.0), |button| self.button_axes(button, PressShape::Bar, d.look.row_press_depth, now));
-            let (w, h) = (pw * fx * sx, CHIP_H * fy * sy);
-            d.picture(pill, px + dx + (pw - w) / 2.0, chip_y + (CHIP_H - h) / 2.0, w, h, alpha * (0.22 + 0.78 * lift.clamp(0.0, 1.0)));
+            let (w, h) = (pw * sx, chips_h * sy);
+            Self::control_plate(d, [px + dx + (pw - w) / 2.0, chips_y + (chips_h - h) / 2.0, w, h],
+                [pw, chips_h], chips_h / 2.0, [1.0; 4], 0.0, [0.0; 3], alpha * (0.22 + 0.78 * lift.clamp(0.0, 1.0)));
         }
         for (i, name) in categories.iter().enumerate() {
             let Some(&(cx, cw)) = chips.get(i) else { continue };
             if interactive && alpha > 0.05 {
-                self.pointer_hits.add(PointerTarget::Chip(i), [cx + dx, chip_y, cw, CHIP_H], None);
+                self.pointer_hits.add(PointerTarget::Chip(i), [cx + dx, chips_y, cw, chips_h], None);
             }
             let on = i == self.wp_cat;
             let style = if on && chips_focused { &CHIP_FOCUS } else if on { &CHIP_ON } else { &CHIP };
             let w = self.measure(d, name, style);
-            let lift = if on { if interactive { self.chip_lift.at(now) } else { f32::from(chips_focused) } } else { 0.0 };
-            let (sx, sy) = category_button(name).map_or((1.0, 1.0), |button| self.button_axes(button, PressShape::Bar, d.look.row_press_depth, now));
-            let (fx, fy) = PressShape::Bar.focus_axes(cw, CHIP_H, lift);
-            let scale = PressShape::text_scale(fx * sx, fy * sy);
-            let center = chip_y + CHIP_H / 2.0;
-            Self::write_scaled(d, name, style, cx + cw / 2.0 - (w / 2.0) * scale + dx,
-                center + (baseline(chip_y, CHIP_H, 22.0) - center) * scale, scale, alpha * if on { 1.0 } else { 0.75 });
+            Self::write_scaled(d, name, style, cx + cw / 2.0 - w / 2.0 + dx,
+                baseline(chips_y, chips_h, 22.0), 1.0, alpha * if on { 1.0 } else { 0.75 });
         }
     }
 
@@ -2851,8 +2737,7 @@ impl SettingsScreen {
                 self.pointer_hits.add(PointerTarget::Wallpaper(i), [hit_x, hit_y, hit_w, hit_h], Some([top - 20.0, top + WP_VIEW_H]));
             }
             if f > 0.0 {
-                let shadow = Self::shape(d, "set:thumb-shadow", WP_THUMB_W, WP_THUMB_H, 22.0, SHAPE_MARGIN, ShapeLook { fill: [0.0, 0.0, 0.0, 0.0], rim: 0.0, shadow: Some((26.0, 40.0, 0.42)) });
-                d.picture(shadow, tx - SHAPE_MARGIN * scale, ty - SHAPE_MARGIN * scale, w + 2.0 * SHAPE_MARGIN * scale, h + 2.0 * SHAPE_MARGIN * scale, alpha * f);
+                Self::control_plate(d, [tx, ty, w, h], [WP_THUMB_W, WP_THUMB_H], 22.0, [0.0; 4], 0.0, [26.0, 40.0, 0.42], alpha * f);
             }
             let thumb = entry.thumb.as_ref().and_then(|(id, url)| {
                 let found = d.pictures.find(&format!("thumb:{id}"));
@@ -2863,20 +2748,20 @@ impl SettingsScreen {
                 found
             });
             match thumb {
-                Some(t) => d.picture(t, tx, ty, w, h, alpha),
+                Some(t) => d.rounded_art(t, [tx, ty, w, h], 22.0 * scale, alpha),
                 None => {
-                    let blank = Self::shape(d, "set:thumb", WP_THUMB_W, WP_THUMB_H, 22.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 0.1], rim: 0.0, shadow: None });
-                    d.picture(blank, tx, ty, w, h, alpha);
+                    Self::control_plate(d, [tx, ty, w, h], [WP_THUMB_W, WP_THUMB_H], 22.0, [1.0, 1.0, 1.0, 0.1], 0.0, [0.0; 3], alpha);
                     if let Some(plain) = &entry.plain {
                         let pw = self.measure(d, plain, &WP_PLAIN);
-                        Self::write_scaled(d, plain, &WP_PLAIN, tx + w / 2.0 - pw * scale / 2.0, ty + h / 2.0 + 9.0 * scale, scale, alpha);
+                        let (bx, by, bw, bh) = wallpaper_tile_box(x, y, f, 1.0);
+                        let ink_scale = 1.0 + 0.1 * f;
+                        Self::write_scaled(d, plain, &WP_PLAIN, bx + bw / 2.0 - pw * ink_scale / 2.0, by + bh / 2.0 + 9.0 * ink_scale, ink_scale, alpha);
                     }
                 }
             }
             if entry.on {
-                let tick = Self::shape(d, "set:tick", 38.0, 38.0, 19.0, 0.0, ShapeLook { fill: [1.0, 1.0, 1.0, 1.0], rim: 0.0, shadow: None });
                 let (kx, ky) = (tx + w - (12.0 + 38.0) * scale, ty + 12.0 * scale);
-                d.picture(tick, kx, ky, 38.0 * scale, 38.0 * scale, alpha);
+                Self::control_plate(d, [kx, ky, 38.0 * scale, 38.0 * scale], [38.0; 2], 19.0, [1.0; 4], 0.0, [0.0; 3], alpha);
                 let mark = d.glyph(TICK, 26, 2.8);
                 d.inked_picture(mark, kx + 6.0 * scale, ky + 6.0 * scale, 26.0 * scale, 26.0 * scale, [0.0, 0.0, 0.0, alpha]);
             }
@@ -2921,7 +2806,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_rows_match_control_center_focus_and_only_confirm_on_release() {
+    fn settings_rows_keep_shared_focus_timing_and_only_confirm_on_release() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
         let mut reference = Spring::still(0.0);
         let timing = screen.row_timing;
@@ -2939,7 +2824,7 @@ mod tests {
         assert_eq!(screen.page(), Page::Root);
         screen.press_button(row, 890);
         assert!(!screen.press.held(row));
-        assert_eq!(PressShape::Bar.axes(depth * screen.press.sample_for(row, 1100)), (1.0, 1.0));
+        assert_eq!(PressShape::Bar.axes(depth * screen.press.sample_for(row, 1120)), (1.0, 1.0));
     }
 
     #[test]
@@ -2994,7 +2879,7 @@ mod tests {
             assert!(screen.reordering, "reordering starts without waiting for the visual");
             assert_eq!(screen.press_scale(target, 233), just_before_release);
             assert!(screen.press_scale(target, 266) > just_before_release);
-            assert_eq!(screen.press_scale(target, 389), 1.0);
+            assert_eq!(screen.press_scale(target, 463), 1.0);
         }
     }
 
@@ -3593,13 +3478,8 @@ mod tests {
         let [wx, _, ww, wh] = wallpaper_header_control();
         let (last_card_x, _, last_card_w, _) = wallpaper_tile_box(wallpaper_cell_x(WP_COLUMNS - 1), WP_GRID_TOP, 0.0, 1.0);
         assert_eq!((wx, ww, wh), (last_card_x, last_card_w, h));
-        let chips = wallpaper_header_segments(2);
-        assert_eq!(chips, [(wx + CHIP_INSET_X, 170.0), (wx + CHIP_INSET_X + 170.0, 170.0)]);
-        for (left, width) in chips {
-            let [left, _, width, _] = PressShape::Bar.focus_rect(left + width / 2.0, cy, width, CHIP_H, 1.0);
-            assert!(left >= wx && left + width <= wx + ww);
-        }
-        assert_eq!(wallpaper_header_segments(1), [(wx + CHIP_INSET_X, ww - 2.0 * CHIP_INSET_X)]);
+        assert_eq!(wallpaper_header_segments(2), [(wx, ww / 2.0), (wx + ww / 2.0, ww / 2.0)]);
+        assert_eq!(wallpaper_header_segments(1), [(wx, ww)]);
         assert!(wallpaper_header_segments(0).is_empty());
     }
 

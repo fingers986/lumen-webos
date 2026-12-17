@@ -30,16 +30,6 @@ fn swept(bg: [f32; 3], card: &Card, x: f32, y: f32) -> [f32; 3] {
     bg.map(|c| c * (1.0 - a) + light)
 }
 
-fn corner_cover(card: &Card, x: f32, y: f32) -> f32 {
-    if card.radius <= 0.0 {
-        return 1.0;
-    }
-    let (hw, hh) = (card.w as f32 / 2.0, card.h as f32 / 2.0);
-    let q = ((x - hw).abs() - (hw - card.radius), (y - hh).abs() - (hh - card.radius));
-    let d = (q.0.max(0.0).powi(2) + q.1.max(0.0).powi(2)).sqrt() + q.0.max(q.1).min(0.0) - card.radius;
-    (0.5 - d).clamp(0.0, 1.0)
-}
-
 const STRETCHED: f32 = 1.2;
 
 fn crisp(ink: [f32; 4]) -> [f32; 4] {
@@ -84,12 +74,12 @@ pub fn channel_card(fonts: &Fonts, name: &str, logo: Option<&str>, card: &Card) 
     let bg = colour_of(name);
     let mut rgba = vec![0u8; card.w * card.h * 4];
     let mut put = |x: usize, y: usize, rgb: [f32; 3]| {
-        let a = corner_cover(card, x as f32 + 0.5, y as f32 + 0.5);
         let at = (y * card.w + x) * 4;
         for c in 0..3 {
-            rgba[at + c] = (rgb[c].clamp(0.0, 1.0) * a * 255.0) as u8;
+            rgba[at + c] = (rgb[c].clamp(0.0, 1.0) * 255.0) as u8;
         }
-        rgba[at + 3] = (a * 255.0) as u8;
+        // The Guide masks the live edge after placement, not in the cached art.
+        rgba[at + 3] = 255;
     };
     let picture = logo.and_then(decoded);
     let mut ink = vec![[0.0f32; 4]; card.w * card.h];

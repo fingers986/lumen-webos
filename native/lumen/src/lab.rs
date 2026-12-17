@@ -46,7 +46,7 @@ const fn slider(name: &'static str, label: &'static str, min: f32, max: f32, ste
     Control::Slider { name, label, min, max, step }
 }
 
-pub const CONTROLS: [Control; 20] = [
+pub const CONTROLS: [Control; 19] = [
     Control::Switch(Toggle::Liquid, "Liquid glass"),
     Control::Switch(Toggle::Focus, "Show focus"),
     Control::Switch(Toggle::Moving, "Move focus by itself"),
@@ -58,7 +58,6 @@ pub const CONTROLS: [Control; 20] = [
     slider("magnify", "Magnify", -0.2, 0.2, 0.01),
     slider("liquid_blur", "Blur, liquid glass", 0.0, 4.0, 0.05),
     slider("glass_passes", "Blur passes", 1.0, 8.0, 1.0),
-    slider("frost", "Frost", 0.0, 0.6, 0.01),
     slider("tint", "Dark tint", 0.0, 1.0, 0.02),
     slider("saturate", "Colour boost", 0.0, 3.0, 0.05),
     slider("brighten", "Brightness", 0.0, 3.0, 0.05),
@@ -71,7 +70,7 @@ pub const CONTROLS: [Control; 20] = [
 const LEFT_COLUMN: usize = 10;
 pub const BUTTONS: [&str; 4] = ["Exit", "New wallpaper", "Hide controls", "Reset"];
 
-pub const GLASS_LOOK: [&str; 20] = ["bend", "bezel", "edge_shape", "side_width", "side_bend", "magnify", "liquid_blur", "glass_halvings", "glass_passes", "frost", "tint", "saturate", "brighten", "glass_shadow", "specular", "light_angle", "rim_light", "sheen", "glow", "finish"];
+pub const GLASS_LOOK: [&str; 19] = ["bend", "bezel", "edge_shape", "side_width", "side_bend", "magnify", "liquid_blur", "glass_halvings", "glass_passes", "tint", "saturate", "brighten", "glass_shadow", "specular", "light_angle", "rim_light", "sheen", "glow", "finish"];
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Outcome {
@@ -404,7 +403,7 @@ impl Lab {
             let depth = self.feedback.sample_for(target, now) * d.look.row_press_depth;
             let (px, py) = PressShape::Bar.axes(depth);
             let (fx, fy) = PressShape::Bar.focus_axes(w, BUTTON_H, self.lift.at(target, now));
-            let scale = PressShape::text_scale(fx * px, fy * py);
+            let scale = PressShape::focus_ink_scale(fx, fy);
             let (cx, cy) = (x + w / 2.0, BUTTONS_Y + BUTTON_H / 2.0);
             let (w, h) = (w * fx * px, BUTTON_H * fy * py);
             d.fill(cx - w / 2.0, cy - h / 2.0, w, h, h / 2.0, if focused { [0.95, 0.95, 0.96, 1.0] } else { [1.0, 1.0, 1.0, 0.14] });
@@ -458,8 +457,9 @@ impl Lab {
                     let x = track + (60.0 - w) / 2.0;
                     d.fill(x, middle - h / 2.0, w, h, h / 2.0, if on { [0.20, 0.62, 0.36, 1.0] } else { [1.0, 1.0, 1.0, 0.22] });
                     let inset = 3.0;
-                    let knob = h - 2.0 * inset;
-                    let kx = if on { x + w - inset - knob } else { x + inset };
+                    let knob = 32.0 * fy - 2.0 * inset;
+                    let ink_x = track + (60.0 - 60.0 * fx) / 2.0;
+                    let kx = if on { ink_x + 60.0 * fx - inset - knob } else { ink_x + inset };
                     d.fill(kx, middle - knob / 2.0, knob, knob, knob / 2.0, [0.96, 0.96, 0.97, 1.0]);
                     if let Some(text) = d.text(if on { "On" } else { "Off" }, &VALUE) {
                         text.draw(d, track + TRACK_W + 24.0, middle + 7.0, 1.0);

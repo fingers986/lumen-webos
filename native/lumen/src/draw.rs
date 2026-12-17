@@ -7,7 +7,6 @@ use crate::text::{inked, Fonts, Line, Shadow};
 use std::collections::HashMap;
 use std::ffi::CString;
 
-pub(crate) const HOME_DARK_GLASS_TINT: f32 = 0.0;
 
 const GLASS_SHADOW_SIDE: f32 = 19.0;
 const GLASS_SHADOW_ABOVE: f32 = 11.0;
@@ -27,6 +26,8 @@ pub struct Programs {
     pub tile: Program,
     pub picture: Program,
     glass_picture: Program,
+    rounded_art: Program,
+    plate: Program,
     pub glass: Program,
     pub liquid: Program,
     pub ink: Program,
@@ -269,6 +270,8 @@ impl Draw {
             tile: Program::fadable("tile", shaders::TILE_FRAGMENT),
             picture: Program::fadable("picture", shaders::PICTURE_FRAGMENT),
             glass_picture: Program::fadable("glass picture", shaders::GLASS_PICTURE_FRAGMENT),
+            rounded_art: Program::fadable("rounded artwork", shaders::ROUNDED_ART_FRAGMENT),
+            plate: Program::fadable("analytic plate", shaders::PLATE_FRAGMENT),
             glass: Program::fadable("glass", shaders::GLASS_FRAGMENT),
             liquid: Program::new("liquid", shaders::LIQUID_FRAGMENT),
             ink: Program::fadable("ink", shaders::INK_FRAGMENT),
@@ -357,38 +360,49 @@ impl Draw {
         }
     }
 
-    pub fn plate(&mut self, p: &Plate, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
-        let margin = (p.shadow[0].abs() + p.shadow[1]).ceil();
-        let key = format!("plate:{}:{}:{:?}:{}:{:?}:{}", p.h, p.radius, p.fill, p.rim, p.shadow, p.ring);
-        let picture = match self.pictures.find(&key) {
-            Some(picture) => picture,
-            None => {
-                let made = plate_picture(p, margin);
-                let picture = self.gfx.upload_rgba(&made.rgba, made.w, made.h);
-                self.keep(&key, picture);
-                picture
-            }
-        };
-        let s = h / p.h;
-        let (m, cap) = (margin * s, (p.radius + margin) * s);
-        let pw = picture.w as f32;
-        let cap_u = (p.radius + margin) / pw;
-        let (top, tall) = (y - m, h + 2.0 * m);
-        let piece = |d: &Draw, from_u: f32, to_u: f32, at: f32, width: f32| {
-            if width <= 0.0 {
-                return;
-            }
-            let full = width / (to_u - from_u);
-            d.p.picture.bind(0, c"u_tex", picture.tex);
-            d.p.picture.set4(c"u_box", at - from_u * full, top, full, tall);
-            d.p.picture.set1(c"u_alpha", alpha);
-            d.gfx.quad(&d.p.picture, at, top, width, tall);
-        };
-        let left = x - m;
-        let middle = (w + 2.0 * m - 2.0 * cap).max(0.0);
-        piece(self, 0.0, cap_u, left, cap);
-        piece(self, cap_u, 1.0 - cap_u, left + cap, middle);
-        piece(self, 1.0 - cap_u, 1.0, left + cap + middle, cap);
+    fn screen_pixel(&self) -> [f32; 2] {
+        if self.gfx.drawing_layer() { [1.0, 1.0] }
+        else { [DESIGN_W / self.gfx.screen_w.max(1) as f32, DESIGN_H / self.gfx.screen_h.max(1) as f32] }
+    }
+
+    pub fn plate(&self, style: &Plate, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+        self.paint_plate(style, [x, y, w, h], h / style.h, alpha, false);
+    }
+
+    pub(crate) fn settings_plate(&self, style: &Plate, rect: [f32; 4], width_scale: f32, alpha: f32) {
+        self.paint_plate(style, rect, width_scale, alpha, true);
+    }
+
+    fn paint_plate(&self, style: &Plate, [x, y, w, h]: [f32; 4], sx: f32, alpha: f32, settings: bool) {
+        if w <= 0.0 || h <= 0.0 || sx <= 0.0 || alpha <= 0.0 { return; }
+        let sy = h / style.h;
+        let [px, py] = self.screen_pixel();
+        let p = &self.p.plate;
+        p.activate();
+        p.set4(c"u_box", x, y, w, h);
+        p.set2(c"u_inverse_scale", 1.0 / sx, 1.0 / sy);
+        p.set2(c"u_pixel", px, py);
+        p.set4(c"u_style", style.radius, style.rim, style.ring, if settings { 1.0 } else { 0.0 });
+        let [r, g, b, a] = style.fill;
+        p.set4(c"u_fill", r, g, b, a);
+        p.set3(c"u_shadow", style.shadow);
+        p.set1(c"u_alpha", alpha);
+        let shadow_pad = if style.shadow[2] > 0.0 { style.shadow[0].abs() + style.shadow[1] } else { 0.0 };
+        let (mx, my) = (shadow_pad * sx + px, shadow_pad * sy + py);
+        self.gfx.quad(p, x - mx, y - my, w + 2.0 * mx, h + 2.0 * my);
+    }
+
+    /// Soft-mask the shape at its final position; keep the artwork itself cached.
+    pub(crate) fn rounded_art(&self, picture: Tex, [x, y, w, h]: [f32; 4], radius: f32, alpha: f32) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 { return; }
+        let p = &self.p.rounded_art;
+        let [px, py] = self.screen_pixel();
+        p.bind(0, c"u_tex", picture.tex);
+        p.set4(c"u_box", x, y, w, h);
+        p.set2(c"u_pixel", px, py);
+        p.set1(c"u_radius", radius);
+        p.set1(c"u_alpha", alpha);
+        self.gfx.quad(p, x - px, y - py, w + 2.0 * px, h + 2.0 * py);
     }
 
     pub fn glyph(&mut self, path: &str, size: i32, width: f32) -> Tex {
@@ -482,16 +496,11 @@ impl Draw {
         self.gfx.quad(p, x, y, w, h);
     }
 
-    pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, scene: Option<GlassScene>, dark: bool, paint: impl FnOnce(&mut Self)) {
+    pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, scene: Option<GlassScene>, paint: impl FnOnce(&mut Self)) {
         let before = std::mem::replace(&mut self.glass_wallpaper_fade, fade);
         let before_veil = std::mem::replace(&mut self.glass_home_veil, veil);
         let before_scene = std::mem::replace(&mut self.glass_home_scene, scene);
-        let before_tint = self.look.tint;
-        if dark && self.liquid && !self.see_through {
-            self.look.tint = HOME_DARK_GLASS_TINT;
-        }
         paint(self);
-        self.look.tint = before_tint;
         self.glass_wallpaper_fade = before;
         self.glass_home_veil = before_veil;
         self.glass_home_scene = before_scene;
@@ -539,14 +548,14 @@ impl Draw {
         p.set4(c"u_glass_uv", sx, sy, dx, dy);
         p.set4(c"u_box", g.x, g.y, g.w, g.h);
         let blur = if self.liquid { 1.0 } else { g.blur };
-        p.set1(c"u_overlay_frost", if self.see_through { 1.0 } else { 0.0 });
-        p.set1(c"u_panel_frost", if self.liquid && !self.see_through { 1.0 } else { 0.0 });
+        p.set1(c"u_live_tint", if self.see_through { 1.0 } else { 0.0 });
+        p.set1(c"u_liquid_finish", if self.liquid { 1.0 } else { 0.0 });
         p.set4(c"u_look", g.radius, blur, g.sheen * self.look.sheen, g.rim * self.look.rim_light);
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
         p.set1(c"u_alpha", g.alpha);
         p.set1(c"u_shadow_strength", self.look.glass_shadow);
         p.set2(c"u_bend", self.bend(), self.look.bezel);
-        p.set4(c"u_shape", self.look.edge_shape, self.magnify(), self.look.frost, self.look.glow);
+        p.set3(c"u_shape", [self.look.edge_shape, self.magnify(), self.look.glow]);
         let [lx, ly] = self.light();
         p.set3(c"u_light", [lx, ly, self.look.specular]);
         p.set2(c"u_side", self.look.side_width, self.look.side_bend);
@@ -561,7 +570,7 @@ impl Draw {
         let merge = self.look.msg_merge;
         let source = if overlay {
             // Nothing in this GL framebuffer is the TV's video or another
-            // app. Keep a premultiplied frost over the compositor's surface.
+            // app. Apply the same dark tint over the compositor, without blur.
             backdrop.clear(self);
             LiquidSource::Overlay
         } else {
@@ -569,16 +578,7 @@ impl Draw {
                 .and_then(|rect| self.gfx.capture_screen(&mut backdrop.capture, rect))
                 .map(|uv| {
                     let scene = backdrop.capture;
-                    let steps = if self.liquid {
-                        let reach = self.look.liquid_blur;
-                        (2.0 * reach / scene.w as f32, 2.0 * reach / scene.h as f32)
-                    } else {
-                        // Same spacing as the ordinary panel's kernel, but
-                        // expressed in this smaller screen-space crop.
-                        (3.5 * uv[0] / DESIGN_W, 3.5 * uv[1].abs() / DESIGN_H)
-                    };
-                    let filtered = self.soften_scene(scene, &mut backdrop.filter, steps).unwrap_or(scene);
-                    (filtered, uv)
+                    self.soften_panel_scene((scene, uv), &mut backdrop.filter).unwrap_or((scene, uv))
                 });
             scene.map_or(LiquidSource::Wallpaper(None), LiquidSource::Scene)
         };
@@ -615,7 +615,7 @@ impl Draw {
             }
         }
         let p = &self.p.liquid;
-        let notice_frost = matches!(&source, LiquidSource::Overlay);
+        let live_tint = matches!(&source, LiquidSource::Overlay);
         let (backdrop, [sx, sy, dx, dy], (previous, fade), overlay) = match source {
             LiquidSource::Wallpaper(previous) => (
                 self.glass_backdrop, [1.0, 1.0, 0.0, 0.0],
@@ -633,13 +633,13 @@ impl Draw {
         p.set4v(c"u_kind", &kind);
         p.set4v(c"u_blob", &blobs);
         p.set1(c"u_count", shown.len() as f32);
-        p.set4(c"u_join", merge.max(0.5), list_merge.max(0.5), self.look.cc_point, if notice_frost { 1.0 } else { 0.0 });
+        p.set4(c"u_join", merge.max(0.5), list_merge.max(0.5), self.look.cc_point, if live_tint { 1.0 } else { 0.0 });
         let full = if overlay { -1.0 } else if self.liquid { 1.0 } else { 0.0 };
         p.set4(c"u_look", 0.0, full, self.look.sheen, self.look.rim_light);
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
         p.set1(c"u_shadow_strength", self.look.glass_shadow);
         p.set2(c"u_bend", self.bend(), self.look.bezel);
-        p.set4(c"u_shape", self.look.edge_shape, self.magnify(), self.look.frost, self.look.glow);
+        p.set3(c"u_shape", [self.look.edge_shape, self.magnify(), self.look.glow]);
         let [lx, ly] = self.light();
         p.set3(c"u_light", [lx, ly, self.look.specular]);
         p.set2(c"u_side", self.look.side_width, self.look.side_bend);
@@ -822,42 +822,6 @@ impl Draw {
     }
 }
 
-fn plate_picture(p: &Plate, margin: f32) -> Decoded {
-    let (w, h) = ((2.0 * (p.radius + margin) + 2.0) as usize, (p.h + 2.0 * margin) as usize);
-    let half = [(w as f32 - 2.0 * margin) / 2.0, p.h / 2.0];
-    let r = p.radius.min(half[0]).min(half[1]);
-    let sdf = |x: f32, y: f32| {
-        let q = [x.abs() - (half[0] - r), y.abs() - (half[1] - r)];
-        let outside = (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2)).sqrt();
-        let normal = if q[0] > 0.0 && q[1] > 0.0 { [q[0].signum() * x.signum() * q[0] / outside, y.signum() * q[1] / outside] } else if q[0] > q[1] { [x.signum(), 0.0] } else { [0.0, y.signum()] };
-        (outside + q[0].max(q[1]).min(0.0) - r, normal)
-    };
-    let mut rgba = vec![0u8; w * h * 4];
-    for py in 0..h {
-        for px in 0..w {
-            let (cx, cy) = (px as f32 + 0.5 - w as f32 / 2.0, py as f32 + 0.5 - h as f32 / 2.0);
-            let (d, n) = sdf(cx, cy);
-            let cover = (0.5 - d).clamp(0.0, 1.0) - if p.ring > 0.0 { (0.5 - d - p.ring).clamp(0.0, 1.0) } else { 0.0 };
-            let (sd, _) = sdf(cx, cy - p.shadow[0]);
-            let blur = p.shadow[1].max(1.0);
-            let shadow = p.shadow[2] * (1.0 - ((sd + 0.6 * blur) / (1.6 * blur)).clamp(0.0, 1.0)).powi(2);
-            let edge = 1.0 - ((-d - 0.5) / 1.5).clamp(0.0, 1.0);
-            let rim = p.rim * edge * (0.45 * (-n[1]).max(0.0) + 0.2 * (-n[0]).max(0.0));
-            let fill_a = p.fill[3] + (1.0 - p.fill[3]) * rim;
-            let fill_rgb: Vec<f32> = (0..3).map(|c| (p.fill[c] * p.fill[3] * (1.0 - rim) + rim) / fill_a.max(0.0001)).collect();
-            let a_shape = fill_a * cover;
-            let out_a = a_shape + (1.0 - a_shape) * shadow;
-            let at = (py * w + px) * 4;
-            for c in 0..3 {
-                rgba[at + c] = ((fill_rgb[c] * a_shape).clamp(0.0, 1.0) * 255.0) as u8;
-            }
-            rgba[at + 3] = (out_a.clamp(0.0, 1.0) * 255.0) as u8;
-        }
-    }
-    Decoded { rgba, w: w as i32, h: h as i32 }
-}
-
-
 #[cfg(test)]
 mod panel_blur_tests {
     use super::*;
@@ -878,7 +842,7 @@ mod panel_blur_tests {
     }
 
     #[test]
-    fn captured_liquid_glass_uses_the_wallpaper_blur_setting_instead_of_frosted_blur() {
+    fn captured_liquid_glass_uses_the_stronger_shared_wallpaper_blur() {
         let look = Look::defaults();
         let (w, h) = (480, 540);
         let right_half = [2.0, -1.0, -1.0, 1.0];
@@ -886,8 +850,9 @@ mod panel_blur_tests {
         let ordinary = panel_blur_steps(false, look.liquid_blur, w, h, right_half);
         // A right-half capture samples at the same pixel spacing as the full
         // wallpaper's half-resolution texture.
-        assert_eq!(liquid, (0.1 / w as f32, 0.1 / h as f32));
-        assert!(liquid.0 < ordinary.0 / 10.0 && liquid.1 < ordinary.1 / 10.0);
+        assert_eq!(liquid, (1.25 / w as f32, 1.25 / h as f32));
+        let old = panel_blur_steps(true, 0.1, w, h, right_half);
+        assert!(liquid.0 > 10.0 * old.0 && liquid.1 > 10.0 * old.1);
         assert_eq!(ordinary, (3.5 / (DESIGN_W * 0.5), 3.5 / DESIGN_H));
         assert_eq!(panel_blur_steps(true, 0.0, w, h, right_half), (0.0, 0.0));
         assert_eq!(panel_blur_steps(false, 0.0, w, h, right_half), ordinary);

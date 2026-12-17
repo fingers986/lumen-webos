@@ -166,21 +166,22 @@ const INFO_LINE: Style = Style { px: 22, weight: "500", spacing_em: 0.0, feature
 const INFO_TITLE: Style = Style { px: 32, weight: "600", spacing_em: -0.015, feature: "", ink: WHITE, shadows: &INFO_SHADOW };
 
 const SLIDERS: &str = "M4 7h8M16 7h4M4 17h4M12 17h8M12 4.5v5M8 14.5v5";
-const GEAR: &str = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
-const INPUTS: &str = "M3.5 7.5h17v7.2a2 2 0 0 1-2 2h-3.2l-1 2.3H9.7l-1-2.3H5.5a2 2 0 0 1-2-2zM8 10.5v2.4M12 10.5v2.4M16 10.5v2.4";
+pub(crate) const GEAR: &str = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
+pub(crate) const INPUTS: &str = "M3.5 7.5h17v7.2a2 2 0 0 1-2 2h-3.2l-1 2.3H9.7l-1-2.3H5.5a2 2 0 0 1-2-2zM8 10.5v2.4M12 10.5v2.4M16 10.5v2.4";
 const EDIT_HOME: &str = "M4 4h16q1 0 1 1v11q0 1-1 1H4q-1 0-1-1V5q0-1 1-1zM8 20h8";
 const MENU_NEXT: &str = "m9 5 7 7-7 7";
 const MINUS: &str = "M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM8 12h8";
 const FOLDER: &str = "M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z";
 const OPEN_DOT: f32 = 10.0;
 const BELL: &str = "M18 9a6 6 0 0 0-12 0v4c0 1.4-.8 2.8-2 4h16c-1.2-1.2-2-2.6-2-4zM10 20a2 2 0 0 0 4 0";
+// Left to right; these indices also drive D-pad focus, the pointer and panel anchors.
 const NOTIFICATIONS_BUTTON: usize = 0;
-pub const CONTROLS_BUTTON: usize = 1;
-const SETTINGS_BUTTON: usize = 2;
-pub const INPUTS_BUTTON: usize = 3;
+pub const INPUTS_BUTTON: usize = 1;
+pub const CONTROLS_BUTTON: usize = 2;
+const SETTINGS_BUTTON: usize = 3;
 pub const TOP_ITEMS: [(&str, &str, &str); 4] = [
-    ("notifications", "Notifications", BELL), ("controls", "Control Center", SLIDERS),
-    ("settings", "Settings", GEAR), ("inputs", "Inputs", INPUTS),
+    ("notifications", "Notifications", BELL), ("inputs", "Inputs", INPUTS),
+    ("controls", "Control Center", SLIDERS), ("settings", "Settings", GEAR),
 ];
 
 #[derive(Clone, PartialEq, Debug)]
@@ -1160,8 +1161,18 @@ fn shortcut_icon_pose(at: usize, open: f32) -> (f32, f32) {
             let from = middle + if at == CONTROLS_BUTTON { -16.0 } else { 16.0 };
             (from + (end - from) * open, 1.0)
         }
-        NOTIFICATIONS_BUTTON => (shortcut_tray_rect(open)[0] + PILL / 2.0, ((open - 0.48) / 0.52).clamp(0.0, 1.0)),
-        _ => (end, ((open - 0.48) / 0.52).clamp(0.0, 1.0)),
+        // Reveal each new icon only when it fits. The bell follows the tray's
+        // left end but must not pass through the Inputs icon on its way out.
+        NOTIFICATIONS_BUTTON => {
+            let left = shortcut_tray_rect(open)[0];
+            let cx = left + PILL / 2.0;
+            let room = pill_left(INPUTS_BUTTON) + PILL / 2.0 - cx;
+            (cx, ((room - 32.0) / (PILL + PILL_GAP - 32.0)).clamp(0.0, 1.0))
+        }
+        _ => {
+            let room = end - shortcut_tray_rect(open)[0];
+            (end, ((room - 16.0) / (PILL / 2.0 + PILL + PILL_GAP - 16.0)).clamp(0.0, 1.0))
+        }
     }
 }
 
@@ -3412,7 +3423,12 @@ impl Home {
         let scale = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
             .map_or(1.0, |press| press.painted_scale(LaunchTile::Home, self.shows_tile_focus() && at == self.focus, f, now));
         let (x, y, w, h) = centred_tile_box((x + w / 2.0, y + h / 2.0), (w * scale, h * scale));
-        if scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
+        // Keep the stationary cache, but don't resample the baked rim in flight.
+        // The Dock retains its existing renderer.
+        let travelling = !self.dock && (self.shift.busy(now) || self.drop.busy(now)
+            || self.rows_at.get(row).is_some_and(|a| a.busy(now)) || self.row_pull.busy(now)
+            || self.order_slides.get(&tile.app.id).is_some_and(|s| s.active(now)));
+        if !travelling && scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
             return d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, rw, rh, 1.0);
         }
@@ -3432,20 +3448,16 @@ impl Home {
     }
 
     fn bar_uniforms(&self, d: &Draw, program: &crate::gfx::Program, gloss: Tex, plate: (f32, f32, f32, f32), veiled: f32, fade: f32) {
-        program.bind(0, c"u_glass", self.glass.tex);
-        program.bind(1, c"u_veil", self.veil.tex);
+        // Dock refraction must use the original sharp wallpapers on both
+        // ends of a fade, never either of Home's blurred textures.
+        program.bind(0, c"u_glass", self.sharp.tex);
         program.bind(2, c"u_gloss", gloss.tex);
-        let from = &self.fading_from;
-        let glass = if from.glass.tex != 0 { from.glass } else { self.glass };
-        let veil = if from.veil.tex != 0 { from.veil } else { self.veil };
-        program.bind(4, c"u_prev_glass", glass.tex);
-        program.bind(5, c"u_prev_veil", veil.tex);
+        let old = if self.fading_from.sharp.tex != 0 { self.fading_from.sharp } else { self.sharp };
+        program.bind(4, c"u_prev_glass", old.tex);
         program.set1(c"u_wall_fade", fade);
-        program.set1(c"u_t", veiled);
+        program.set1(c"u_t", 1.0 - VEIL_TINT * veiled);
         program.set4(c"u_plate", plate.0, plate.1, plate.2, plate.3);
-        let tint = if d.liquid && !self.dock { crate::draw::HOME_DARK_GLASS_TINT } else { d.look.tint };
-        program.set3(c"u_tone", [d.look.saturate, d.look.brighten, tint]);
-        program.set1(c"u_frost", d.look.frost);
+        program.set3(c"u_tone", [d.look.saturate, d.look.brighten, d.look.tint]);
         program.set1(c"u_clear", if self.dock { 1.0 } else { 0.0 });
         program.set3(c"u_mag", [BAR_X + BAR_W / 2.0, plate.1 + plate.3 / 2.0, d.magnify()]);
     }
@@ -3744,7 +3756,7 @@ impl Home {
                 d.fill(cx - highlight / 2.0, cy - highlight / 2.0, highlight, highlight, highlight / 2.0,
                     [1.0, 1.0, 1.0, focus_alpha * 0.25]);
             }
-            let g = (24.0 + 4.0 * open) * focus_x * press;
+            let g = (24.0 + 4.0 * open) * focus_x;
             let icon = d.glyph(glyph, 28, 1.8);
             d.inked_picture(icon, cx - g / 2.0, cy - g / 2.0, g, g, [1.0, 1.0, 1.0, (0.68 + 0.32 * focus * open) * opacity]);
             if hit_enabled && expanded && open >= 0.94 {
@@ -3847,7 +3859,7 @@ impl Home {
                 self.pointer_region(PointerRegion::Menu(i, *item)).filter(|_| !self.reduce_motion)
                     .map_or((1.0, 1.0), |target| PressShape::Bar.axes(self.button_press.sample_for(target, now) * d.look.row_press_depth))
             } else { (1.0, 1.0) };
-            let text_scale = panel_scale * PressShape::text_scale(fx * px, fy * py);
+            let content_scale = panel_scale * PressShape::focus_ink_scale(fx, fy);
             let (hit_w, hit_h) = ((MENU_W - 2.0 * MENU_PAD) * panel_scale, MENU_ITEM_H * panel_scale);
             let (w, h) = (hit_w * fx * px, hit_h * fy * py);
             let (cx, cy) = (left + MENU_W / 2.0 * panel_scale,
@@ -3871,7 +3883,7 @@ impl Home {
                 (false, true) => &MENU_WARN,
                 (false, false) => &MENU_NAME,
             };
-            let scale = text_scale;
+            let scale = content_scale;
             let glyph = match item {
                 MenuItem::Edit => Some(EDIT_HOME),
                 MenuItem::Uninstall | MenuItem::Remove => Some(MINUS),
@@ -3879,18 +3891,20 @@ impl Home {
                 _ => Some(FOLDER),
             };
             let ink = [style.ink[0], style.ink[1], style.ink[2], alpha];
-            let content = x + 15.0 * scale;
+            let ink_width = hit_w * fx;
+            let ink_left = cx - ink_width / 2.0;
+            let content = ink_left + 15.0 * scale;
             if let Some(path) = glyph {
                 let icon = d.glyph(path, 32, 1.8);
                 d.inked_picture(icon, content, cy - 16.0 * scale, 32.0 * scale, 32.0 * scale, ink);
             }
             if *item == MenuItem::AddToFolder {
                 let icon = d.glyph(MENU_NEXT, 24, 1.8);
-                d.inked_picture(icon, x + w - 31.0 * scale, cy - 12.0 * scale, 24.0 * scale, 24.0 * scale, ink);
+                d.inked_picture(icon, ink_left + ink_width - 31.0 * scale, cy - 12.0 * scale, 24.0 * scale, 24.0 * scale, ink);
             }
             let label = self.menu_label(*item);
             if let Some(text) = d.text(label, style) {
-                let ink_scale = scale.min((w - 92.0 * scale) / text.advance.max(1.0));
+                let ink_scale = scale.min((ink_width - 92.0 * scale) / text.advance.max(1.0));
                 text.draw_scaled(d, content + 46.0 * scale, cy + 8.0 * ink_scale, ink_scale, alpha);
             }
         }
@@ -4019,7 +4033,7 @@ impl Home {
 
     fn draw_local_glass(&self, d: &mut Draw, glass: &Glass, scene: Option<GlassScene>, now: u32) {
         let (fade, veil) = (self.glass_wallpaper_fade_at(now), self.glass_home_veil_at(now));
-        d.with_home_glass(fade, veil, scene, false, |d| d.glass(glass));
+        d.with_home_glass(fade, veil, scene, |d| d.glass(glass));
     }
 
     fn dim(&self, d: &Draw, alpha: f32) {
@@ -4339,7 +4353,7 @@ impl Home {
                     None
                 };
                 self.draw_local_glass(d, &glass, scene, now);
-                let g = TILE_H * 0.58 * scale;
+                let g = TILE_H * 0.58 * base_w / TILE_W;
                 let icon = d.glyph(GUIDE_GLYPH, (TILE_H * 0.58) as i32, 1.6);
                 d.inked_picture(icon, x + w / 2.0 - g / 2.0, y + h / 2.0 - g / 2.0, g, g, [INK_ON_PHOTO[0], INK_ON_PHOTO[1], INK_ON_PHOTO[2], 1.0]);
                 if f > 0.0 && !self.hide_names {
@@ -4350,7 +4364,8 @@ impl Home {
                 continue;
             }
             let icon = Self::channel_icon(d, &self.live[at].tile);
-            let resting = if f <= 0.0 && press == 1.0 { d.pictures.find(&resting_key(&self.live[at].tile.app.id, d.look.grid_shadow)) } else { None };
+            let travelling = self.live_offset.busy(now) || self.shift.busy(now) || self.drop.busy(now);
+            let resting = if !travelling && f <= 0.0 && press == 1.0 { d.pictures.find(&resting_key(&self.live[at].tile.app.id, d.look.grid_shadow)) } else { None };
             if let Some(resting) = resting {
                 d.picture(resting, left - TILE_MARGIN, top - TILE_MARGIN, TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN, 1.0);
             } else {
@@ -5852,9 +5867,21 @@ mod tests {
         for at in 0..TOP_ITEMS.len() {
             assert_eq!(shortcut_icon_pose(at, 1.0), (pill_left(at) + PILL / 2.0, 1.0));
         }
+        for step in 0..=100 {
+            let p = step as f32 / 100.0;
+            let visible: Vec<_> = (0..TOP_ITEMS.len()).map(|at| shortcut_icon_pose(at, p))
+                .filter(|&(_, alpha)| alpha > 0.0).map(|(x, _)| x).collect();
+            assert!(visible.windows(2).all(|pair| pair[1] - pair[0] >= 32.0));
+        }
         let mut home = Home::new();
         home.engaged = true;
         home.react(Key::Up);
+        home.react(Key::Right);
+        assert_eq!(home.react(Key::Ok), Some(Action::Top("settings")));
+        for action in ["controls", "inputs", "notifications"] {
+            home.react(Key::Left);
+            assert_eq!(home.react(Key::Ok), Some(Action::Top(action)));
+        }
         home.react(Key::Left);
         assert_eq!(home.react(Key::Ok), Some(Action::Top("notifications")));
     }
@@ -5888,7 +5915,8 @@ mod tests {
         assert_eq!(home.react(Key::Ok), Some(Action::Top("controls")));
         home.react(Key::Right);
         assert_eq!(home.react(Key::Ok), Some(Action::Top("settings")));
-        home.react(Key::Right);
+        home.react(Key::Left);
+        home.react(Key::Left);
         assert_eq!(home.react(Key::Ok), Some(Action::Top("inputs")));
         home.react(Key::Down);
         assert!(!home.top_shortcuts_expanded());

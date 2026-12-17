@@ -14,8 +14,7 @@ pub const TV_INPUT: &str = "tv-input";
 pub const POWER: &str = "M12 3.5v8M7 6.5a7.5 7.5 0 1 0 10 0";
 pub const EYE: &str = "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z";
 pub const GRID: &str = "M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z";
-pub const GEAR: &str = crate::home::TOP_ITEMS[1].2;
-pub const INPUTS: &str = crate::home::TOP_ITEMS[2].2;
+pub(crate) use crate::home::{GEAR, INPUTS};
 
 const LUMEN_IDS: [&str; 3] = ["com.samrenfrew.lumen", "com.samrenfrew.lumen.dev", "com.samrenfrew.lumen.native"];
 const NEEDS_SCRIPTS: &str = "Install the TV scripts first, in Settings > System > TV scripts. ";

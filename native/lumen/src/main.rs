@@ -197,6 +197,38 @@ impl RemoteHold {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SettingsRefresh {
+    apps: bool,
+    live: bool,
+    clock: bool,
+    wallpaper: bool,
+    wallpaper_fetch: bool,
+    weather: bool,
+    recents: bool,
+}
+
+impl SettingsRefresh {
+    fn between(before: &Settings, after: &Settings) -> Self {
+        let source = before.wallpaper_type != after.wallpaper_type;
+        let city = before.weather_city != after.weather_city;
+        Self {
+            apps: before.app_ids != after.app_ids || before.folders != after.folders || before.first_row != after.first_row,
+            live: before.live_tv_row != after.live_tv_row || before.live_channels != after.live_channels,
+            clock: before.clock_format != after.clock_format || before.show_am_pm != after.show_am_pm,
+            wallpaper: source || before.wallpaper_dim != after.wallpaper_dim
+                || before.print_look != after.print_look || before.captions != after.captions,
+            wallpaper_fetch: source || before.wallpaper_picks != after.wallpaper_picks
+                || before.new_wallpaper_on_launch != after.new_wallpaper_on_launch
+                || (after.wallpaper_type == "immich" && (before.immich_picks != after.immich_picks
+                    || before.immich_recent_days != after.immich_recent_days)),
+            weather: city || before.show_weather != after.show_weather || before.home_forecast != after.home_forecast
+                || before.saver_forecast != after.saver_forecast,
+            recents: !before.show_recents && after.show_recents,
+        }
+    }
+}
+
 struct HomeOrderPreview {
     moving: String,
     original: Vec<String>,
@@ -585,6 +617,24 @@ impl App {
         shown.sort_by_key(|item| places.get(item.id.as_str()).copied().unwrap_or(usize::MAX));
         self.home.folder_targets = self.settings.folders.iter().filter(|folder| !folder.app_ids.is_empty())
             .map(|folder| folder.name.clone()).collect();
+        self.apply_home_preferences();
+        self.home.set_apps(&mut self.draw, shown, self.settings.first_row, ticks(), animate_order);
+        if self.home_order_preview.is_some() && !self.home.reordering() {
+            self.home_order_preview = None;
+            return self.show_apps();
+        }
+        self.show_live();
+        self.redraw = true;
+        if !to_copy.is_empty() {
+            note!("icons: asking for {} the app cannot read", to_copy.len());
+            root::copy_icons(&to_copy, &store::path("icons"), |copied| match copied {
+                Ok(_) => post(|app| app.show_apps()),
+                Err(why) => note!("icons: {}", why),
+            });
+        }
+    }
+
+    fn apply_home_preferences(&mut self) {
         self.home.reduce_motion = self.settings.reduce_motion;
         if let Some(panel) = self.panel.as_mut() {
             panel.set_reduce_button_motion(self.settings.reduce_motion);
@@ -603,20 +653,6 @@ impl App {
         }
         self.home.weather_line = self.settings.show_weather;
         self.home.forecast = self.settings.home_forecast;
-        self.home.set_apps(&mut self.draw, shown, self.settings.first_row, ticks(), animate_order);
-        if self.home_order_preview.is_some() && !self.home.reordering() {
-            self.home_order_preview = None;
-            return self.show_apps();
-        }
-        self.show_live();
-        self.redraw = true;
-        if !to_copy.is_empty() {
-            note!("icons: asking for {} the app cannot read", to_copy.len());
-            root::copy_icons(&to_copy, &store::path("icons"), |copied| match copied {
-                Ok(_) => post(|app| app.show_apps()),
-                Err(why) => note!("icons: {}", why),
-            });
-        }
     }
 
     fn is_night(&self) -> bool {
@@ -746,13 +782,20 @@ impl App {
     }
 
     fn edit_settings(&mut self, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+        if self.save_settings_edit(change).is_some() {
+            self.show_apps();
+            self.show_live();
+        }
+    }
+
+    fn save_settings_edit(&mut self, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Option<Settings> {
         let mut whole = if self.saved.is_object() { self.saved.clone() } else { json!({"version": 1, "config": {}}) };
         let wrapped = whole.get("config").is_some_and(Value::is_object);
         let config = if wrapped { &mut whole["config"] } else { &mut whole };
-        let Some(map) = config.as_object_mut() else { return };
+        let map = config.as_object_mut()?;
         change(map);
         let text = serde_json::to_string_pretty(&whole).unwrap_or_default();
-        let Some(parsed) = Settings::parse(&text) else { return };
+        let parsed = Settings::parse(&text)?;
         if self.home_order_preview.is_some()
             && (parsed.app_ids != self.settings.app_ids || parsed.folders != self.settings.folders)
         {
@@ -760,15 +803,14 @@ impl App {
             self.home.cancel_reorder();
         }
         self.saved = whole;
-        self.settings = parsed;
+        let before = std::mem::replace(&mut self.settings, parsed);
         store::write(SETTINGS_FILE, text.as_bytes());
         root::write_shared_file(SETTINGS_FILE, &text, |written| {
             if let Err(why) = written {
                 note!("settings: not saved: {}", why);
             }
         });
-        self.show_apps();
-        self.show_live();
+        Some(before)
     }
 
     fn move_home_preview(&mut self, id: String, by: isize) {
@@ -1131,21 +1173,35 @@ impl App {
     }
 
     fn settings_changed(&mut self, changes: Vec<(String, Value)>) {
-        let grids_only = !changes.is_empty() && changes.iter()
-            .all(|(key, _)| matches!(key.as_str(), "appIds" | "sourceIds" | "liveChannels"));
-        self.edit_settings(|c| {
+        let Some(before) = self.save_settings_edit(|c| {
             for (name, value) in changes {
                 c.insert(name, value);
             }
-        });
-        // edit_settings already updates Home and Live. A grid change does
-        // not change the wallpaper, clock, weather or open-app state.
-        if grids_only { return; }
-        self.tick_clock();
-        self.show_wallpaper();
-        self.fetch_a_wallpaper_if_wanted();
-        self.ask_for_weather();
-        self.read_open_apps();
+        }) else { return; };
+        let refresh = SettingsRefresh::between(&before, &self.settings);
+        // A stationary switch used to re-decode/re-upload the wallpaper on
+        // confirmation and start a new background fade underneath Settings.
+        // Only refresh a surface or service whose inputs actually changed.
+        if refresh.apps {
+            self.show_apps(); // also refreshes Live when Home is present
+        } else {
+            self.apply_home_preferences();
+        }
+        if refresh.live && (!refresh.apps || (self.on_its_own() && self.side != Some(side_apps::Side::Dock))) {
+            self.show_live();
+        }
+        if refresh.wallpaper { self.show_wallpaper(); }
+        if refresh.clock { self.tick_clock(); }
+        if refresh.wallpaper_fetch { self.fetch_a_wallpaper_if_wanted(); }
+        if refresh.weather {
+            if before.weather_city != self.settings.weather_city {
+                self.home.weather = weather::kept(&self.settings.weather_city);
+                self.weather_asked_at = None;
+            }
+            self.ask_for_weather();
+        }
+        if refresh.recents { self.read_open_apps(); }
+        self.redraw = true;
     }
 
     fn queue_panel_button(&mut self, now: u32) -> bool {
@@ -2318,7 +2374,7 @@ impl App {
             // Only the Control Center over the actual app grid needs the
             // bounded lens. Its submenu draws in this same scoped pass.
             self.draw.with_grid_control_glass(controls && parent_scene.is_some(), |d| {
-                d.with_home_glass(fade, veil, parent_scene, controls, |d| panel.draw_with_submenu_scene(d, now, submenu_scene));
+                d.with_home_glass(fade, veil, parent_scene, |d| panel.draw_with_submenu_scene(d, now, submenu_scene));
             });
         }
         if self.panel.as_ref().is_some_and(|p| p.closed(now)) {
@@ -2935,6 +2991,33 @@ fn run() -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn static_non_wallpaper_switches_do_not_reload_background_or_rebuild_lists() {
+        let before = super::Settings::parse("{}").unwrap();
+        for (key, new) in [("hideNames", serde_json::json!(true)), ("reduceMotion", serde_json::json!(true)),
+            ("homeDockAfterIdle", serde_json::json!(true)), ("guidePreview", serde_json::json!(true)),
+            ("showAllApps", serde_json::json!(true)), ("ambientOn", serde_json::json!(true))] {
+            let mut config = serde_json::json!({});
+            config[key] = new;
+            let after = super::Settings::parse(&config.to_string()).unwrap();
+            assert_eq!(super::SettingsRefresh::between(&before, &after), super::SettingsRefresh::default(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_settings_change_refreshes_only_its_dependent_surface() {
+        let before = super::Settings::parse("{}").unwrap();
+        let after = super::Settings::parse(r#"{"wallpaperType":"plain","showAmPm":false,"liveTvRow":false}"#).unwrap();
+        assert_eq!(super::SettingsRefresh::between(&before, &after), super::SettingsRefresh {
+            live: true, clock: true, wallpaper: true, wallpaper_fetch: true, ..super::SettingsRefresh::default()
+        });
+        let after = super::Settings::parse(r#"{"wallpaperPicks":["cloud:a"]}"#).unwrap();
+        assert_eq!(super::SettingsRefresh::between(&before, &after), super::SettingsRefresh {
+            wallpaper_fetch: true, ..super::SettingsRefresh::default()
+        });
+    }
+
     use super::*;
 
     #[test]

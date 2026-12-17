@@ -1,5 +1,5 @@
 use crate::anim::{Anim, Spring, EASE};
-use crate::liquid::{focus_row, Bead, PressShape, FOCUS_HEIGHT_PX};
+use crate::liquid::{focus_row, Bead, PressShape};
 use crate::look::Look;
 use crate::draw::{decoded, Draw, Glass, GlassScene, Shape, Style};
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
@@ -73,7 +73,9 @@ const CONTROL_READ_WAIT_MS: u32 = 450;
 const SOUND_OUTPUT_CHECK_MS: u32 = 2_000;
 const OPT_H: f32 = 72.0;
 const OPT_GAP: f32 = 12.0;
-const BACKLIGHT_TEXTURE_SCALE: f32 = 1.1;
+// Control Center uses its original proportional lift, independent of Settings.
+const FOCUS_LIFT: f32 = 1.1;
+const OPTION_LIFT: f32 = 1.03;
 const BUTTON: f32 = 58.0;
 const DOUBLE_DOWN_MS: u32 = 1000;
 const BACKLIGHT_STEP: i32 = 5;
@@ -318,13 +320,15 @@ struct Menu {
 }
 
 impl Menu {
-    fn focus(&self, index: usize, now: u32) -> f32 {
+    fn lift_and_focus(&self, index: usize, now: u32) -> (f32, f32) {
         let f = self.beads[index].lift.at(now);
-        if index == self.chosen {
-            self.return_focus.as_ref().map_or(f, |focus| focus.at(now))
-        } else {
-            f
+        if index != self.chosen {
+            return (1.0 + (OPTION_LIFT - 1.0) * f, f);
         }
+        let tile = self.tile_ink.at(now).clamp(0.0, 1.0);
+        let focus = self.return_focus.as_ref().map_or(f, |focus| focus.at(now));
+        let lift = OPTION_LIFT + (FOCUS_LIFT - OPTION_LIFT) * tile;
+        (1.0 + (lift - 1.0) * focus, focus)
     }
 }
 
@@ -850,6 +854,8 @@ impl ControlCenter {
             return;
         }
         let at = cell_index(self.grid, cell);
+        // Key/pointer-up will release the physical preview; don't add a second dip.
+        if self.physical_press.held((0, at)) { return; }
         Self::kick_feedback(&mut self.beads[at], &self.look, now);
     }
 
@@ -867,6 +873,7 @@ impl ControlCenter {
         if self.reduce_button_motion {
             return;
         }
+        if self.physical_press.held((2, index)) { return; }
         self.sync_input_beads(count);
         if let Some(bead) = self.input_beads.get_mut(index) {
             Self::kick_feedback(bead, &self.look, now);
@@ -1179,7 +1186,7 @@ impl ControlCenter {
             // A TV may expose more modes than the old fixed list. Keep all
             // offered rows (and their hit areas) inside the panel.
             let available = DESIGN_H - self.corner.1 - 28.0;
-            ((available - FOCUS_HEIGHT_PX).max(0.0) / (n as f32 * (OPT_H + OPT_GAP))).min(1.0)
+            (available / (n as f32 * (OPT_H + OPT_GAP) * FOCUS_LIFT)).min(1.0)
         } else { 1.0 };
         let chosen = list.iter().position(|o| o.0 == chosen_value).unwrap_or(0);
         let (x, y, w, h) = cell_box(self.grid, cell);
@@ -1235,9 +1242,12 @@ impl ControlCenter {
         // option held focus, without shrinking it at the hand-off.
         let parent_focus = if Self::cell_enabled(cell, &tvcontrols::values()) { 1.0 } else { 0.0 };
         self.beads[parent].lift.set(parent_focus);
+        let physically_held = self.physical_press.held((1, index));
         let Some(menu) = self.menu.as_mut() else { return outcome };
         let wait = if pick {
-            menu.beads[index].press(l.row_press_depth, &l, now);
+            if !physically_held {
+                menu.beads[index].press(l.row_press_depth, &l, now);
+            }
             90.0
         } else {
             0.0
@@ -1578,20 +1588,19 @@ impl ControlCenter {
                 let f = if enabled { bead.lift.at(now) } else { 0.0 };
                 let p = if enabled { bead.press.at(now).max(self.physical_depth((0, at), now)) } else { 0.0 };
                 let shape = PressShape::for_button(w, h);
-                let (fx, fy) = shape.focus_axes(w, h, f);
+                let lift = 1.0 + (FOCUS_LIFT - 1.0) * f;
                 let (px, py) = shape.axes(p);
-                let (mut sx, mut sy, mut alpha) = (fx * px, fy * py, shown);
+                let (mut content_scale, mut alpha) = (lift, shown);
                 if let Some(menu) = &self.menu {
                     let rc = menu.recede[at].at(now);
-                    sx *= 1.0 - 0.18 * rc;
-                    sy *= 1.0 - 0.18 * rc;
+                    content_scale *= 1.0 - 0.18 * rc;
                     alpha *= (1.0 - rc).clamp(0.0, 1.0);
                 }
                 let (cx, cy) = (left + x + w / 2.0, top + y + h / 2.0);
                 let (cx, cy) = (rx + (cx - rx) * rk, ry + (cy - (top + r as f32 * step)) * rk);
                 let (cx, cy) = place.at(cx, cy);
-                let k = rk * place.ink() * (sx * sy).sqrt();
-                let (w, h) = (w * sx * rk * place.sx, h * sy * rk * place.sy);
+                let k = rk * place.ink() * content_scale;
+                let (w, h) = (w * content_scale * px * rk * place.sx, h * content_scale * py * rk * place.sy);
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 if alpha > 0.05 {
                     self.pointer_bounds.add(rect);
@@ -1632,24 +1641,24 @@ impl ControlCenter {
                 (tile[0] + (CONTROLS_W / 2.0 - tile[0]) * v.clamp(0.0, 1.0), lerp(tile[1], option_y(j, menu.option_scale)), lerp(tile[2], CONTROLS_W / 2.0).max(0.0), lerp(tile[3], OPT_H * menu.option_scale / 2.0).max(0.0), (v * 6.0).clamp(0.0, 1.0))
             })
             .collect();
-        let shapes: Vec<Shape> = rects
+        let shapes: Vec<(Shape, [f32; 2])> = rects
             .iter()
             .enumerate()
             .map(|(j, &(cx, cy, hw, hh, a))| {
                 let bead = &menu.beads[j];
                 let p = bead.press.at(now).max(self.physical_depth((1, j), now));
-                let f = menu.focus(j, now);
-                let (fx, fy) = PressShape::Bar.focus_axes(2.0 * hw, 2.0 * hh, f);
+                let (lift, f) = menu.lift_and_focus(j, now);
                 let (x, y) = place.at(left + cx, top + cy);
                 let (sx, sy) = PressShape::Bar.axes(p);
-                Shape { cx: x, cy: y, hw: hw * fx * sx * place.sx, hh: hh * fy * sy * place.sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }
+                let content = [hw * lift * place.sx, hh * lift * place.sy];
+                (Shape { cx: x, cy: y, hw: content[0] * sx, hh: content[1] * sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }, content)
             })
             .collect();
         let mut order: Vec<usize> = (0..shapes.len()).filter(|&j| j != menu.chosen).collect();
         order.sort_by_key(|&j| std::cmp::Reverse((j as i32 - menu.chosen as i32).abs()));
         order.push(menu.chosen);
         for &j in &order {
-            let s = shapes[j];
+            let (s, _) = shapes[j];
             if s.alpha > 0.004 && s.hw > 0.5 && s.hh > 0.5 {
                 let f = s.focus;
                 if s.alpha > 0.05 {
@@ -1666,28 +1675,25 @@ impl ControlCenter {
             }
         }
         let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
-        let tile_shape = shapes[menu.chosen];
+        let (tile_shape, [tile_hw, tile_hh]) = shapes[menu.chosen];
         if tile_ink > 0.0 {
-            let k = (tile_shape.hh / (UNIT / 2.0)).min(tile_shape.hw / (cell_box(self.grid, cell).2 / 2.0));
+            let k = (tile_hh / (UNIT / 2.0)).min(tile_hw / (cell_box(self.grid, cell).2 / 2.0));
             Self::row_inside(d, &self.tile_row(cell, values), tile_shape.cx, tile_shape.cy, k, tile_ink * shown);
         }
         if ink <= 0.0 {
             return;
         }
         for (j, (value, label)) in list.iter().enumerate() {
-            let s = shapes[j];
+            let (s, [hw, hh]) = shapes[j];
             let landed = if j == menu.chosen { 1.0 } else { ((menu.arrive[j].at(now) - 0.6) / 0.4).clamp(0.0, 1.0) };
             let a = ink * shown * landed;
             if a <= 0.0 {
                 continue;
             }
             if menu.ends_at.is_none() && a > 0.05 {
-                let p = menu.beads[j].press.at(now).max(self.physical_depth((1, j), now));
-                let (sx, sy) = PressShape::Bar.axes(p);
-                let (hw, hh) = (s.hw / sx, s.hh / sy);
                 self.pointer_hits.add(PointerTarget::Menu(j), [s.cx - hw, s.cy - hh, 2.0 * hw, 2.0 * hh], None);
             }
-            let k = (s.hh / (OPT_H / 2.0)).min(s.hw / (CONTROLS_W / 2.0));
+            let k = (hh / (OPT_H / 2.0)).min(hw / (CONTROLS_W / 2.0));
             let row = Row { width: CONTROLS_W, mark: Mark::Glyph(list_glyph(cell), 34), mark_box: 34.0, name: label, sub: None, signal_tag: None, ink: if *value == chosen_value { ACCENT_ON } else { GLYPH_INK } };
             Self::row_inside(d, &row, s.cx, s.cy, k, a);
         }
@@ -1727,15 +1733,15 @@ impl ControlCenter {
             let (rx, ry, rk) = self.row_place(i, left, top, INPUTS_W, step, now);
             let (cx, cy) = (left + INPUTS_W / 2.0, top + i as f32 * step + OPT_H / 2.0);
             let (cx, cy) = place.at(rx + (cx - rx) * rk, ry + (cy - (top + i as f32 * step)) * rk);
-            let (fx, fy) = PressShape::Bar.focus_axes(INPUTS_W, OPT_H, f);
+            let lift = 1.0 + (OPTION_LIFT - 1.0) * f;
             let (px, py) = PressShape::Bar.axes(p);
-            let (sx, sy) = (fx * px, fy * py);
+            let (sx, sy) = (lift * px, lift * py);
             let (w, h) = (INPUTS_W * sx * rk * place.sx, OPT_H * sy * rk * place.sy);
-            let k = rk * place.ink() * (sx * sy).sqrt();
+            let k = rk * place.ink() * lift;
             if seen > 0.05 {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 self.pointer_bounds.add(rect);
-                let (hit_w, hit_h) = (INPUTS_W * fx * rk * place.sx, OPT_H * fy * rk * place.sy);
+                let (hit_w, hit_h) = (INPUTS_W * lift * rk * place.sx, OPT_H * lift * rk * place.sy);
                 self.pointer_hits.add(PointerTarget::Input(i), [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], None);
             }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
@@ -1841,8 +1847,8 @@ fn backlight_fill(d: &mut Draw, w: f32, h: f32, percent: i32) -> Tex {
     if let Some(picture) = d.pictures.find(&key) {
         return picture;
     }
-    let (pw, ph) = ((w * BACKLIGHT_TEXTURE_SCALE).round() as usize, (h * BACKLIGHT_TEXTURE_SCALE).round() as usize);
-    let rgba = backlight_fill_pixels(pw, ph, percent.clamp(0, 100) as f32 / 100.0, BACKLIGHT_TEXTURE_SCALE);
+    let (pw, ph) = ((w * FOCUS_LIFT).round() as usize, (h * FOCUS_LIFT).round() as usize);
+    let rgba = backlight_fill_pixels(pw, ph, percent.clamp(0, 100) as f32 / 100.0, FOCUS_LIFT);
     let picture = d.gfx.upload_rgba(&rgba, pw as i32, ph as i32);
     d.keep(&key, picture);
     picture
@@ -2331,12 +2337,8 @@ mod tests {
                 p.react(finish, 2500);
                 let menu = p.menu.as_ref().unwrap();
                 let end = menu.ends_at.unwrap();
-                let focus = menu.focus(menu.chosen, end);
-                let (_, _, w, h) = cell_box(grid, Cell::Picture);
-                let (sx, sy) = PressShape::Bar.focus_axes(w, h, focus);
-                let (main_sx, main_sy) = PressShape::for_button(w, h).focus_axes(w, h, 1.0);
-                assert!((sx - main_sx).abs() < 0.001);
-                assert!((sy - main_sy).abs() < 0.001);
+                let (lift, focus) = menu.lift_and_focus(menu.chosen, end);
+                assert!((lift - FOCUS_LIFT).abs() < 0.001);
                 assert!((focus - 1.0).abs() < 0.001);
                 p.settle(end);
                 let focused = cell_index(p.grid, Cell::Picture);
@@ -2436,6 +2438,23 @@ mod tests {
             assert_eq!(p.react(Key::Ok, 5_000), Outcome::Action("quick-settings"));
             assert!(p.beads[at].press.at(5_048) > 0.0);
         }
+    }
+
+    #[test]
+    fn physical_release_runs_action_without_kicking_a_second_press() {
+        let mut p = panel();
+        let row = p.grid.iter().position(|cells| cells.contains(&(Cell::Art, 1))).unwrap();
+        p.go_to(row, 0);
+        let at = cell_index(p.grid, Cell::Art);
+        p.begin_confirmation(100);
+        let before = p.physical_depth((0, at), 148);
+        assert!(before > 0.0);
+        assert_eq!(p.react(Key::Ok, 148), Outcome::Action("art"));
+        assert_eq!(p.beads[at].press.at(196), 0.0);
+        assert!(p.release_confirmation(148));
+        assert_eq!(p.physical_depth((0, at), 148), before);
+        assert!(p.physical_depth((0, at), 280) > 0.0);
+        assert_eq!(p.physical_depth((0, at), 363), 0.0);
     }
 
     #[test]

@@ -865,7 +865,7 @@ impl Guide {
         let (fx, fy) = PressShape::Bar.focus_axes(w, ROW_H, lift);
         let (px, py) = PressShape::Bar.axes(p);
         let (sx, sy) = (fx * px, fy * py);
-        let s = PressShape::text_scale(sx, sy);
+        let s = PressShape::focus_ink_scale(fx, fy);
         let (ox, oy) = (x + w / 2.0, y + ROW_H / 2.0);
         let at_x = |px: f32| ox + (px - ox) * s;
         let at_y = |py: f32| oy + (py - oy) * s;
@@ -883,7 +883,7 @@ impl Guide {
         }
         let card = Self::card(d, c, &live.logos, &GUIDE_CARD);
         let card_x = x + pad + 64.0 + 16.0;
-        d.picture(card, at_x(card_x), at_y(y + 20.0), 132.0 * s, 80.0 * s, 1.0);
+        d.rounded_art(card, [at_x(card_x), at_y(y + 20.0), 132.0 * s, 80.0 * s], GUIDE_CARD.radius * s, 1.0);
         let list = live.listings.get(&c.signal).map(Vec::as_slice);
         let nn = livetv::now_next_at(list, t);
         let waiting = nn.now.is_none() && nn.next.is_none() && live.pending.contains(&c.signal);
@@ -1056,19 +1056,18 @@ impl Guide {
             let is_at = i == self.at;
             let p = self.button_press.sample_for(PressTarget::Channel(channel_key(&c.id)), now) * d.look.row_press_depth;
             let (sx, sy) = PressShape::Bar.axes(p);
-            let s = PressShape::text_scale(sx, sy);
             let x = centered_press(EDGE, 360.0, sx);
             let channel_y = centered_press(y, FG_ROW_H, sy);
             d.plate(if is_at { &CELL_ON } else { &CELL }, x, channel_y, 360.0 * sx, FG_ROW_H * sy, 1.0);
             self.pointer_channels.insert(i, c.id.clone());
             self.pointer_hits.add(PointerTarget::Channel(i), [EDGE, y, 360.0, FG_ROW_H], clip_y);
             if let Some(num) = d.text(&c.number, &white(26, "600")) {
-                num.draw_scaled(d, x + (38.0 - num.advance / 2.0) * s, channel_y + 44.0 * s, s, 1.0);
+                num.draw_scaled(d, EDGE + 38.0 - num.advance / 2.0, y + 44.0, 1.0, 1.0);
             }
             let card = Self::card(d, c, &live.logos, &GRID_CARD);
-            d.picture(card, x + 76.0 * s, channel_y + 9.0 * s, 84.0 * s, 52.0 * s, 1.0);
+            d.rounded_art(card, [EDGE + 76.0, y + 9.0, 84.0, 52.0], GRID_CARD.radius, 1.0);
             if let Some(name) = d.text_fit(&c.name, &white(22, "500"), 360.0 - 14.0 - 174.0) {
-                name.draw_scaled(d, x + 174.0 * s, channel_y + 43.0 * s, s, 0.85);
+                name.draw_scaled(d, EDGE + 174.0, y + 43.0, 1.0, 0.85);
             }
             let list = list_of(c);
             let shown = in_window(list, win, win_end);
@@ -1105,25 +1104,27 @@ impl Guide {
                 let (px, py) = shape.axes(depth);
                 let (fx, fy) = shape.focus_axes(width, FG_ROW_H, self.programme_lift.at(target, now));
                 let (sx, sy) = (fx * px, fy * py);
-                let press = PressShape::text_scale(sx, sy);
                 let dx = FG_LINE + centered_press(left, width, sx);
                 let dy = centered_press(y, FG_ROW_H, sy);
                 d.plate(if lit { &CELL_FOCUS } else { &CELL }, dx, dy, width * sx, FG_ROW_H * sy, alpha);
                 let target = if p.end <= t { PointerTarget::Block } else { PointerTarget::Programme { row: i, start: p.start, end: p.end } };
                 self.pointer_hits.add(target, [FG_LINE + left, y, width, FG_ROW_H], clip_y);
                 if width > 60.0 {
+                    let scale = PressShape::focus_ink_scale(fx, fy);
+                    let ix = FG_LINE + centered_press(left, width, fx);
+                    let iy = centered_press(y, FG_ROW_H, fy);
                     let ink = if lit { FOCUS_INK } else { WHITE };
                     let began_earlier = p.start < win;
                     let indent = if began_earlier { STARTED_EARLIER_W } else { 0.0 };
                     if began_earlier {
                         let chevron = d.glyph(STARTED_EARLIER, 20, 2.4);
-                        d.inked_picture(chevron, dx + 14.0 * press, dy + 14.0 * press, 20.0 * press, 20.0 * press, [ink[0], ink[1], ink[2], alpha]);
+                        d.inked_picture(chevron, ix + 14.0 * scale, iy + 14.0 * scale, 20.0 * scale, 20.0 * scale, [ink[0], ink[1], ink[2], alpha]);
                     }
                     if let Some(text) = d.text_fit(&p.title, &style(26, "600", -0.01, ink), width - 36.0 - indent) {
-                        text.draw_scaled(d, dx + (18.0 + indent) * press, dy + 32.0 * press, press, alpha);
+                        text.draw_scaled(d, ix + (18.0 + indent) * scale, iy + 32.0 * scale, scale, alpha);
                     }
                     if let Some(text) = d.text(&clock(p.start), &style(18, "500", 0.0, ink)) {
-                        text.draw_scaled(d, dx + 18.0 * press, dy + 58.0 * press, press, 0.75 * alpha);
+                        text.draw_scaled(d, ix + 18.0 * scale, iy + 58.0 * scale, scale, 0.75 * alpha);
                     }
                 }
             }
@@ -1194,7 +1195,9 @@ impl Guide {
             let (px, py) = shape.axes(depth);
             let (fx, fy) = shape.focus_axes(w, RAIL_ITEM, self.rail_lift.at(*view, now));
             let (sx, sy) = (fx * px, fy * py);
-            let s = PressShape::text_scale(sx, sy);
+            let s = PressShape::focus_ink_scale(fx, fy);
+            let ink_left = centered_press(16.0, w, fx);
+            let ink_top = centered_press(y, RAIL_ITEM, fy);
             let l = centered_press(16.0, w, sx);
             let top = centered_press(y, RAIL_ITEM, sy);
             if interactive {
@@ -1210,9 +1213,9 @@ impl Guide {
             }
             let icon = d.glyph(glyph, 32, 1.8);
             let ink = if focused { FOCUS_INK } else { WHITE };
-            d.inked_picture(icon, l + 16.0 * s, top + 16.0 * s, 32.0 * s, 32.0 * s, [ink[0], ink[1], ink[2], alpha * opacity]);
+            d.inked_picture(icon, ink_left + 16.0 * s, ink_top + 16.0 * s, 32.0 * s, 32.0 * s, [ink[0], ink[1], ink[2], alpha * opacity]);
             if let Some(text) = label_text.filter(|t| open > 0.0 && (interactive || 72.0 + t.advance + 8.0 <= w)) {
-                text.draw_scaled(d, l + 72.0 * s, top + 42.5 * s, s, alpha * open * opacity);
+                text.draw_scaled(d, ink_left + 72.0 * s, ink_top + 42.5 * s, s, alpha * open * opacity);
             }
         }
     }
