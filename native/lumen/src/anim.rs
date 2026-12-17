@@ -4,22 +4,57 @@ pub static EASE_VEIL: Curve = [0.45, 0.0, 0.55, 1.0];
 pub static EASE_OUT: Curve = [0.0, 0.0, 0.58, 1.0];
 pub static EASE_SCROLL: Curve = [0.2, 0.7, 0.2, 1.0];
 
+#[derive(Clone, Copy)]
+struct PressMotion {
+    attack_ms: u32,
+    release_ms: u32,
+    contact_depth: f32,
+    resume_press: bool,
+    attack_curve: Curve,
+    release_curve: Curve,
+}
+
+impl PressMotion {
+    const STANDARD: Self = Self {
+        attack_ms: 48, release_ms: 132, contact_depth: 0.22, resume_press: false,
+        attack_curve: [0.0, 0.0, 0.58, 1.0], release_curve: [0.0, 0.0, 0.58, 1.0],
+    };
+    const SETTINGS: Self = Self {
+        attack_ms: 88, release_ms: 156, contact_depth: 0.15, resume_press: true,
+        attack_curve: [0.25, 0.12, 0.43, 1.0], release_curve: [0.22, 0.0, 0.43, 1.0],
+    };
+}
+
+#[derive(Clone, Copy)]
+struct HeldPress<T> {
+    target: T,
+    down_at: u32,
+    from: f32,
+    release: Option<(u32, f32)>,
+}
+
 /// A brief, target-specific press, separate from hover/focus and input repeat.
 #[derive(Clone, Copy)]
 pub(crate) struct ButtonPress<T> {
     last: Option<(T, u32)>,
-    physical: Option<(T, u32, Option<(u32, f32)>)>,
+    physical: Option<HeldPress<T>>,
+    motion: PressMotion,
 }
 
 impl<T> Default for ButtonPress<T> {
     fn default() -> Self {
-        Self { last: None, physical: None }
+        Self { last: None, physical: None, motion: PressMotion::STANDARD }
     }
 }
 
 impl<T: Copy + PartialEq> ButtonPress<T> {
-    pub(crate) const ATTACK_MS: u32 = 48;
-    const RELEASE_MS: u32 = 132;
+    // Existing queued actions use the standard pulse; Settings actions don't
+    // wait for their separately tuned visual feedback.
+    pub(crate) const ATTACK_MS: u32 = PressMotion::STANDARD.attack_ms;
+
+    pub(crate) fn settings() -> Self {
+        Self { motion: PressMotion::SETTINGS, ..Self::default() }
+    }
 
     pub(crate) fn trigger(&mut self, target: T, now: u32) {
         if self.held(target) {
@@ -32,22 +67,32 @@ impl<T: Copy + PartialEq> ButtonPress<T> {
 
     pub(crate) fn begin(&mut self, target: T, now: u32) {
         if !self.held(target) {
+            let from = if self.motion.resume_press {
+                self.sample_for(target, now).max(self.motion.contact_depth)
+            } else {
+                self.motion.contact_depth
+            };
             self.last = None;
-            self.physical = Some((target, now, None));
+            self.physical = Some(HeldPress { target, down_at: now, from, release: None });
         }
     }
 
     pub(crate) fn held(&self, target: T) -> bool {
-        self.physical.is_some_and(|(key, _, up)| key == target && up.is_none())
+        self.physical.is_some_and(|press| press.target == target && press.release.is_none())
     }
 
-    fn physical_depth(age: u32) -> f32 {
-        0.22 + 0.78 * eased(&EASE_OUT, (age as f32 / Self::ATTACK_MS as f32).min(1.0))
+    fn attack(&self, age: u32, from: f32) -> f32 {
+        from + (1.0 - from) * eased(&self.motion.attack_curve, age as f32 / self.motion.attack_ms as f32)
+    }
+
+    fn rebound(&self, age: u32, from: f32) -> f32 {
+        from * (1.0 - eased(&self.motion.release_curve, age as f32 / self.motion.release_ms as f32))
     }
 
     pub(crate) fn release(&mut self, now: u32) -> bool {
-        let Some((key, at, None)) = self.physical else { return false; };
-        self.physical = Some((key, at, Some((now, Self::physical_depth(now.wrapping_sub(at))))));
+        let Some(mut press) = self.physical.filter(|p| p.release.is_none()) else { return false; };
+        press.release = Some((now, self.attack(now.wrapping_sub(press.down_at), press.from)));
+        self.physical = Some(press);
         true
     }
 
@@ -57,29 +102,27 @@ impl<T: Copy + PartialEq> ButtonPress<T> {
     }
 
     pub(crate) fn active(&self, now: u32) -> bool {
-        self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < Self::ATTACK_MS + Self::RELEASE_MS)
-            || self.physical.is_some_and(|(_, at, release)| match release {
-                None => now.wrapping_sub(at) < Self::ATTACK_MS,
-                Some((up, _)) => now.wrapping_sub(up) < Self::RELEASE_MS,
+        let PressMotion { attack_ms, release_ms, .. } = self.motion;
+        self.last.is_some_and(|(_, at)| now.wrapping_sub(at) < attack_ms + release_ms)
+            || self.physical.is_some_and(|press| match press.release {
+                None => now.wrapping_sub(press.down_at) < attack_ms,
+                Some((up, _)) => now.wrapping_sub(up) < release_ms,
             })
     }
 
     pub(crate) fn sample_for(&self, target: T, now: u32) -> f32 {
-        if let Some((_, at, release)) = self.physical.filter(|(key, _, _)| *key == target) {
-            return match release {
-                None => Self::physical_depth(now.wrapping_sub(at)),
-                Some((up, depth)) => depth * (1.0 - eased(&EASE_OUT,
-                    (now.wrapping_sub(up) as f32 / Self::RELEASE_MS as f32).min(1.0))),
+        if let Some(press) = self.physical.filter(|p| p.target == target) {
+            return match press.release {
+                None => self.attack(now.wrapping_sub(press.down_at), press.from),
+                Some((up, depth)) => self.rebound(now.wrapping_sub(up), depth),
             };
         }
         let Some((_, start)) = self.last.filter(|(key, _)| *key == target) else { return 0.0 };
         let age = now.wrapping_sub(start);
-        if age < Self::ATTACK_MS {
-            eased(&EASE_OUT, age as f32 / Self::ATTACK_MS as f32)
-        } else if age < Self::ATTACK_MS + Self::RELEASE_MS {
-            1.0 - eased(&EASE_OUT, (age - Self::ATTACK_MS) as f32 / Self::RELEASE_MS as f32)
+        if age < self.motion.attack_ms {
+            self.attack(age, 0.0)
         } else {
-            0.0
+            self.rebound(age - self.motion.attack_ms, 1.0)
         }
     }
 
@@ -177,6 +220,7 @@ pub struct Anim {
     start: u32,
     dur: u32,
     ease: Curve,
+    scroll: Option<Swing>,
 }
 
 fn bezier(a: f32, b: f32, t: f32) -> f32 {
@@ -205,7 +249,7 @@ pub fn eased(e: &Curve, x: f32) -> f32 {
 
 impl Anim {
     pub fn still(value: f32) -> Anim {
-        Anim { from: value, to: value, start: 0, dur: 0, ease: EASE }
+        Anim { from: value, to: value, start: 0, dur: 0, ease: EASE, scroll: None }
     }
 
     fn since(&self, now: u32) -> i32 {
@@ -219,6 +263,9 @@ impl Anim {
         }
         if since <= 0 {
             return self.from;
+        }
+        if let Some(spring) = self.scroll {
+            return spring.state(now).0;
         }
         self.from + (self.to - self.from) * eased(&self.ease, since as f32 / self.dur as f32)
     }
@@ -249,6 +296,37 @@ impl Anim {
         self.start = now.wrapping_add(wait_ms as u32);
         self.dur = (ms as u32).max(1);
         self.ease = *ease;
+        self.scroll = None;
+    }
+
+    /// Critically damped scrolling (as in PlxNative). Retarget the existing
+    /// motion with both its painted position and velocity, not a new easing
+    /// from rest on every wheel notch or D-pad repeat.
+    pub(crate) fn scroll_to(&mut self, to: f32, ms: f32, now: u32) {
+        if ms <= 1.0 {
+            self.set(to);
+            return;
+        }
+        if self.to == to {
+            return;
+        }
+        let from = self.at(now);
+        let speed = self.scroll.filter(|_| self.busy(now)).map_or(0.0, |motion| motion.state(now).1);
+        let omega = 3400.0 / ms;
+        // Critical damping alone can cross a new, nearer target when the
+        // incoming velocity is high. Cap the component toward that target
+        // so it cannot overshoot the last visible row. Retain reversal momentum.
+        let speed = if (to - from) * speed > 0.0 {
+            speed.signum() * speed.abs().min(omega * (to - from).abs())
+        } else {
+            speed
+        };
+        self.from = from;
+        self.to = to;
+        self.start = now;
+        // Finish exactly at the target after the residual is below 0.1%.
+        self.dur = (ms * 3.25).ceil() as u32;
+        self.scroll = Some(Swing { start: now, from, speed, to, omega, zeta: 1.0 });
     }
 
     pub fn target(&self) -> f32 {
@@ -259,6 +337,7 @@ impl Anim {
         self.from = value;
         self.to = value;
         self.dur = 0;
+        self.scroll = None;
     }
 }
 
@@ -429,6 +508,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_scroll_keeps_the_painted_position_and_velocity() {
+        let mut scroll = Anim::still(0.0);
+        scroll.scroll_to(180.0, 260.0, 100);
+        let before = scroll.at(180);
+        let velocity = scroll.scroll.unwrap().state(180).1;
+        assert!(before > 0.0 && velocity > 0.0);
+        scroll.scroll_to(360.0, 260.0, 180);
+        assert_eq!(scroll.at(180), before);
+        assert!((scroll.scroll.unwrap().state(180).1 - velocity).abs() < 0.01);
+        let before = scroll.at(220);
+        scroll.scroll_to(0.0, 260.0, 220);
+        assert_eq!(scroll.at(220), before);
+        assert!(scroll.at(221) > before, "direction reversal brakes rather than restarting");
+        for at in 221..1_100 {
+            assert!(scroll.at(at) >= 0.0 && scroll.at(at) <= 360.0);
+        }
+        assert_eq!(scroll.at(1_100), 0.0);
+        assert!(!scroll.busy(1_100));
+    }
+
+    #[test]
+    fn nearer_scroll_stop_does_not_overshoot_and_reduce_motion_snaps() {
+        let mut scroll = Anim::still(0.0);
+        scroll.scroll_to(400.0, 260.0, 3);
+        let near = scroll.at(80) + 1.0;
+        scroll.scroll_to(near, 260.0, 80);
+        assert!((80..1_000).all(|t| scroll.at(t) <= near));
+        scroll.scroll_to(10.0, 1.0, 200);
+        assert_eq!(scroll.at(200), 10.0);
+        assert!(!scroll.busy(200));
+    }
+
+    #[test]
     fn a_curve_starts_at_zero_ends_at_one_and_never_goes_back() {
         for curve in [&EASE_VEIL, &EASE_OUT, &EASE_SCROLL, &EASE] {
             assert_eq!(eased(curve, 0.0), 0.0);
@@ -558,6 +670,32 @@ mod button_press_tests {
         assert!(!press.held("a"));
         assert_eq!(press.scale_for("a", 1000), down);
         assert_eq!(press.scale_for("a", 1200), 1.0);
+    }
+
+    #[test]
+    fn settings_press_moves_immediately_and_rebounds_from_the_actual_depth() {
+        let mut press = ButtonPress::settings();
+        press.begin(1, 100);
+        let contact = press.sample_for(1, 100);
+        assert!(contact > 0.0);
+        assert!(press.sample_for(1, 133) > contact);
+        let at_release = press.sample_for(1, 166);
+        assert!(at_release < 1.0, "a quick tap need not reach the final held depth");
+
+        assert!(press.release(166));
+        assert_eq!(press.sample_for(1, 166), at_release);
+        let first = press.sample_for(1, 199);
+        let second = press.sample_for(1, 232);
+        assert!(at_release > first && first > second && second > 0.0);
+        assert_eq!(press.sample_for(2, 199), 0.0);
+
+        press.begin(1, 199);
+        assert_eq!(press.sample_for(1, 199), first);
+        assert!(press.sample_for(1, 232) > first);
+        assert_eq!(press.sample_for(1, 287), 1.0);
+        press.release(287);
+        assert_eq!(press.sample_for(1, 443), 0.0);
+        assert!(!press.active(443));
     }
 
     #[test]

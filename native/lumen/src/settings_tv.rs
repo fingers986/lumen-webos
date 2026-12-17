@@ -19,6 +19,7 @@ pub struct TvState {
     pub power_on: String,
     pub power_on_support: String,
     pub power_on_loaded: String,
+    pub tv_input: Option<bool>,
     pub agreements: Option<i64>,
     pub backup: bool,
     pub lmt: String,
@@ -45,6 +46,7 @@ pub fn parse_tv_state(text: &str) -> TvState {
         power_on: field("poweron"),
         power_on_support: field("poweron_support"),
         power_on_loaded: Some(field("poweron_loaded")).filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into()),
+        tv_input: match field("tv_input").as_str() { "on" => Some(true), "off" => Some(false), _ => None },
         agreements: number("agreements"),
         backup: field("backup") == "yes",
         lmt: field("lmt"),
@@ -356,6 +358,13 @@ pub fn run_job(shared: &Shared, id: &str, app_dir: &str, job: impl FnOnce(Box<dy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tv_input_status_is_not_inferred_from_power_on_policy() {
+        assert_eq!(parse_tv_state("poweron=off\ntv_input=on\n").tv_input, Some(true));
+        assert_eq!(parse_tv_state("poweron=com.samrenfrew.lumen.native\ntv_input=off\n").tv_input, Some(false));
+        assert_eq!(parse_tv_state("poweron=off\ntv_input=unknown\n").tv_input, None);
+    }
 
     #[test]
     fn the_tv_scripts_state_lines_are_read_and_a_missing_field_has_its_default() {

@@ -540,6 +540,7 @@ impl Draw {
         p.set4(c"u_box", g.x, g.y, g.w, g.h);
         let blur = if self.liquid { 1.0 } else { g.blur };
         p.set1(c"u_overlay_frost", if self.see_through { 1.0 } else { 0.0 });
+        p.set1(c"u_panel_frost", if self.liquid && !self.see_through { 1.0 } else { 0.0 });
         p.set4(c"u_look", g.radius, blur, g.sheen * self.look.sheen, g.rim * self.look.rim_light);
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
         p.set1(c"u_alpha", g.alpha);

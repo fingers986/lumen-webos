@@ -41,6 +41,14 @@ vec4 overlay_frost(vec2 uv, vec4 edge) {
   vec3 tint = mix(vec3(0.043), vec3(0.020), grad);
   return vec4(tint * opacity, opacity) * (1.0 - edge.a) + edge;
 }
+// Coat sampled Liquid surfaces without adding another blur or changing the
+// capture. The composited overlays and the Dock keep their existing finishes.
+vec4 panel_frost(vec4 base, float enabled) {
+  const float opacity = 0.24;
+  const vec3 matte = vec3(0.032);
+  float a = enabled * opacity;
+  return vec4(matte * a, a) + base * (1.0 - a);
+}
 "#;
 
 macro_rules! print_look_glsl {
@@ -488,6 +496,7 @@ uniform sampler2D u_home_veil;
 uniform sampler2D u_prev_home_veil;
 uniform float u_home_veil_mix;
 uniform float u_overlay_frost;
+uniform float u_panel_frost;
 uniform float u_wall_fade;
 uniform float u_shadow_strength;
 uniform vec4 u_box;
@@ -576,6 +585,9 @@ void main() {
   float blur = u_look.y;
   vec3 col = seen * (1.0 - u_tone.z) * blur;
   float alpha = mix(u_tone.z, 1.0, blur);
+  vec4 base = panel_frost(vec4(col, alpha), u_panel_frost);
+  col = base.rgb;
+  alpha = base.a;
   float g = dot(p / max(hs, vec2(1.0)), vec2(0.574, 0.819)) * 0.5 + 0.5;
   float sheen = u_look.z * (g < 0.42 ? mix(0.13, 0.03, g / 0.42) : mix(0.03, 0.08, (g - 0.42) / 0.58));
   col = col * (1.0 - sheen) + sheen;
@@ -745,6 +757,9 @@ void main() {
   float blur = u_look.y > 0.5 ? 1.0 : (u_look.y < -0.5 ? 0.0 : f);
   vec3 col = seen * (1.0 - u_tone.z) * blur;
   float alpha = mix(u_tone.z, 1.0, blur);
+  vec4 base = panel_frost(vec4(col, alpha), u_look.y > 0.5 ? 1.0 : 0.0);
+  col = base.rgb;
+  alpha = base.a;
   float g = dot(p / max(hs, vec2(1.0)), vec2(0.574, 0.819)) * 0.5 + 0.5;
   float sheen = u_look.z * (1.0 + 1.6 * f) * (g < 0.42 ? mix(0.13, 0.03, g / 0.42) : mix(0.03, 0.08, (g - 0.42) / 0.58));
   col = col * (1.0 - sheen) + sheen;

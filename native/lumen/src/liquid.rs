@@ -5,7 +5,8 @@ use std::f32::consts::FRAC_PI_2;
 pub const DOWN: f32 = FRAC_PI_2;
 pub const UP: f32 = -FRAC_PI_2;
 
-pub(crate) const OPTION_LIFT: f32 = 1.03;
+pub(crate) const FOCUS_HEIGHT_PX: f32 = 2.16;
+const BAR_FOCUS_WIDTH_PX: f32 = 12.42;
 
 /// Keep press geometry independent of focus, layout, and the pointer hit box.
 #[derive(Clone, Copy)]
@@ -19,8 +20,21 @@ impl PressShape {
         if w >= 1.4 * h { Self::Bar } else { Self::Circle }
     }
 
-    pub(crate) fn option_scale(lift: f32) -> f32 {
-        1.0 + (OPTION_LIFT - 1.0) * lift
+    /// Equal design-pixel outsets around the resting centre. A round or
+    /// compact control uses the same increment on both axes; every control
+    /// shares the vertical increment, regardless of its width or shape.
+    pub(crate) fn focus_axes(self, w: f32, h: f32, lift: f32) -> (f32, f32) {
+        let lift = lift.max(0.0);
+        let dx = match self { Self::Bar => BAR_FOCUS_WIDTH_PX, Self::Circle => FOCUS_HEIGHT_PX };
+        let axis = |size: f32, delta: f32| if size > 0.0 { 1.0 + delta * lift / size } else { 1.0 };
+        (axis(w, dx), axis(h, FOCUS_HEIGHT_PX))
+    }
+
+    /// Pointer geometry follows focus, but not the brief press squash.
+    pub(crate) fn focus_rect(self, cx: f32, cy: f32, w: f32, h: f32, lift: f32) -> [f32; 4] {
+        let (sx, sy) = self.focus_axes(w, h, lift);
+        let (w, h) = (w * sx, h * sy);
+        [cx - w / 2.0, cy - h / 2.0, w, h]
     }
 
     pub(crate) fn text_scale(sx: f32, sy: f32) -> f32 {
@@ -98,6 +112,27 @@ impl Bead {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn focus_outsets_match_for_equal_heights_and_keep_the_resting_centre() {
+        for lift in [0.0, 0.5, 1.0, 1.12] {
+            for h in [32.0, 58.0, 64.0, 72.0, 90.0] {
+                let (cx, cy) = (1730.0, 120.0);
+                for (shape, w, delta) in [
+                    (PressShape::Bar, 74.0, BAR_FOCUS_WIDTH_PX),
+                    (PressShape::Bar, 885.0, BAR_FOCUS_WIDTH_PX),
+                    (PressShape::Circle, h, FOCUS_HEIGHT_PX),
+                    (PressShape::Circle, h + 8.0, FOCUS_HEIGHT_PX),
+                ] {
+                    let [x, y, fw, fh] = shape.focus_rect(cx, cy, w, h, lift);
+                    assert!((fw - w - delta * lift).abs() < 0.001);
+                    assert!((fh - h - FOCUS_HEIGHT_PX * lift).abs() < 0.001);
+                    assert!((x + fw / 2.0 - cx).abs() < 0.001);
+                    assert!((y + fh / 2.0 - cy).abs() < 0.001);
+                }
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

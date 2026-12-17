@@ -11,6 +11,7 @@ use crate::settings::Forecast;
 use crate::text::Shadow;
 use crate::weather::{self, Weather};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -79,9 +80,14 @@ const GRID_LABEL_RISE: f32 = 4.5;
 pub const PILL: f32 = 58.0;
 const PILL_GAP: f32 = 16.0;
 const PILL_TOP: f32 = 64.0;
-const PILL_LIFT: f32 = 1.14;
+const SHORTCUT_REVEAL_W: f32 = 94.0;
+const SHORTCUT_HOVER_INSET: f32 = 6.0;
+// Match PlxNative's profile chip (k = 300, critical damping). Spring
+// expresses its natural period in milliseconds, not its settle time.
+const SHORTCUT_SPRING_PERIOD_MS: f32 = 362.76;
 pub const CC_LANDING_Y: f32 = 160.0;
 const PILL_LABEL_BASELINE: f32 = 166.0;
+const NOTIFICATION_BADGE: Style = Style { px: 14, weight: "700", spacing_em: 0.0, feature: "", ink: WHITE, shadows: &[] };
 const PILLS_RIGHT: f32 = DESIGN_W - ROWS_EDGE - PILL_GAP;
 const CAPTION_RIGHT: f32 = 1779.0;
 const CAPTION_TITLE_BASELINE: f32 = 770.0;
@@ -167,7 +173,15 @@ const MENU_NEXT: &str = "m9 5 7 7-7 7";
 const MINUS: &str = "M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM8 12h8";
 const FOLDER: &str = "M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z";
 const OPEN_DOT: f32 = 10.0;
-pub const TOP_ITEMS: [(&str, &str, &str); 3] = [("controls", "Control Center", SLIDERS), ("settings", "Settings", GEAR), ("inputs", "Inputs", INPUTS)];
+const BELL: &str = "M18 9a6 6 0 0 0-12 0v4c0 1.4-.8 2.8-2 4h16c-1.2-1.2-2-2.6-2-4zM10 20a2 2 0 0 0 4 0";
+const NOTIFICATIONS_BUTTON: usize = 0;
+pub const CONTROLS_BUTTON: usize = 1;
+const SETTINGS_BUTTON: usize = 2;
+pub const INPUTS_BUTTON: usize = 3;
+pub const TOP_ITEMS: [(&str, &str, &str); 4] = [
+    ("notifications", "Notifications", BELL), ("controls", "Control Center", SLIDERS),
+    ("settings", "Settings", GEAR), ("inputs", "Inputs", INPUTS),
+];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Shown {
@@ -263,6 +277,7 @@ enum PointerRegion {
     Lifted(usize),
     Dock(usize),
     Top(usize),
+    TopReveal,
     Folder(usize),
     Menu(usize, MenuItem),
     Live(usize),
@@ -331,7 +346,7 @@ struct MenuPageMotion {
     since: u32,
     from: [MenuPagePose; 2],
     from_height: f32,
-    from_first: usize,
+    from_first: f32,
     to_height: f32,
     to_sub: bool,
 }
@@ -382,17 +397,50 @@ struct Menu {
     index: usize,
     anchor: Option<[f32; 4]>,
     first: usize,
+    scroll: Anim,
     opened_at: Option<u32>,
     slide: Option<MenuPageMotion>,
     lift: FocusSet<usize>,
 }
 
-// A tap never starts the return spring; only a confirmed menu hold does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LaunchTile {
+    Home,
+    Folder,
+    Live,
+}
+
+impl LaunchTile {
+    fn lifted_scale(self) -> f32 {
+        match self { Self::Home => LIFT_APP, Self::Folder | Self::Live => LIFT_SECONDARY }
+    }
+}
+
+const HOME_RETURN_MS: f32 = 180.0;
+
+// Re-enter at the last painted press size, expressed as a starting focus lift.
+struct LaunchTilePose {
+    id: String,
+    surface: LaunchTile,
+    lift: f32,
+}
+
+impl LaunchTilePose {
+    fn new(id: String, surface: LaunchTile, focus: f32, press: f32) -> Self {
+        let extra = surface.lifted_scale() - 1.0;
+        let lift = ((1.0 + extra * focus) * press - 1.0) / extra;
+        Self { id, surface, lift }
+    }
+}
+
+// A launch tap stays pressed until Home loses the foreground. A menu hold
+// still uses its own overshoot, independently of the app-return motion.
 struct TilePress {
     id: String,
     began: u32,
     pop: Option<(u32, f32)>,
     launching: bool,
+    painted: Cell<Option<(LaunchTile, f32, f32)>>,
 }
 
 impl TilePress {
@@ -406,6 +454,19 @@ impl TilePress {
 
     fn at_focus(&self, focus: f32, now: u32) -> f32 {
         1.0 + (self.scale(now) - 1.0) * focus.clamp(0.0, 1.0)
+    }
+
+    fn painted_scale(&self, surface: LaunchTile, selected: bool, focus: f32, now: u32) -> f32 {
+        let scale = self.at_focus(focus, now);
+        if selected && self.pop.is_none() && focus > 0.0 {
+            self.painted.set(Some((surface, focus, scale)));
+        }
+        scale
+    }
+
+    fn handoff(self) -> Option<LaunchTilePose> {
+        let (surface, focus, scale) = self.painted.get().filter(|_| self.launching)?;
+        Some(LaunchTilePose::new(self.id, surface, focus, scale))
     }
 
     fn active(&self, now: u32) -> bool {
@@ -850,7 +911,11 @@ pub struct Home {
     engaged: bool,
     zone: Zone,
     top_index: usize,
-    top: [Spring; 3],
+    top_pointer_expanded: bool,
+    top_pointer_recheck: bool,
+    top: [Spring; TOP_ITEMS.len()],
+    top_reveal: Spring,
+    notification_count: Option<u64>,
     button_press: ButtonPress<HomePointerTarget>,
     moving: Option<String>,
     reorder_visual: Option<ReorderVisual>,
@@ -858,6 +923,7 @@ pub struct Home {
     menu: Menu,
     pub(crate) folder_targets: Vec<String>,
     tile_press: Option<TilePress>,
+    launch_tile_return: Option<LaunchTilePose>,
     menu_backdrop: BackdropCapture,
     folder_backdrop: BackdropCapture,
     guide_backdrop: BackdropCapture,
@@ -1073,6 +1139,38 @@ pub fn pill_left(at: usize) -> f32 {
     PILLS_RIGHT - (TOP_ITEMS.len() - at) as f32 * (PILL + PILL_GAP) + PILL_GAP
 }
 
+fn shortcut_reveal_rect() -> [f32; 4] {
+    [PILLS_RIGHT - SHORTCUT_REVEAL_W, PILL_TOP, SHORTCUT_REVEAL_W, PILL]
+}
+
+fn shortcut_tray_rect(open: f32) -> [f32; 4] {
+    let [left, y, _, h] = shortcut_reveal_rect();
+    let open = open.clamp(0.0, 1.0);
+    let left = left + (pill_left(0) - left) * open;
+    [left, y, PILLS_RIGHT - left, h]
+}
+
+fn shortcut_icon_pose(at: usize, open: f32) -> (f32, f32) {
+    let open = open.clamp(0.0, 1.0);
+    let [x, _, w, _] = shortcut_reveal_rect();
+    let middle = x + w / 2.0;
+    let end = pill_left(at) + PILL / 2.0;
+    match at {
+        CONTROLS_BUTTON | SETTINGS_BUTTON => {
+            let from = middle + if at == CONTROLS_BUTTON { -16.0 } else { 16.0 };
+            (from + (end - from) * open, 1.0)
+        }
+        NOTIFICATIONS_BUTTON => (shortcut_tray_rect(open)[0] + PILL / 2.0, ((open - 0.48) / 0.52).clamp(0.0, 1.0)),
+        _ => (end, ((open - 0.48) / 0.52).clamp(0.0, 1.0)),
+    }
+}
+
+fn shortcut_hover_lane(x: f32, y: f32) -> bool {
+    let pad = SHORTCUT_HOVER_INSET;
+    (pill_left(0) - pad..=PILLS_RIGHT + pad).contains(&x)
+        && (PILL_TOP - pad..=PILL_TOP + PILL + pad).contains(&y)
+}
+
 fn menu_items(from_folder: bool, folders: bool, can_uninstall: bool, folder_count: usize) -> Vec<MenuItem> {
     if from_folder {
         return vec![MenuItem::TakeOut];
@@ -1228,15 +1326,20 @@ impl Home {
             focus: 0,
             engaged: false,
             zone: Zone::Rows,
-            top_index: 0,
-            top: [Spring::still(0.0); 3],
+            top_index: CONTROLS_BUTTON,
+            top_pointer_expanded: false,
+            top_pointer_recheck: false,
+            top: [Spring::still(0.0); TOP_ITEMS.len()],
+            top_reveal: Spring::still(0.0),
+            notification_count: None,
             button_press: ButtonPress::default(),
             moving: None,
             reorder_visual: None,
             order_slides: HashMap::new(),
-            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, first: 0, opened_at: None, slide: None, lift: FocusSet::default() },
+            menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, first: 0, scroll: Anim::still(0.0), opened_at: None, slide: None, lift: FocusSet::default() },
             folder_targets: Vec::new(),
             tile_press: None,
+            launch_tile_return: None,
             menu_backdrop: BackdropCapture::default(),
             folder_backdrop: BackdropCapture::default(),
             guide_backdrop: BackdropCapture::default(),
@@ -1809,7 +1912,7 @@ impl Home {
         self.animate_focus(d, now);
         let look = &d.look;
         let offset = live_offset(self.live_at, self.live.len(), self.live_slot);
-        self.live_offset.go(offset, self.ms(look.scroll_ms), &EASE_SCROLL, now);
+        self.live_offset.scroll_to(offset, self.ms(look.scroll_ms), now);
         let lower = self.lower();
         let row = self.place_of(self.focus).0;
         let shift = if lower { self.shift_for(row, was_shift) } else { 0.0 };
@@ -1822,7 +1925,7 @@ impl Home {
         }
         if self.zone == Zone::Menu && self.menu.folders && self.current_menu().len() > MENU_VISIBLE_ROWS {
             let before = self.menu.index;
-            self.select_menu_index(self.menu.index.saturating_add_signed(rows as isize));
+            self.select_menu_index(self.menu.index.saturating_add_signed(rows as isize), now);
             return self.menu.index != before;
         }
         if self.zone == Zone::Folder {
@@ -1860,7 +1963,7 @@ impl Home {
         let rows = self.folder.as_ref().map_or(0, |(_, apps)| apps.len().div_ceil(FOLDER_COLUMNS));
         let target = row.min(rows.saturating_sub(FOLDER_ROWS_IN_VIEW)) as f32;
         let changed = self.folder_scroll.to_value() != target;
-        self.folder_scroll.go(target, ms, &EASE_SCROLL, now);
+        self.folder_scroll.scroll_to(target, ms, now);
         changed
     }
 
@@ -1884,8 +1987,13 @@ impl Home {
             self.peel_rows(dock_ms, delay, look.peel_catch, &curve, now);
             self.status_alpha.go_after(self.ms(if lower { look.hide_top_wait_ms } else { look.show_top_wait_ms }), 1.0 - slid, self.ms(look.fade_ms), &EASE, now);
         } else if shift != was_shift {
-            self.shift.go(shift, self.ms(look.scroll_ms), &EASE_SCROLL, now);
-            self.peel_rows(self.ms(look.scroll_ms), 0.0, 0.0, &EASE_SCROLL, now);
+            let ms = self.ms(look.scroll_ms);
+            self.shift.scroll_to(shift, ms, now);
+            let target = self.row_target();
+            self.rows_at.resize(self.row_count() + 1, Anim::still(target));
+            for at in self.rows_at.iter_mut().skip(1) {
+                at.scroll_to(target, ms, now);
+            }
         }
     }
 
@@ -1937,7 +2045,8 @@ impl Home {
         if self.reduce_motion {
             return false;
         }
-        self.tile_press = Some(TilePress { id: id.to_owned(), began: now, pop: None, launching: false });
+        self.launch_tile_return = None;
+        self.tile_press = Some(TilePress { id: id.to_owned(), began: now, pop: None, launching: false, painted: Cell::new(None) });
         true
     }
 
@@ -2000,7 +2109,7 @@ impl Home {
             Some([x, y, w, h])
         };
         let pointer_app = (!from_folder).then(|| self.tiles.get(self.focus).map(|tile| tile.app.id.clone())).flatten();
-        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, first: 0, opened_at: Some(now), slide: None, lift: FocusSet::default() };
+        self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, first: 0, scroll: Anim::still(0.0), opened_at: Some(now), slide: None, lift: FocusSet::default() };
         self.zone = Zone::Menu;
     }
 
@@ -2051,6 +2160,10 @@ impl Home {
         }
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         let was_in_rows = self.in_rows().then_some(self.focus);
+        if source == KeySource::Dpad {
+            self.top_pointer_expanded = false;
+            self.top_pointer_recheck = false;
+        }
         let reveal_only = self.resume_tile_navigation(&key);
         let action = if reveal_only { None } else { self.react_at(key, now) };
         if source == KeySource::Dpad && key.is_direction() && self.zone == Zone::Folder {
@@ -2289,12 +2402,13 @@ impl Home {
         None
     }
 
-    fn select_menu_index(&mut self, index: usize) {
+    fn select_menu_index(&mut self, index: usize, now: u32) {
         let count = self.current_menu().len();
         self.menu.index = index.min(count.saturating_sub(1));
         self.menu.first = self.menu.first
             .clamp(self.menu.index.saturating_sub(MENU_VISIBLE_ROWS - 1), self.menu.index)
             .min(count.saturating_sub(MENU_VISIBLE_ROWS));
+        self.menu.scroll.scroll_to(self.menu.first as f32, self.ms(195.0), now);
         self.menu.confirm = false;
     }
 
@@ -2302,7 +2416,7 @@ impl Home {
         let from_height = self.menu.slide.as_ref().map_or_else(
             || menu_height(self.current_menu().len()), |motion| motion.height(now));
         let from_sub = self.menu.folders;
-        let from_first = self.menu.first;
+        let from_first = self.menu.scroll.at(now);
         let mut from = self.menu.slide.as_ref().map_or_else(|| {
             let mut poses = [MenuPagePose::default(); 2];
             poses[usize::from(from_sub)].alpha = 1.0;
@@ -2315,6 +2429,7 @@ impl Home {
         self.menu.folders = to_sub;
         self.menu.lift = FocusSet::default();
         self.menu.first = 0;
+        self.menu.scroll.set(0.0);
         self.menu.index = if to_sub { 0 } else { 1 };
         self.menu.confirm = false;
         self.menu.slide = (!self.reduce_motion).then(|| MenuPageMotion {
@@ -2326,8 +2441,8 @@ impl Home {
     fn menu_key(&mut self, key: Key, now: u32) -> Option<Action> {
         let items = self.current_menu();
         match key {
-            Key::Up => self.select_menu_index(self.menu.index.saturating_sub(1)),
-            Key::Down => self.select_menu_index(self.menu.index.saturating_add(1)),
+            Key::Up => self.select_menu_index(self.menu.index.saturating_sub(1), now),
+            Key::Down => self.select_menu_index(self.menu.index.saturating_add(1), now),
             Key::Left if self.menu.folders => {
                 self.move_menu_page(false, now);
             }
@@ -2404,7 +2519,9 @@ impl Home {
                 }
                 ("", id)
             }
-            PointerRegion::Top(_) if !self.dock && rows => ("", ""),
+            PointerRegion::Top(at) if !self.dock && rows && self.top_shortcuts_expanded()
+                && at < TOP_ITEMS.len() => ("", TOP_ITEMS[at].0),
+            PointerRegion::TopReveal if !self.dock && rows && !self.top_shortcuts_expanded() => ("", "top-reveal"),
             PointerRegion::Live(at) if !self.dock && rows && self.viewport_lower() => ("", self.live.get(at)?.shown.id.as_str()),
             PointerRegion::Folder(at) if !self.dock && self.zone == Zone::Folder => {
                 let (name, items) = self.folder.as_ref()?;
@@ -2465,24 +2582,74 @@ impl Home {
         tilt_from_sines(pitch.sin(), yaw.sin()).map(|rot| (at, rot))
     }
 
+    pub(crate) fn top_shortcuts_expanded(&self) -> bool {
+        self.top_pointer_expanded || self.zone == Zone::Top || self.panel_open || self.lab.is_some()
+    }
+
+    pub(crate) fn set_notification_count(&mut self, count: Option<u64>) -> bool {
+        if self.notification_count == count { return false; }
+        self.notification_count = count;
+        true
+    }
+
+    pub(crate) fn take_shortcut_pointer_recheck(&mut self, now: u32) -> bool {
+        self.top_pointer_expanded && self.top_reveal.at(now) >= 0.94
+            && std::mem::take(&mut self.top_pointer_recheck)
+    }
+
+    fn exit_top_pointer(&mut self) -> bool {
+        self.top_pointer_recheck = false;
+        if !std::mem::take(&mut self.top_pointer_expanded) { return false; }
+        if self.zone == Zone::Top {
+            self.zone = Zone::Rows;
+            self.tile_hover = TileHover::OutsideTile;
+        }
+        true
+    }
+
+    pub(crate) fn release_shortcut_hover(&mut self, d: &Draw, now: u32) -> bool {
+        let collapsed = self.exit_top_pointer();
+        if collapsed { self.animate_focus(d, now); }
+        collapsed
+    }
+
+    fn point_top_shortcuts(&mut self, region: Option<PointerRegion>, x: f32, y: f32) -> (bool, bool) {
+        if self.dock || !self.resting_zone() { return (self.exit_top_pointer(), false); }
+        match region {
+            Some(PointerRegion::TopReveal) => {
+                let fresh = !std::mem::replace(&mut self.top_pointer_expanded, true);
+                self.top_pointer_recheck |= fresh;
+                // Hovering the launcher opens the row, not one of its actions.
+                (fresh, true)
+            }
+            Some(PointerRegion::Top(_)) => (!std::mem::replace(&mut self.top_pointer_expanded, true), false),
+            None if self.top_shortcuts_expanded() && shortcut_hover_lane(x, y) => (false, true),
+            _ => (self.exit_top_pointer(), false),
+        }
+    }
+
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
         let hit = self.painted_hit(x, y);
-        let focus_changed = self.focus_at_pointer(hit.map(|(target, _, _)| target.region));
+        let region = hit.map(|(target, _, _)| target.region);
+        let (shortcuts_changed, handled) = self.point_top_shortcuts(region, x, y);
+        if handled && !shortcuts_changed { return false; }
+        let focus_changed = self.focus_at_pointer(region);
         if focus_changed && self.tile_press.as_ref().is_some_and(|press| press.launching) {
             self.reset_tile_press();
         }
-        if focus_changed {
+        if focus_changed || shortcuts_changed {
             // Focus alone must not move either the Home or the Live TV viewport.
             self.animate_focus(d, now);
         }
         let tilt = self.tilt_at_hit(hit);
         let hovered = hit.and_then(|(target, _, _)| Self::app_pointer_index(target.region));
         let tilted = self.update_pointer_tilt(hovered, tilt, now);
-        focus_changed || tilted
+        focus_changed || tilted || shortcuts_changed
     }
 
     pub(crate) fn pointer_left(&mut self, d: &Draw, now: u32) -> bool {
-        let changed = self.tile_hover != TileHover::Navigation && self.focus_at_pointer(None);
+        let collapsed = self.exit_top_pointer();
+        let changed = (self.tile_hover != TileHover::Navigation && self.focus_at_pointer(None)) || collapsed;
         if changed {
             self.animate_focus(d, now);
         }
@@ -2619,6 +2786,13 @@ impl Home {
         if matches!(target, PointerRegion::Dock(_)) {
             return None;
         }
+        if target == PointerRegion::TopReveal {
+            self.top_pointer_expanded = true;
+            self.top_pointer_recheck = true;
+            self.focus_at_pointer(Some(target));
+            self.animate_focus(d, now);
+            return None;
+        }
         self.focus_at_pointer(Some(target));
         let zone = self.zone;
         let action = self.react_at(Key::Ok, now);
@@ -2689,6 +2863,11 @@ impl Home {
             self.engaged = true;
         }
         match target {
+            Some(PointerRegion::TopReveal) => {
+                self.zone = Zone::Top;
+                self.top_index = CONTROLS_BUTTON;
+                self.in_live = false;
+            }
             Some(PointerRegion::Top(at)) => {
                 self.zone = Zone::Top;
                 self.top_index = at;
@@ -2738,6 +2917,8 @@ impl Home {
     }
 
     pub fn go_to_grid(&mut self, d: &Draw, now: u32) {
+        self.top_pointer_expanded = false;
+        self.top_pointer_recheck = false;
         self.tile_hover = TileHover::Navigation;
         if self.tiles.len() <= self.bar_count {
             return;
@@ -2752,6 +2933,8 @@ impl Home {
     }
 
     pub fn go_home(&mut self, d: &Draw, now: u32) {
+        self.top_pointer_expanded = false;
+        self.top_pointer_recheck = false;
         self.tile_hover = TileHover::Navigation;
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.zone = Zone::Rows;
@@ -2837,12 +3020,14 @@ impl Home {
             || self.live.iter().any(|l| l.tile.focus.busy(now))
             || self.live_offset.busy(now)
             || self.preview_loading.is_some()
+            || self.top_reveal.busy(now)
             || self.top.iter().any(|b| b.busy(now))
             || (!self.reduce_motion && self.button_press.active(now))
             || self.tile_press.as_ref().is_some_and(|press| press.active(now))
-            || (self.zone == Zone::Menu && (self.menu.lift.busy(now) || self.menu.slide.as_ref().is_some_and(|m| m.active(now))
+            || (self.zone == Zone::Menu && (self.menu.scroll.busy(now) || self.menu.lift.busy(now) || self.menu.slide.as_ref().is_some_and(|m| m.active(now))
                 || (!self.reduce_motion && self.menu.opened_at.is_some_and(|at| now.wrapping_sub(at) < 180))))
             || self.folder_motion.busy(now)
+            || (self.zone == Zone::Folder && self.folder.as_ref().is_some_and(|(_, tiles)| tiles.iter().any(|tile| tile.focus.busy(now))))
             || self.order_motion(now)
             || (!self.reduce_motion && self.reorder_visual.as_ref().is_some_and(|v| v.active(now)))
             || self.toast.is_some()
@@ -2898,10 +3083,59 @@ impl Home {
         }
     }
 
+    pub(crate) fn launch_tile_return_pending(&self) -> bool {
+        self.launch_tile_return.is_some()
+    }
+
+    pub(crate) fn return_pointer_owned(&self) -> bool {
+        self.tile_hover != TileHover::Navigation
+    }
+
+    pub(crate) fn has_painted_pointer_map(&self) -> bool {
+        !self.pointer_areas.is_empty()
+    }
+
+    pub(crate) fn finish_launch_tile_return(&mut self, home_visible: bool, now: u32) {
+        let Some(pose) = self.launch_tile_return.take() else { return };
+        if !home_visible || self.reduce_motion { return; }
+        match pose.surface {
+            LaunchTile::Home => {
+                let shown = self.shows_tile_focus();
+                if let Some((at, tile)) = self.tiles.iter_mut().enumerate().find(|(_, t)| t.app.id == pose.id) {
+                    let target = f32::from(shown && at == self.focus);
+                    tile.motion = TileMotion::still(pose.lift);
+                    // No spring overshoot: this must head straight to the resolved focus size.
+                    tile.motion.lift.to(target, HOME_RETURN_MS, 0.0, now);
+                }
+            }
+            LaunchTile::Folder => {
+                if !matches!(self.zone, Zone::Folder) { return; }
+                if let Some((_, inside)) = self.folder.as_mut() {
+                    if let Some((at, tile)) = inside.iter_mut().enumerate().find(|(_, t)| t.app.id == pose.id) {
+                        tile.focus = Anim::still(pose.lift);
+                        tile.focus.go(f32::from(at == self.folder_index), HOME_RETURN_MS, &EASE_OUT, now);
+                    }
+                }
+            }
+            LaunchTile::Live => {
+                let shown = self.live_focused();
+                if let Some((at, live)) = self.live.iter_mut().enumerate().find(|(_, t)| t.shown.id == pose.id) {
+                    live.tile.focus = Anim::still(pose.lift);
+                    live.tile.focus.go(f32::from(shown && at == self.live_at), HOME_RETURN_MS, &EASE_OUT, now);
+                }
+            }
+        }
+    }
+
     pub fn hidden(&mut self, d: &mut Draw) {
+        self.exit_top_pointer();
         self.button_press.clear();
-        self.tile_press = None;
-        self.tile_hover = TileHover::Navigation;
+        if let Some(pose) = self.tile_press.take().and_then(TilePress::handoff) {
+            self.launch_tile_return = Some(pose);
+        }
+        if !self.launch_tile_return_pending() {
+            self.tile_hover = TileHover::Navigation;
+        }
         self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.idle_print_scene);
         self.menu_backdrop.clear(d);
@@ -3176,7 +3410,7 @@ impl Home {
         self.record_tile_pointer(at, row, [x, y, w, h], tilt, angle);
         let tile = &self.tiles[at];
         let scale = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
-            .map_or(1.0, |press| press.at_focus(f, now));
+            .map_or(1.0, |press| press.painted_scale(LaunchTile::Home, self.shows_tile_focus() && at == self.focus, f, now));
         let (x, y, w, h) = centred_tile_box((x + w / 2.0, y + h / 2.0), (w * scale, h * scale));
         if scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
             let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
@@ -3455,49 +3689,83 @@ impl Home {
         }
     }
 
+    #[cfg(test)]
     fn top_shape(&self, at: usize, focus: f32, alpha: f32) -> Shape {
-        let r = PILL / 2.0 * (1.0 + (PILL_LIFT - 1.0) * focus);
+        let r = PILL / 2.0 * PressShape::Circle.focus_axes(PILL, PILL, focus).0;
         Shape { cx: pill_left(at) + PILL / 2.0, cy: PILL_TOP + PILL / 2.0, hw: r, hh: r, focus, alpha, ..Shape::default() }
     }
 
     fn pill_focus(&self, at: usize, now: u32) -> f32 {
         match self.lab {
-            Some(focused) => if focused && at == 0 { 1.0 } else { 0.0 },
+            Some(focused) => if focused && at == CONTROLS_BUTTON { 1.0 } else { 0.0 },
             None => self.top[at].at(now),
         }
     }
 
-    fn draw_top(&mut self, d: &mut Draw, alpha: f32, now: u32) {
-        if alpha <= 0.0 {
-            return;
+    fn advance_shortcut_reveal(&mut self, expanded: bool, now: u32) -> f32 {
+        let goal = f32::from(expanded);
+        if self.reduce_motion || self.lab.is_some() {
+            self.top_reveal.set(goal);
+        } else if self.top_reveal.target() != goal {
+            self.top_reveal.to(goal, SHORTCUT_SPRING_PERIOD_MS, 0.0, now);
+        } else if !self.top_reveal.busy(now) {
+            self.top_reveal.set(goal);
         }
-        let focus: Vec<f32> = (0..TOP_ITEMS.len()).map(|at| self.pill_focus(at, now)).collect();
-        let shapes: Vec<_> = (0..TOP_ITEMS.len()).map(|at| {
-            let mut shape = self.top_shape(at, focus[at], alpha);
-            if let Some(target) = self.pointer_region(PointerRegion::Top(at)).filter(|_| !self.reduce_motion) {
-                let (scale, _) = PressShape::Circle.axes(self.button_press.sample_for(target, now) * d.look.row_press_depth);
-                shape.hw *= scale;
-                shape.hh *= scale;
-            }
-            shape
-        }).collect();
-        d.liquid_glass_transition(&shapes, &[], d.look.cc_merge, 3.0, self.glass_wallpaper_fade_at(now));
+        self.top_reveal.at(now).clamp(0.0, 1.0)
+    }
+
+    fn draw_top(&mut self, d: &mut Draw, alpha: f32, now: u32) {
+        if alpha <= 0.0 { return; }
+        let expanded = self.top_shortcuts_expanded();
+        let open = self.advance_shortcut_reveal(expanded, now);
+        let rect @ [x, y, w, h] = shortcut_tray_rect(open);
+        let cy = y + h / 2.0;
+        let capsule = Shape { cx: x + w / 2.0, cy, hw: w / 2.0, hh: h / 2.0,
+            radius: h / 2.0, alpha, ..Shape::default() };
+        // This is one glass shape in both states. Focus tint belongs to the
+        // selected segment only, not a second detached Liquid Glass button.
+        d.liquid_glass_transition(&[capsule], &[], d.look.cc_merge, 3.0, self.glass_wallpaper_fade_at(now));
+        let hit_enabled = alpha > 0.5 && !self.dock && self.resting_zone();
+        if hit_enabled && !expanded {
+            self.pointer_areas.push(PointerArea { region: PointerRegion::TopReveal,
+                rect, radius: h / 2.0, tilt: None, turn: 0.0 });
+        }
         for (at, (_, text, glyph)) in TOP_ITEMS.iter().enumerate() {
-            let f = focus[at];
-            let scale = shapes[at].hw / (PILL / 2.0);
-            let (cx, cy) = (shapes[at].cx, shapes[at].cy);
-            let Shape { hw, hh, .. } = self.top_shape(at, f, alpha);
-            if alpha > 0.5 && self.resting_zone() {
-                self.pointer_areas.push(PointerArea { region: PointerRegion::Top(at),
-                    rect: [cx - hw, cy - hh, 2.0 * hw, 2.0 * hh], radius: hw, tilt: None, turn: 0.0 });
+            let (cx, shown) = shortcut_icon_pose(at, open);
+            let opacity = alpha * shown;
+            if opacity <= 0.004 { continue; }
+            let focus = self.pill_focus(at, now).clamp(0.0, 1.0);
+            let (focus_x, _) = PressShape::Circle.focus_axes(PILL, PILL, focus);
+            let press = self.pointer_region(PointerRegion::Top(at)).filter(|_| !self.reduce_motion)
+                .map_or(1.0, |target| PressShape::Circle.axes(self.button_press.sample_for(target, now) * d.look.row_press_depth).0);
+            let focus_alpha = focus * open * opacity;
+            let highlight = (PILL - 9.0) * focus_x * press;
+            if focus_alpha > 0.004 {
+                d.fill(cx - highlight / 2.0, cy - highlight / 2.0, highlight, highlight, highlight / 2.0,
+                    [1.0, 1.0, 1.0, focus_alpha * 0.25]);
             }
+            let g = (24.0 + 4.0 * open) * focus_x * press;
             let icon = d.glyph(glyph, 28, 1.8);
-            let g = 28.0 * scale;
-            d.inked_picture(icon, cx - g / 2.0, cy - g / 2.0, g, g, [1.0, 1.0, 1.0, 0.62 * alpha]);
-            if f > 0.0 && self.lab.is_none() && !self.panel_open {
+            d.inked_picture(icon, cx - g / 2.0, cy - g / 2.0, g, g, [1.0, 1.0, 1.0, (0.68 + 0.32 * focus * open) * opacity]);
+            if hit_enabled && expanded && open >= 0.94 {
+                let r = (PILL / 2.0) * focus_x;
+                self.pointer_areas.push(PointerArea { region: PointerRegion::Top(at),
+                    rect: [cx - r, cy - r, 2.0 * r, 2.0 * r], radius: r, tilt: None, turn: 0.0 });
+            }
+            if at == NOTIFICATIONS_BUTTON {
+                if let Some(count) = self.notification_count.filter(|&count| count > 0) {
+                    if let Some(badge) = d.text(&count.to_string(), &NOTIFICATION_BADGE) {
+                        let centre = cx + 14.0;
+                        let wide = (badge.advance + 9.0).max(20.0);
+                        d.fill(centre - wide / 2.0, cy - 22.0, wide, 20.0, 10.0, [0.82, 0.25, 0.19, opacity]);
+                        badge.draw(d, centre - badge.advance / 2.0, cy - 7.0, opacity);
+                    }
+                }
+            }
+            if focus_alpha > 0.004 && self.lab.is_none() && !self.panel_open {
                 if let Some(text) = d.text(text, &PILL_LABEL) {
-                    let x = if at == TOP_ITEMS.len() - 1 { pill_left(at) + PILL - text.advance } else { shapes[at].cx - text.advance / 2.0 };
-                    text.draw(d, x, PILL_LABEL_BASELINE, f.clamp(0.0, 1.0) * alpha);
+                    let left = (cx - text.advance / 2.0).min(PILLS_RIGHT - text.advance);
+                    text.draw(d, left, PILL_LABEL_BASELINE, focus_alpha);
                 }
             }
         }
@@ -3546,39 +3814,52 @@ impl Home {
                     alpha * poses[old].alpha, None, false, now);
             }
             if poses[live].alpha > 0.01 {
-                self.draw_menu_rows(d, &items, self.menu.first, x + poses[live].dx * scale, y, scale,
+                self.draw_menu_rows(d, &items, self.menu.scroll.at(now), x + poses[live].dx * scale, y, scale,
                     alpha * poses[live].alpha, Some(self.menu.index), false, now);
             }
             d.clip(None);
         } else {
-            self.draw_menu_rows(d, &items, self.menu.first, x, y, scale, alpha, Some(self.menu.index), true, now);
+            self.draw_menu_rows(d, &items, self.menu.scroll.at(now), x, y, scale, alpha, Some(self.menu.index), true, now);
         }
     }
 
-    fn draw_menu_rows(&mut self, d: &mut Draw, items: &[MenuItem], first: usize, left: f32, top: f32, panel_scale: f32,
+    fn draw_menu_rows(&mut self, d: &mut Draw, items: &[MenuItem], first: f32, left: f32, top: f32, panel_scale: f32,
         alpha: f32, selected: Option<usize>, interactive: bool, now: u32)
     {
-        let visible = first..items.len().min(first + MENU_VISIBLE_ROWS);
+        let clip_rows = interactive && items.len() > MENU_VISIBLE_ROWS;
+        let clip_top = top + 6.0 * panel_scale;
+        let clip_bottom = top + (menu_height(items.len()) - 6.0) * panel_scale;
+        if clip_rows {
+            let fades = clipped_row_fades([clip_top, clip_bottom],
+                top + (MENU_PAD - first * MENU_ITEM_STEP) * panel_scale,
+                MENU_ITEM_STEP * panel_scale, MENU_ITEM_H * panel_scale, items.len(), 14.0 * panel_scale);
+            d.clip_scroll((left - 8.0 * panel_scale, clip_top, (MENU_W + 16.0) * panel_scale, clip_bottom - clip_top), fades);
+        }
+        let visible = (first.floor() as usize)..items.len().min(first.ceil() as usize + MENU_VISIBLE_ROWS);
         let order = visible.clone().filter(|i| Some(*i) != selected).chain(visible.filter(|i| Some(*i) == selected));
         for i in order {
-            let row = i - first;
+            let row = i as f32 - first;
             let item = &items[i];
             let f = selected.map_or(0.0, |_| self.menu.lift.at(i, now));
             let focus = f.clamp(0.0, 1.0);
-            let focus_scale = PressShape::option_scale(f);
+            let (fx, fy) = PressShape::Bar.focus_axes(MENU_W - 2.0 * MENU_PAD, MENU_ITEM_H, f);
             let (px, py) = if interactive {
                 self.pointer_region(PointerRegion::Menu(i, *item)).filter(|_| !self.reduce_motion)
                     .map_or((1.0, 1.0), |target| PressShape::Bar.axes(self.button_press.sample_for(target, now) * d.look.row_press_depth))
             } else { (1.0, 1.0) };
-            let text_scale = panel_scale * focus_scale * PressShape::text_scale(px, py);
+            let text_scale = panel_scale * PressShape::text_scale(fx * px, fy * py);
             let (hit_w, hit_h) = ((MENU_W - 2.0 * MENU_PAD) * panel_scale, MENU_ITEM_H * panel_scale);
-            let (w, h) = (hit_w * focus_scale * px, hit_h * focus_scale * py);
+            let (w, h) = (hit_w * fx * px, hit_h * fy * py);
             let (cx, cy) = (left + MENU_W / 2.0 * panel_scale,
-                top + (MENU_PAD + row as f32 * MENU_ITEM_STEP + MENU_ITEM_H / 2.0) * panel_scale);
+                top + (MENU_PAD + row * MENU_ITEM_STEP + MENU_ITEM_H / 2.0) * panel_scale);
             let (x, y) = (cx - w / 2.0, cy - h / 2.0);
             if interactive && alpha > 0.05 {
-                self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
-                    rect: [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], radius: hit_h / 2.0, tilt: None, turn: 0.0 });
+                let y = (cy - hit_h / 2.0).max(clip_top);
+                let h = (cy + hit_h / 2.0).min(clip_bottom) - y;
+                if h > 0.0 {
+                    self.pointer_areas.push(PointerArea { region: PointerRegion::Menu(i, *item),
+                        rect: [cx - hit_w / 2.0, y, hit_w, h], radius: h / 2.0, tilt: None, turn: 0.0 });
+                }
             }
             if focus > 0.0 {
                 d.fill(x, y, w, h, h / 2.0, [0.98, 0.98, 0.99, alpha * focus]);
@@ -3612,6 +3893,9 @@ impl Home {
                 let ink_scale = scale.min((w - 92.0 * scale) / text.advance.max(1.0));
                 text.draw_scaled(d, content + 46.0 * scale, cy + 8.0 * ink_scale, ink_scale, alpha);
             }
+        }
+        if clip_rows {
+            d.clip(None);
         }
     }
 
@@ -3706,7 +3990,7 @@ impl Home {
                 }
             }
             let press = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
-                .map_or(1.0, |press| press.at_focus(f, now));
+                .map_or(1.0, |press| press.painted_scale(LaunchTile::Folder, open && Some(i) == selected, f, now));
             let (bx, by, w, h) = centred_tile_box((bx + w / 2.0, by + h / 2.0), (w * press, h * press));
             let scale = scale * press;
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
@@ -4038,7 +4322,7 @@ impl Home {
             let f = self.live[at].tile.focus.at(now);
             let (base_x, base_y, base_w, base_h) = Self::live_tile_box(left, top, f);
             let press = self.tile_press.as_ref().filter(|p| !self.reduce_motion && p.id == self.live[at].shown.id)
-                .map_or(1.0, |p| p.at_focus(f, now));
+                .map_or(1.0, |p| p.painted_scale(LaunchTile::Live, self.live_focused() && at == self.live_at, f, now));
             let (w, h) = (base_w * press, base_h * press);
             let (x, y) = (base_x + (base_w - w) / 2.0, base_y + (base_h - h) / 2.0);
             let scale = w / TILE_W;
@@ -4470,7 +4754,7 @@ mod tests {
         let gap = 22.0;
         assert!((MENU_GAP_HOME - gap).abs() < 0.001);
         assert!((MENU_GAP_FOLDER - 10.0).abs() < 0.001);
-        let press = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_DIP)), launching: false };
+        let press = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_DIP)), launching: false, painted: Cell::new(None) };
         let h = menu_height(3);
         for now in [300, 340, 400, 475, 600, 650] {
             let f = press.scale(now);
@@ -4657,9 +4941,65 @@ mod tests {
         assert!(!home.cancel_tile_launch("b"));
         assert!(home.cancel_tile_launch("a"));
         assert!(home.tile_press.is_none());
-        let pressed = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_DIP)), launching: false };
+        let pressed = TilePress { id: "a".into(), began: 0, pop: Some((300, TILE_DIP)), launching: false, painted: Cell::new(None) };
         assert!(pressed.scale(475) > 1.009, "hold overshoots regular focus size");
         assert_eq!(pressed.scale(650), 1.0);
+    }
+
+    #[test]
+    fn launch_tap_resumes_at_the_painted_size_and_goes_directly_to_resolved_focus() {
+        for target in [0.0, 1.0] {
+            let mut home = Home::new();
+            home.tiles = ["a", "b"].into_iter().map(|id| Tile {
+                app: app(id), bg: None, gradient: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0),
+            }).collect();
+            home.engaged = true;
+            home.settle(0);
+            home.press_tile("a", 10);
+            let painted = home.tile_press.as_ref().unwrap().painted_scale(LaunchTile::Home, true, 1.0, 58);
+            home.commit_tile_press("a");
+            home.launch_tile_return = home.tile_press.take().and_then(TilePress::handoff);
+
+            if target == 0.0 {
+                assert!(home.focus_at_pointer(None), "pointer focus is resolved before the first frame");
+            }
+            let back = 10_000;
+            home.finish_launch_tile_return(true, back);
+            assert!(!home.launch_tile_return_pending());
+            let start = home.tile_focus(0, back);
+            assert!((1.0 + (LIFT_APP - 1.0) * start - LIFT_APP * painted).abs() < 0.001);
+            assert_eq!(home.tiles[0].motion.lift.target(), target);
+            assert_eq!(home.tile_focus(1, back), 0.0, "do not animate any other tile");
+            let mut previous = start;
+            for elapsed in [16, 33, 66, 100, 180, 400] {
+                let lift = home.tile_focus(0, back + elapsed);
+                assert!((lift - target).abs() <= (previous - target).abs());
+                assert!(lift >= start.min(target) && lift <= start.max(target), "no intermediate full-focus flash");
+                previous = lift;
+            }
+            assert!((previous - target).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn only_a_painted_launch_is_saved_across_backgrounding() {
+        let mut home = Home::new();
+        home.press_tile("unpainted", 0);
+        home.commit_tile_press("unpainted");
+        assert!(home.tile_press.take().and_then(TilePress::handoff).is_none());
+        home.press_tile("not-launched", 0);
+        home.tile_press.as_ref().unwrap().painted_scale(LaunchTile::Folder, true, 1.0, 50);
+        assert!(home.tile_press.take().and_then(TilePress::handoff).is_none());
+
+        home.press_tile("folder-item", 0);
+        let pressed = home.tile_press.as_ref().unwrap().painted_scale(LaunchTile::Folder, true, 1.0, 50);
+        home.commit_tile_press("folder-item");
+        let pose = home.tile_press.take().and_then(TilePress::handoff).unwrap();
+        assert_eq!(pose.surface, LaunchTile::Folder);
+        assert!((1.0 + (LIFT_SECONDARY - 1.0) * pose.lift - LIFT_SECONDARY * pressed).abs() < 0.001);
+        home.launch_tile_return = Some(pose);
+        home.finish_launch_tile_return(false, 10_000);
+        assert!(!home.launch_tile_return_pending(), "another view must not replay an old launch");
     }
 
     #[test]
@@ -5463,6 +5803,104 @@ mod tests {
     }
 
     #[test]
+    fn home_shortcut_capsule_expands_on_hover_and_stays_open_across_the_gaps() {
+        let mut home = Home::new();
+        home.engaged = true;
+        assert!(!home.top_shortcuts_expanded());
+        assert!(home.pointer_region(PointerRegion::TopReveal).is_some());
+        assert!(home.pointer_region(PointerRegion::Top(0)).is_none());
+
+        let [x, y, w, h] = shortcut_reveal_rect();
+        assert_eq!(x + w, PILLS_RIGHT);
+        assert_eq!(h, PILL);
+        assert_eq!(home.point_top_shortcuts(Some(PointerRegion::TopReveal), x + w / 2.0, y + h / 2.0), (true, true));
+        assert!(home.focus_at_pointer(Some(PointerRegion::TopReveal)));
+        assert!(home.top_shortcuts_expanded());
+        assert!(home.pointer_region(PointerRegion::TopReveal).is_none());
+        assert!(home.pointer_region(PointerRegion::Top(2)).is_some());
+        assert!(!home.take_shortcut_pointer_recheck(0), "do not hit-test invisible segments");
+        home.top_reveal.set(1.0);
+        assert!(home.take_shortcut_pointer_recheck(200), "resample even if the pointer has not moved");
+        assert!(!home.take_shortcut_pointer_recheck(210), "only resample once");
+
+        let gap = pill_left(0) + PILL + PILL_GAP / 2.0;
+        assert_eq!(home.point_top_shortcuts(None, gap, y + h / 2.0), (false, true));
+        assert!(home.top_shortcuts_expanded());
+        assert_eq!(home.point_top_shortcuts(None, gap, y + h + 20.0), (true, false));
+        assert!(!home.top_shortcuts_expanded());
+        assert_eq!(home.zone, Zone::Rows);
+    }
+
+    #[test]
+    fn the_capsule_expands_from_one_shape_without_moving_its_right_edge() {
+        assert_eq!(shortcut_icon_pose(NOTIFICATIONS_BUTTON, 0.0).1, 0.0);
+        assert_eq!(shortcut_icon_pose(INPUTS_BUTTON, 0.0).1, 0.0);
+        assert_eq!(shortcut_icon_pose(CONTROLS_BUTTON, 0.0).1, 1.0);
+        assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 0.0).1, 1.0);
+        let mut prev_width = 0.0;
+        for progress in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let [x, y, w, h] = shortcut_tray_rect(progress);
+            assert!((x + w - PILLS_RIGHT).abs() < 0.001);
+            assert_eq!((y, h), (PILL_TOP, PILL));
+            assert!(w > prev_width);
+            prev_width = w;
+            for at in 0..TOP_ITEMS.len() {
+                let (cx, shown) = shortcut_icon_pose(at, progress);
+                if shown > 0.0 { assert!((x + 12.0..=x + w - 12.0).contains(&cx)); }
+            }
+        }
+        for at in 0..TOP_ITEMS.len() {
+            assert_eq!(shortcut_icon_pose(at, 1.0), (pill_left(at) + PILL / 2.0, 1.0));
+        }
+        let mut home = Home::new();
+        home.engaged = true;
+        home.react(Key::Up);
+        home.react(Key::Left);
+        assert_eq!(home.react(Key::Ok), Some(Action::Top("notifications")));
+    }
+
+    #[test]
+    fn shortcut_capsule_retargets_with_momentum_and_respects_reduce_motion() {
+        let mut home = Home::new();
+        assert_eq!(home.advance_shortcut_reveal(true, 10), 0.0);
+        let open = home.advance_shortcut_reveal(true, 80);
+        let speed = home.top_reveal.speed(80);
+        assert!(open > 0.0 && open < 0.48 && speed > 0.0);
+        assert_eq!(shortcut_icon_pose(NOTIFICATIONS_BUTTON, open).1, 0.0);
+        assert_eq!(home.advance_shortcut_reveal(false, 80), open);
+        assert!((home.top_reveal.speed(80) - speed).abs() < 0.0001);
+        assert!(home.advance_shortcut_reveal(false, 81) > open);
+        assert_eq!(home.advance_shortcut_reveal(false, 800), 0.0);
+        home.advance_shortcut_reveal(true, 810);
+        assert!(home.advance_shortcut_reveal(true, 1_100) >= 0.94);
+        assert_eq!(home.advance_shortcut_reveal(true, 1_600), 1.0);
+        home.reduce_motion = true;
+        assert_eq!(home.advance_shortcut_reveal(false, 1_601), 0.0);
+        assert_eq!(home.advance_shortcut_reveal(true, 1_602), 1.0);
+    }
+
+    #[test]
+    fn home_shortcut_capsule_keeps_the_existing_dpad_and_panel_anchors() {
+        let mut home = Home::new();
+        home.engaged = true;
+        assert_eq!(home.react(Key::Up), None);
+        assert!(home.top_shortcuts_expanded());
+        assert_eq!(home.react(Key::Ok), Some(Action::Top("controls")));
+        home.react(Key::Right);
+        assert_eq!(home.react(Key::Ok), Some(Action::Top("settings")));
+        home.react(Key::Right);
+        assert_eq!(home.react(Key::Ok), Some(Action::Top("inputs")));
+        home.react(Key::Down);
+        assert!(!home.top_shortcuts_expanded());
+
+        home.panel_open = true;
+        assert!(home.top_shortcuts_expanded());
+        assert!(home.pointer_region(PointerRegion::Top(0)).is_some());
+        home.panel_open = false;
+        assert!(!home.top_shortcuts_expanded());
+    }
+
+    #[test]
     fn only_home_buttons_not_tiles_can_arm_press_feedback() {
         let mut home = Home::new();
         home.tiles.push(Tile { gradient: None, app: app("a"), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) });
@@ -5498,7 +5936,7 @@ mod tests {
         let mut dpad = focused_home();
         let mut hover = focused_home();
         assert_eq!(dpad.react(Key::Right), None);
-        assert!(hover.focus_at_pointer(Some(PointerRegion::Top(1))));
+        assert!(hover.focus_at_pointer(Some(PointerRegion::Top(SETTINGS_BUTTON))));
         dpad.update_top_focus(&look, 20);
         hover.update_top_focus(&look, 20);
 
@@ -5509,15 +5947,15 @@ mod tests {
                 assert_eq!(dpad.top_shape(at, f, 1.0).hw, hover.top_shape(at, f, 1.0).hw);
             }
         }
-        let mid = dpad.pill_focus(1, 80);
+        let mid = dpad.pill_focus(SETTINGS_BUTTON, 80);
         assert!(mid > 0.0 && mid < 1.0);
-        assert_eq!(dpad.top_shape(0, dpad.pill_focus(0, 1_000), 1.0).hw, PILL / 2.0);
-        let lifted = dpad.top_shape(1, dpad.pill_focus(1, 1_000), 1.0).hw;
-        assert!((lifted - PILL / 2.0 * PILL_LIFT).abs() < 0.01);
+        assert_eq!(dpad.top_shape(CONTROLS_BUTTON, dpad.pill_focus(CONTROLS_BUTTON, 1_000), 1.0).hw, PILL / 2.0);
+        let lifted = dpad.top_shape(SETTINGS_BUTTON, dpad.pill_focus(SETTINGS_BUTTON, 1_000), 1.0).hw;
+        assert!((lifted - (PILL + crate::liquid::FOCUS_HEIGHT_PX) / 2.0).abs() < 0.01);
         assert_eq!(dpad.react(Key::Ok), Some(Action::Top("settings")));
         dpad.update_top_focus(&look, 1_000);
         assert!(!dpad.top.iter().any(|s| s.busy(1_000)));
-        assert_eq!(dpad.pill_focus(1, 1_020), hover.pill_focus(1, 1_020));
+        assert_eq!(dpad.pill_focus(SETTINGS_BUTTON, 1_020), hover.pill_focus(SETTINGS_BUTTON, 1_020));
     }
 
     #[test]
@@ -5566,6 +6004,32 @@ mod tests {
         home.zone = Zone::Menu;
         assert!(!home.wheel(1, &look, 23));
         assert_eq!(home.shift.to_value(), 0.0);
+    }
+
+    #[test]
+    fn home_surface_transition_stays_bezier_but_scrolling_the_open_grid_uses_the_shared_spring() {
+        let mut home = Home::new();
+        home.tiles = (0..30).map(|id| Tile { gradient: None, app: app(&id.to_string()), bg: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) }).collect();
+        home.bar_count = 6;
+        home.cols = 6;
+        home.engaged = true;
+        home.settle(0);
+        let look = crate::look::Look::defaults();
+        assert!(home.wheel(1, &look, 10));
+        let mut entrance = Anim::still(0.0);
+        entrance.go(GRID_START_SHIFT, look.down_ms, &[look.down_x1, look.down_y1, look.down_x2, look.down_y2], 10);
+        for t in [10, 50, 100, 220, 1_500] {
+            assert_eq!(home.shift.at(t), entrance.at(t));
+        }
+        let start = home.row_offset(1, 1_500);
+        assert!(home.wheel(1, &look, 1_500));
+        let mut spring = Anim::still(GRID_START_SHIFT);
+        spring.scroll_to(GRID_START_SHIFT + GRID_ROW_STEP, look.scroll_ms, 1_500);
+        assert_eq!(home.row_offset(1, 1_500), start);
+        for t in [1_516, 1_640, 1_800, 2_500] {
+            assert!((home.shift.at(t) - spring.at(t)).abs() < 0.001);
+            assert!((home.row_offset(1, t) - start + spring.at(t) - GRID_START_SHIFT).abs() < 0.001);
+        }
     }
 
     #[test]

@@ -9,6 +9,8 @@ pub const SUN: &str = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2.5v2M12 19.5v2M2.5
 pub const CONTRAST: &str = "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 3.5v17M12 7.5h4.5M12 11.5h6.5M12 15.5h5";
 pub const IMAGE: &str = "M3.5 5h17v14h-17zM3.5 15.5l5-5 4 4 3-3 5 5M15.5 9.3a.8.8 0 1 0 0-.1";
 pub const GLOBE: &str = "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM3.5 12h17M12 3.5c-2.6 2.4-3.8 5.2-3.8 8.5s1.2 6.1 3.8 8.5c2.6-2.4 3.8-5.2 3.8-8.5S14.6 5.9 12 3.5z";
+pub const TV_POWER_ON: &str = "tv-power-on";
+pub const TV_INPUT: &str = "tv-input";
 pub const POWER: &str = "M12 3.5v8M7 6.5a7.5 7.5 0 1 0 10 0";
 pub const EYE: &str = "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z";
 pub const GRID: &str = "M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z";
@@ -84,7 +86,7 @@ pub struct Opt {
 
 impl Opt {
     pub fn flips(&self) -> bool {
-        matches!(&self.kind, Kind::List { labels, picks: None, .. } if labels.len() == 2)
+        self.id != TV_POWER_ON && matches!(&self.kind, Kind::List { labels, picks: None, .. } if labels.len() == 2)
     }
 
     pub fn opens_a_page(&self) -> bool {
@@ -338,6 +340,14 @@ pub fn options(config: &Value, facts: &Facts) -> Vec<Opt> {
         },
     };
     r.action("tv-scripts", Group::System, "TV scripts", "The scripts Lumen runs on the TV as root: the Home button watcher, Home and Power, and Privacy. They ship inside Lumen; this copies this build's into place and restarts them. Needs the Homebrew Channel with root.".into(), scripts.into());
+    let input = match facts.tv {
+        _ if facts.busy == TV_INPUT => "Working",
+        None if facts.tv_failed => "Not on a TV",
+        None => "Checking",
+        Some(tv) if !tv.scripts_ready() => "Needs TV scripts",
+        Some(tv) => match tv.tv_input { Some(true) => "On", Some(false) => "Off", None => "Not available" },
+    };
+    r.action(TV_INPUT, Group::System, "Show as TV input", "On adds Lumen to LG's Inputs. Off removes only Lumen from that list. This does not change the power-on setting.".into(), input.into());
     r.action("lg-home", Group::System, "LG Home", "Opens LG's own home screen. The Home button opens Lumen again once you leave it.".into(), "Open".into());
     r.switch("show-all-apps", Group::System, "Show system apps", "Offer the TV's own apps (Live TV, LG Channels, AirPlay, Screen Share, Game Optimizer, TV Settings) in Settings > Apps, so you can add them to the home screen.", "showAllApps", false);
     r.action("restore-backup", Group::System, "Restore settings from the TV", "Lumen keeps its settings on the TV (/var/lib/homehook/lumen-config.json), shared with the web Lumen. This reads that copy again, replacing the settings here.".into(), "Restore".into());
@@ -366,7 +376,22 @@ fn tv_rows(r: &mut Rows, facts: &Facts) {
     let power_why = tv.map_or("", TvState::power_on_why);
     let power_lumen = tv.is_some_and(|t| LUMEN_IDS.contains(&t.power_on.as_str()));
     let pending = tv.is_some_and(TvState::power_on_pending);
-    r.action("tv-power-on", Group::Tv, "When the TV turns on", format!("{pre}{}", if !power_why.is_empty() && !power_lumen { power_why } else { "Lumen: the power button and a start after a power cut open Lumen first, before Live TV is drawn. Casting, Wake-on-LAN and HDMI-CEC still go where they ask. Takes effect after the TV restarts." }), shown("tv-power-on", format!("{}{}", if power_lumen { "Lumen" } else if !power_why.is_empty() { "Not available" } else { "Last input" }, if pending { " (after a restart)" } else { "" })));
+    let foreign = tv.is_some_and(|t| t.power_on == "foreign");
+    let description = if foreign { power_why } else {
+        "Last Input lets LG restore its last source. Manage Lumen in the input list separately in System → Show as TV input. Lumen opens first for supported power-on reasons; changes to that override take effect after a restart."
+    };
+    let selected = if power_lumen { "Lumen" } else { "Last Input" };
+    let (labels, values) = if foreign { (Vec::new(), Vec::new()) } else {
+        (words(&["Last Input", "Lumen"]), vec![json!("last-input"), json!("lumen")])
+    };
+    r.out.push(Opt {
+        id: TV_POWER_ON,
+        group: Group::Tv,
+        label: "When the TV turns on".into(),
+        description: format!("{pre}{description}"),
+        value: shown(TV_POWER_ON, if foreign { "Not available".into() } else { format!("{selected}{}", if pending { " (after a restart)" } else { "" }) }),
+        kind: Kind::List { labels, values, at: usize::from(power_lumen), picks: None },
+    });
     let web = tv.map_or("", |t| t.web.as_str());
     if web == "installed" || web == "pending" {
         r.action("retire-web", Group::Tv, "Old Lumen", format!("{pre}The web Lumen, its Guide and its Quick Settings are still on the TV. Remove moves Home and power-on to this Lumen first, then uninstalls them. If the TV still opens the old one at power-on, they go at the next restart."), shown("retire-web", (if web == "pending" { "Goes at the next restart" } else { "Remove" }).into()));
@@ -614,6 +639,34 @@ mod tests {
         assert!(find(&all, "night-dim").opens_a_page());
         assert!(find(&all, "immich-url").opens_a_page());
         assert!(!find(&all, "tv-scripts").opens_a_page());
+    }
+
+    #[test]
+    fn last_input_can_be_explicitly_selected_even_when_already_active() {
+        let immich = Immich::default();
+        let tv = TvState { scripts: "ok".into(), power_on: "off".into(), power_on_support: "ok".into(), power_on_loaded: "off".into(), ..Default::default() };
+        let all = options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) });
+        let setting = find(&all, TV_POWER_ON);
+        assert!(setting.opens_a_page());
+        assert!(!setting.flips());
+        assert_eq!(setting.value, "Last Input");
+        let Kind::List { values, at, .. } = &setting.kind else { panic!() };
+        assert_eq!(*at, 0);
+        assert_eq!(values, &vec![json!("last-input"), json!("lumen")]);
+    }
+
+    #[test]
+    fn the_tv_input_toggle_sits_below_scripts_and_reads_actual_registration() {
+        let immich = Immich::default();
+        for (registered, label) in [(Some(true), "On"), (Some(false), "Off"), (None, "Not available")] {
+            let tv = TvState { scripts: "ok".into(), tv_input: registered, ..Default::default() };
+            let all = options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) });
+            let system: Vec<_> = all.iter().filter(|o| o.group == Group::System).collect();
+            let scripts = system.iter().position(|o| o.id == "tv-scripts").unwrap();
+            let toggle = system[scripts + 1];
+            assert_eq!((toggle.id, toggle.value.as_str()), (TV_INPUT, label));
+            assert!(!toggle.opens_a_page());
+        }
     }
 
     #[test]

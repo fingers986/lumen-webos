@@ -581,7 +581,8 @@ impl Saver {
             let alpha = alpha * if normally_visible { 1.0 } else { press };
             let focus = self.arrow_lift.at(key, now);
             let strength = 0.42 + 0.23 * focus.clamp(0.0, 1.0);
-            let scale = PressShape::option_scale(focus) * PressShape::Circle.axes(press * d.look.row_press_depth).0;
+            let size = 2.0 * ARROW_RADIUS;
+            let scale = PressShape::Circle.focus_axes(size, size, focus).0 * PressShape::Circle.axes(press * d.look.row_press_depth).0;
             let radius = ARROW_RADIUS * scale;
             let glyph_size = 30.0 * scale;
             Self::rect(d, (cx - radius, ARROW_Y - radius, radius * 2.0, radius * 2.0), radius, [0.0; 3], alpha * strength);

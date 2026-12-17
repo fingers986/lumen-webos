@@ -13,7 +13,8 @@
 #                                       in front, so Home opens Lumen again after that.
 #   sh home-setup.sh power-on on        the power button, the TV's own button and a cold start open Lumen (a copy of bootd's file).
 #                                       Starts working after one full restart (`reboot`).
-#   sh home-setup.sh power-on off       the TV opens its last input again from the next restart.
+#   sh home-setup.sh power-on off       restores LG startup without changing the registered sources.
+#   sh home-setup.sh tv-input on|off    adds or removes Lumen from LG Inputs without changing power-on.
 #   sh home-setup.sh saver-mount on     LG's screensaver app becomes Lumen Screensaver: a copy of the native side app under LG's screensaver
 #                                       id, with Lumen's settings, pictures and fonts, is bind-mounted over LG's folder (docs/plans/side-apps.md
 #                                       section 4, docs/plans/native-saver.md). Redone at each boot by the guard, which also stages the copy
@@ -150,6 +151,13 @@ do_state () {
   elif ! command -v node >/dev/null 2>&1; then echo poweron_support=no-node
   else echo poweron_support=ok; fi
   echo "poweron_loaded=$(cat "$LOADED" 2>/dev/null || echo unknown)"
+  if command -v node >/dev/null 2>&1; then
+    case "$(lumen_input_status)" in
+      listed) echo tv_input=on ;;
+      absent) echo tv_input=off ;;
+      *) echo tv_input=unknown ;;
+    esac
+  else echo tv_input=unknown; fi
   # saver: on (mounted and the app manager has it), off, or broken (asked for but not in place)
   if saver_mounted && [ "$(sam_type "$LGSAVER")" = native ]; then echo saver=on
   elif [ -f "$SAVER_FLAG" ]; then echo saver=broken
@@ -403,6 +411,69 @@ power_off () {
   else rm -f "$OVR_SUM" "$STOCK_SUM"; say "power-on off: nothing in place"; fi
 }
 
+# An accepted addDevice reply alone does not prove LG registered the source.
+# Read the inventory through EIM, not the persisted last-input files.
+lumen_input_status () {
+  reply=$("$LUNA" -n 1 luna://com.webos.service.eim/getAllInputStatus '{}') || return 1
+  printf '%s' "$reply" | node -e '
+      try {
+        var result = JSON.parse(require("fs").readFileSync(0, "utf8"));
+        if (result.returnValue === false || !Array.isArray(result.devices)) process.exit(1);
+        var appId = process.argv[1];
+        console.log(result.devices.some(function (item) { return item && item.appId === appId; }) ? "listed" : "absent");
+      } catch (_) { process.exit(1); }
+    ' "$NATIVE"
+}
+
+configure_tv_input () {
+  mode=$1
+  case "$mode" in on|off) ;; *) echo "usage: tv-input on | off"; return 2 ;; esac
+  if ! command -v node >/dev/null 2>&1; then
+    say "Could not read Lumen's TV input status: Node is required."
+    return 1
+  fi
+  present=$(lumen_input_status) || {
+    say "Could not read the TV input list. No source was changed."
+    return 1
+  }
+  case "$mode:$present" in
+    on:listed) say "Lumen is already in Inputs."; return 0 ;;
+    off:absent) say "Lumen is not in Inputs."; return 0 ;;
+    on:absent)
+      if ! node -e '
+        try {
+          var manifest = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+          if (manifest.supportGIP !== true || manifest.id !== process.argv[2]) process.exit(1);
+        } catch (_) { process.exit(1); }
+      ' "$APPS/$NATIVE/appinfo.json" "$NATIVE"; then
+        say "Could not register Lumen: install a Native package with TV input support."
+        return 1
+      fi
+      action=addDevice expected=listed success="Lumen was added to Inputs."
+      payload=$(printf '{"appId":"%s","pigImage":"","mvpdIcon":"","label":"Home","description":"Lumen Home"}' "$NATIVE")
+      ;;
+    off:listed)
+      action=deleteDevice expected=absent success="Lumen was removed from Inputs."
+      payload=$(printf '{"appId":"%s"}' "$NATIVE")
+      ;;
+    *) say "Could not read the TV input list. No source was changed."; return 1 ;;
+  esac
+  if ! reply=$("$LUNA" -n 1 "luna://com.webos.service.eim/$action" "$payload") ||
+     ! printf '%s' "$reply" | node -e '
+       try {
+         if (JSON.parse(require("fs").readFileSync(0, "utf8")).returnValue !== true) process.exit(1);
+       } catch (_) { process.exit(1); }
+     '; then
+    say "The TV refused to change Lumen's input registration."
+    return 1
+  fi
+  if [ "$(lumen_input_status)" != "$expected" ]; then
+    say "Could not verify the change in the TV input list."
+    return 1
+  fi
+  say "$success"
+}
+
 do_guard () {
   # once per boot (/tmp is empty after a restart): note what bootd read, so Settings can say when a restart is still needed
   if [ ! -f "$LOADED" ]; then if ours; then override_app > "$LOADED"; else echo off > "$LOADED"; fi; fi
@@ -518,6 +589,7 @@ case "$1" in
   state) do_state ;;
   native-home) case "$2" in on) native_on "$3" ;; off) native_off ;; *) echo "usage: native-home on [app-id] | off"; exit 2 ;; esac ;;
   power-on) case "$2" in on) power_on "$3" ;; off) power_off ;; *) echo "usage: power-on on [app-id] | off"; exit 2 ;; esac ;;
+  tv-input) configure_tv_input "$2" ;;
   saver-mount) case "$2" in on) saver_on ;; off) saver_off ;; *) echo "usage: saver-mount on | off"; exit 2 ;; esac ;;
   retire-web) retire_web ;;
   retire-side) retire_side ;;

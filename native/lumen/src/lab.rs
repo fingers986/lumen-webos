@@ -403,10 +403,10 @@ impl Lab {
             let target = PointerTarget::Button(i);
             let depth = self.feedback.sample_for(target, now) * d.look.row_press_depth;
             let (px, py) = PressShape::Bar.axes(depth);
-            let focus_scale = PressShape::option_scale(self.lift.at(target, now));
-            let scale = focus_scale * PressShape::text_scale(px, py);
+            let (fx, fy) = PressShape::Bar.focus_axes(w, BUTTON_H, self.lift.at(target, now));
+            let scale = PressShape::text_scale(fx * px, fy * py);
             let (cx, cy) = (x + w / 2.0, BUTTONS_Y + BUTTON_H / 2.0);
-            let (w, h) = (w * focus_scale * px, BUTTON_H * focus_scale * py);
+            let (w, h) = (w * fx * px, BUTTON_H * fy * py);
             d.fill(cx - w / 2.0, cy - h / 2.0, w, h, h / 2.0, if focused { [0.95, 0.95, 0.96, 1.0] } else { [1.0, 1.0, 1.0, 0.14] });
             if let Some(text) = d.text(BUTTONS[i], if focused { &BUTTON_ON } else { &BUTTON }) {
                 text.draw_scaled(d, cx - text.advance * scale / 2.0, cy + (35.0 - BUTTON_H / 2.0) * scale, scale, 1.0);
@@ -430,7 +430,6 @@ impl Lab {
             let target = PointerTarget::Control(index);
             let depth = self.feedback.sample_for(target, now) * d.look.row_press_depth;
             let lift = self.lift.at(target, now);
-            let scale = PressShape::option_scale(lift);
             match *control {
                 Control::Slider { name, label, min, max, step } => {
                     if let Some(text) = d.text_fit(label, &NAME, NAME_W) {
@@ -454,10 +453,11 @@ impl Lab {
                     }
                     let on = self.switch_on(toggle, liquid);
                     let (px, py) = PressShape::Bar.axes(depth);
-                    let (w, h) = (60.0 * scale * px, 32.0 * scale * py);
+                    let (fx, fy) = PressShape::Bar.focus_axes(60.0, 32.0, lift);
+                    let (w, h) = (60.0 * fx * px, 32.0 * fy * py);
                     let x = track + (60.0 - w) / 2.0;
                     d.fill(x, middle - h / 2.0, w, h, h / 2.0, if on { [0.20, 0.62, 0.36, 1.0] } else { [1.0, 1.0, 1.0, 0.22] });
-                    let inset = 3.0 * scale;
+                    let inset = 3.0;
                     let knob = h - 2.0 * inset;
                     let kx = if on { x + w - inset - knob } else { x + inset };
                     d.fill(kx, middle - knob / 2.0, knob, knob, knob / 2.0, [0.96, 0.96, 0.97, 1.0]);

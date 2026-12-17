@@ -25,7 +25,7 @@ const BOOT_HOOK: &str = "/var/lib/webosbrew/init.d/60-homehook";
 const DEV_APPS: &str = "/media/developer/apps/usr/palm/applications";
 const WEB_APPS: [&str; 3] = ["com.samrenfrew.lumen", "com.samrenfrew.lumen.guide", "com.samrenfrew.lumen.quick"];
 pub const SIDE_APPS: [&str; 1] = ["com.samrenfrew.lumen.native.overlay"];
-const HOME_ACTIONS: [(&str, &str); 15] = [
+const HOME_ACTIONS: [(&str, &str); 17] = [
     ("overlayGuideOn", "overlay guide on"),
     ("overlayGuideOff", "overlay guide off"),
     ("overlayQuickOn", "overlay quick on"),
@@ -39,6 +39,8 @@ const HOME_ACTIONS: [(&str, &str); 15] = [
     ("nativeOff", "native-home off"),
     ("powerOnOn", "power-on on com.samrenfrew.lumen.native"),
     ("powerOnOff", "power-on off"),
+    ("tvInputOn", "tv-input on"),
+    ("tvInputOff", "tv-input off"),
     ("lgHome", "lg-home"),
     ("retireWeb", "retire-web"),
 ];
@@ -98,6 +100,24 @@ fn db8_page_ok(page: &str) -> bool {
 fn local_time_ok(stamp: &str) -> bool {
     let parts: Vec<&str> = stamp.split(',').collect();
     parts.len() == 6 && parts.iter().enumerate().all(|(i, p)| p.len() == if i == 0 { 4 } else { 2 } && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn notification_count_query() -> Value {
+    // Only unread-state metadata from the same DB8 kind used by the stock LG
+    // Notification Center. Never request a subject, body, or account record.
+    json!({"query": {"from": "com.webos.notificationhistory:1", "select": ["read"],
+        "where": [{"prop": "read", "op": "=", "val": false}], "limit": 1}, "count": true})
+}
+
+fn notification_count_read(out: &str) -> Option<u64> {
+    let result = bus::answered(out).ok()?;
+    (result["returnValue"].as_bool() == Some(true)).then_some(())?;
+    result["count"].as_u64()
+}
+
+pub fn notification_count(then: impl FnOnce(Option<u64>) + Send + 'static) {
+    let command = luna("luna://com.webos.db/find", notification_count_query());
+    run(Some(command), 2500, |reply| then(reply.ok().as_deref().and_then(notification_count_read)));
 }
 
 fn channel_list_command() -> String {
@@ -873,6 +893,24 @@ pub fn append_log(text: &str) {
 }
 
 #[cfg(test)]
+mod notification_count_tests {
+    use super::*;
+
+    #[test]
+    fn uses_real_unread_totals_never_message_contents_or_guessed_zeroes() {
+        let query = notification_count_query();
+        assert_eq!(query["query"]["from"], "com.webos.notificationhistory:1");
+        assert_eq!(query["query"]["select"], json!(["read"]));
+        assert_eq!(query["query"]["where"][0]["val"], false);
+        assert_eq!(query["count"], true);
+        assert_eq!(notification_count_read(r#"{"returnValue":true,"count":17,"results":[{"read":false}]}"#), Some(17));
+        assert_eq!(notification_count_read(r#"{"returnValue":true,"count":0,"results":[]}"#), Some(0));
+        assert_eq!(notification_count_read(r#"{"returnValue":true,"results":[]}"#), None);
+        assert_eq!(notification_count_read(r#"{"returnValue":false,"count":0}"#), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1123,6 +1161,9 @@ mod tests {
     #[test]
     fn only_known_home_and_privacy_changes_reach_the_scripts() {
         assert_eq!(privacy_command("hostsOn").as_deref(), Some("sh /var/lib/homehook/privacy.sh hosts on 2>&1; true"));
+        assert_eq!(home_setup_command("powerOnOff").as_deref(), Some("sh /var/lib/homehook/home-setup.sh power-on off 2>&1; true"));
+        assert_eq!(home_setup_command("tvInputOn").as_deref(), Some("sh /var/lib/homehook/home-setup.sh tv-input on 2>&1; true"));
+        assert_eq!(home_setup_command("tvInputOff").as_deref(), Some("sh /var/lib/homehook/home-setup.sh tv-input off 2>&1; true"));
         assert_eq!(home_setup_command("nativeOff").as_deref(), Some("sh /var/lib/homehook/home-setup.sh native-home off 2>&1; true"));
         assert_eq!(privacy_command("hosts on; reboot"), None);
         assert_eq!(home_setup_command("nativeOn").as_deref(), Some("sh /var/lib/homehook/home-setup.sh native-home on com.samrenfrew.lumen.native 2>&1; true"));

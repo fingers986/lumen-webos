@@ -1,9 +1,9 @@
 use crate::anim::{Anim, Spring, EASE};
-use crate::liquid::{focus_row, Bead, PressShape, OPTION_LIFT};
+use crate::liquid::{focus_row, Bead, PressShape, FOCUS_HEIGHT_PX};
 use crate::look::Look;
 use crate::draw::{decoded, Draw, Glass, GlassScene, Shape, Style};
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
-use crate::home::{pill_left, Key};
+use crate::home::{pill_left, Key, CONTROLS_BUTTON, INPUTS_BUTTON};
 use crate::inputs::{self, Input};
 use crate::root::{self, PictureChoices, PictureSignal, SoundOutputChoices, PICTURE_MODES};
 use crate::text::Shadow;
@@ -73,10 +73,8 @@ const CONTROL_READ_WAIT_MS: u32 = 450;
 const SOUND_OUTPUT_CHECK_MS: u32 = 2_000;
 const OPT_H: f32 = 72.0;
 const OPT_GAP: f32 = 12.0;
-const FOCUS_LIFT: f32 = 1.1;
+const BACKLIGHT_TEXTURE_SCALE: f32 = 1.1;
 const BUTTON: f32 = 58.0;
-const CONTROLS_BUTTON: usize = 0;
-const INPUTS_BUTTON: usize = 2;
 const DOUBLE_DOWN_MS: u32 = 1000;
 const BACKLIGHT_STEP: i32 = 5;
 const BACKLIGHT_DELAY_MS: u64 = 300;
@@ -320,15 +318,13 @@ struct Menu {
 }
 
 impl Menu {
-    fn lift_and_focus(&self, index: usize, now: u32) -> (f32, f32) {
+    fn focus(&self, index: usize, now: u32) -> f32 {
         let f = self.beads[index].lift.at(now);
-        if index != self.chosen {
-            return (1.0 + (OPTION_LIFT - 1.0) * f, f);
+        if index == self.chosen {
+            self.return_focus.as_ref().map_or(f, |focus| focus.at(now))
+        } else {
+            f
         }
-        let tile = self.tile_ink.at(now).clamp(0.0, 1.0);
-        let focus = self.return_focus.as_ref().map_or(f, |focus| focus.at(now));
-        let lift = OPTION_LIFT + (FOCUS_LIFT - OPTION_LIFT) * tile;
-        (1.0 + (lift - 1.0) * focus, focus)
     }
 }
 
@@ -483,6 +479,11 @@ impl Drop for ControlCenter {
         }
         send_waiting_backlight(None);
     }
+}
+
+// Fade only the plate; labels, icons and pointer hit-testing are independent.
+fn option_plate_opacity(chosen: bool, focus: f32) -> f32 {
+    if chosen { 1.0 } else { 0.5 + 0.5 * focus.clamp(0.0, 1.0) }
 }
 
 impl ControlCenter {
@@ -1178,7 +1179,7 @@ impl ControlCenter {
             // A TV may expose more modes than the old fixed list. Keep all
             // offered rows (and their hit areas) inside the panel.
             let available = DESIGN_H - self.corner.1 - 28.0;
-            (available / (n as f32 * (OPT_H + OPT_GAP) * FOCUS_LIFT)).min(1.0)
+            ((available - FOCUS_HEIGHT_PX).max(0.0) / (n as f32 * (OPT_H + OPT_GAP))).min(1.0)
         } else { 1.0 };
         let chosen = list.iter().position(|o| o.0 == chosen_value).unwrap_or(0);
         let (x, y, w, h) = cell_box(self.grid, cell);
@@ -1576,10 +1577,10 @@ impl ControlCenter {
                 let enabled = Self::cell_enabled(cell, &values);
                 let f = if enabled { bead.lift.at(now) } else { 0.0 };
                 let p = if enabled { bead.press.at(now).max(self.physical_depth((0, at), now)) } else { 0.0 };
-                let lift = 1.0 + (FOCUS_LIFT - 1.0) * f;
                 let shape = PressShape::for_button(w, h);
+                let (fx, fy) = shape.focus_axes(w, h, f);
                 let (px, py) = shape.axes(p);
-                let (mut sx, mut sy, mut alpha) = (lift * px, lift * py, shown);
+                let (mut sx, mut sy, mut alpha) = (fx * px, fy * py, shown);
                 if let Some(menu) = &self.menu {
                     let rc = menu.recede[at].at(now);
                     sx *= 1.0 - 0.18 * rc;
@@ -1637,10 +1638,11 @@ impl ControlCenter {
             .map(|(j, &(cx, cy, hw, hh, a))| {
                 let bead = &menu.beads[j];
                 let p = bead.press.at(now).max(self.physical_depth((1, j), now));
-                let (lift, f) = menu.lift_and_focus(j, now);
+                let f = menu.focus(j, now);
+                let (fx, fy) = PressShape::Bar.focus_axes(2.0 * hw, 2.0 * hh, f);
                 let (x, y) = place.at(left + cx, top + cy);
                 let (sx, sy) = PressShape::Bar.axes(p);
-                Shape { cx: x, cy: y, hw: hw * lift * sx * place.sx, hh: hh * lift * sy * place.sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }
+                Shape { cx: x, cy: y, hw: hw * fx * sx * place.sx, hh: hh * fy * sy * place.sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }
             })
             .collect();
         let mut order: Vec<usize> = (0..shapes.len()).filter(|&j| j != menu.chosen).collect();
@@ -1653,7 +1655,8 @@ impl ControlCenter {
                 if s.alpha > 0.05 {
                     self.pointer_bounds.add([s.cx - s.hw, s.cy - s.hh, 2.0 * s.hw, 2.0 * s.hh]);
                 }
-                let glass = Self::cell_glass(s.cx, s.cy, 2.0 * s.hw, 2.0 * s.hh, f, s.alpha);
+                let plate = option_plate_opacity(list[j].0 == chosen_value, f);
+                let glass = Self::cell_glass(s.cx, s.cy, 2.0 * s.hw, 2.0 * s.hh, f, s.alpha * plate);
                 let (depth, bend) = (d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
                 if let Some(scene) = submenu_scene {
                     d.glass_bent_over(&glass, depth, bend, scene);
@@ -1724,15 +1727,15 @@ impl ControlCenter {
             let (rx, ry, rk) = self.row_place(i, left, top, INPUTS_W, step, now);
             let (cx, cy) = (left + INPUTS_W / 2.0, top + i as f32 * step + OPT_H / 2.0);
             let (cx, cy) = place.at(rx + (cx - rx) * rk, ry + (cy - (top + i as f32 * step)) * rk);
-            let lift = 1.0 + (OPTION_LIFT - 1.0) * f;
+            let (fx, fy) = PressShape::Bar.focus_axes(INPUTS_W, OPT_H, f);
             let (px, py) = PressShape::Bar.axes(p);
-            let (sx, sy) = (lift * px, lift * py);
+            let (sx, sy) = (fx * px, fy * py);
             let (w, h) = (INPUTS_W * sx * rk * place.sx, OPT_H * sy * rk * place.sy);
             let k = rk * place.ink() * (sx * sy).sqrt();
             if seen > 0.05 {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 self.pointer_bounds.add(rect);
-                let (hit_w, hit_h) = (INPUTS_W * lift * rk * place.sx, OPT_H * lift * rk * place.sy);
+                let (hit_w, hit_h) = (INPUTS_W * fx * rk * place.sx, OPT_H * fy * rk * place.sy);
                 self.pointer_hits.add(PointerTarget::Input(i), [cx - hit_w / 2.0, cy - hit_h / 2.0, hit_w, hit_h], None);
             }
             Self::glass(d, cx, cy, w, h, f.clamp(0.0, 1.0), seen);
@@ -1838,8 +1841,8 @@ fn backlight_fill(d: &mut Draw, w: f32, h: f32, percent: i32) -> Tex {
     if let Some(picture) = d.pictures.find(&key) {
         return picture;
     }
-    let (pw, ph) = ((w * FOCUS_LIFT).round() as usize, (h * FOCUS_LIFT).round() as usize);
-    let rgba = backlight_fill_pixels(pw, ph, percent.clamp(0, 100) as f32 / 100.0, FOCUS_LIFT);
+    let (pw, ph) = ((w * BACKLIGHT_TEXTURE_SCALE).round() as usize, (h * BACKLIGHT_TEXTURE_SCALE).round() as usize);
+    let rgba = backlight_fill_pixels(pw, ph, percent.clamp(0, 100) as f32 / 100.0, BACKLIGHT_TEXTURE_SCALE);
     let picture = d.gfx.upload_rgba(&rgba, pw as i32, ph as i32);
     d.keep(&key, picture);
     picture
@@ -1883,6 +1886,14 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submenu_plate_is_half_strength_only_when_neither_chosen_nor_focused() {
+        assert_eq!(option_plate_opacity(false, 0.0), 0.5);
+        assert_eq!(option_plate_opacity(true, 0.0), 1.0);
+        assert_eq!(option_plate_opacity(false, 1.0), 1.0);
+        assert_eq!(option_plate_opacity(false, 0.5), 0.75);
+    }
 
     #[test]
     fn control_tiles_shorten_labels_without_renaming_menu_choices() {
@@ -2320,8 +2331,12 @@ mod tests {
                 p.react(finish, 2500);
                 let menu = p.menu.as_ref().unwrap();
                 let end = menu.ends_at.unwrap();
-                let (lift, focus) = menu.lift_and_focus(menu.chosen, end);
-                assert!((lift - FOCUS_LIFT).abs() < 0.001);
+                let focus = menu.focus(menu.chosen, end);
+                let (_, _, w, h) = cell_box(grid, Cell::Picture);
+                let (sx, sy) = PressShape::Bar.focus_axes(w, h, focus);
+                let (main_sx, main_sy) = PressShape::for_button(w, h).focus_axes(w, h, 1.0);
+                assert!((sx - main_sx).abs() < 0.001);
+                assert!((sy - main_sy).abs() < 0.001);
                 assert!((focus - 1.0).abs() < 0.001);
                 p.settle(end);
                 let focused = cell_index(p.grid, Cell::Picture);

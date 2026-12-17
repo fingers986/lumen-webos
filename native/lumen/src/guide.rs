@@ -462,7 +462,7 @@ impl Guide {
 
     fn set_at(&mut self, at: usize, count: usize, look: &Look, now: u32) {
         self.focus_at(at.min(count.saturating_sub(1)), look, now);
-        self.scroll.go(self.top_row(count) as f32, look.scroll_ms, &EASE_SCROLL, now);
+        self.scroll.scroll_to(self.top_row(count) as f32, if self.reduce_motion { 1.0 } else { look.scroll_ms }, now);
     }
 
     pub(crate) fn wheel(&mut self, rows: i32, count: usize, look: &Look, now: u32) -> Option<usize> {
@@ -473,7 +473,7 @@ impl Guide {
             return None;
         }
         self.moved = true;
-        self.scroll.go(next as f32, look.scroll_ms, &EASE_SCROLL, now);
+        self.scroll.scroll_to(next as f32, if self.reduce_motion { 1.0 } else { look.scroll_ms }, now);
         Some((next + in_view / 2).min(count.saturating_sub(1)))
     }
 
@@ -862,16 +862,16 @@ impl Guide {
         let focused = i == self.at && !self.on_rail;
         let lift = if focused { self.lift_of(i, now) } else if i == self.dropped { self.dropping.at(now) } else { 0.0 };
         let p = self.button_press.sample_for(PressTarget::Channel(channel_key(&c.id)), now) * d.look.row_press_depth;
-        let focus_scale = PressShape::option_scale(lift);
+        let (fx, fy) = PressShape::Bar.focus_axes(w, ROW_H, lift);
         let (px, py) = PressShape::Bar.axes(p);
-        let (sx, sy) = (focus_scale * px, focus_scale * py);
+        let (sx, sy) = (fx * px, fy * py);
         let s = PressShape::text_scale(sx, sy);
-        let (ox, oy) = (if over { x } else { x + w / 2.0 }, y + ROW_H / 2.0);
+        let (ox, oy) = (x + w / 2.0, y + ROW_H / 2.0);
         let at_x = |px: f32| ox + (px - ox) * s;
         let at_y = |py: f32| oy + (py - oy) * s;
         let plate = if over && i == self.at && self.on_rail { ROW_ON } else { ROW };
         let bounds = [ox + (x - ox) * sx, oy + (y - oy) * sy, w * sx, ROW_H * sy];
-        let hit = [ox + (x - ox) * focus_scale, oy + (y - oy) * focus_scale, w * focus_scale, ROW_H * focus_scale];
+        let hit = PressShape::Bar.focus_rect(ox, oy, w, ROW_H, lift);
         d.plate(&plate, bounds[0], bounds[1], bounds[2], bounds[3], 1.0);
         if focused {
             d.plate(&ROW_FOCUS, bounds[0], bounds[1], bounds[2], bounds[3], 1.0);
@@ -1101,9 +1101,10 @@ impl Guide {
                 let alpha = if lit { 1.0 } else if p.end <= t { 0.55 } else { 1.0 };
                 let target = PressTarget::Programme(channel_key(&c.id), p.start, p.end);
                 let depth = self.button_press.sample_for(target, now) * d.look.row_press_depth;
-                let (px, py) = PressShape::for_button(width, FG_ROW_H).axes(depth);
-                let lift = PressShape::option_scale(self.programme_lift.at(target, now));
-                let (sx, sy) = (lift * px, lift * py);
+                let shape = PressShape::for_button(width, FG_ROW_H);
+                let (px, py) = shape.axes(depth);
+                let (fx, fy) = shape.focus_axes(width, FG_ROW_H, self.programme_lift.at(target, now));
+                let (sx, sy) = (fx * px, fy * py);
                 let press = PressShape::text_scale(sx, sy);
                 let dx = FG_LINE + centered_press(left, width, sx);
                 let dy = centered_press(y, FG_ROW_H, sy);
@@ -1189,9 +1190,10 @@ impl Guide {
             let w = if self.on_rail { open_w } else if interactive { RAIL_ITEM } else { RAIL_ITEM + (open_w - RAIL_ITEM) * open };
             let hit_w = if self.on_rail || open > 0.0 { open_w } else { RAIL_ITEM };
             let depth = self.button_press.sample_for(target, now) * d.look.row_press_depth;
-            let (px, py) = PressShape::for_button(w, RAIL_ITEM).axes(depth);
-            let lift = PressShape::option_scale(self.rail_lift.at(*view, now));
-            let (sx, sy) = (lift * px, lift * py);
+            let shape = PressShape::for_button(w, RAIL_ITEM);
+            let (px, py) = shape.axes(depth);
+            let (fx, fy) = shape.focus_axes(w, RAIL_ITEM, self.rail_lift.at(*view, now));
+            let (sx, sy) = (fx * px, fy * py);
             let s = PressShape::text_scale(sx, sy);
             let l = centered_press(16.0, w, sx);
             let top = centered_press(y, RAIL_ITEM, sy);

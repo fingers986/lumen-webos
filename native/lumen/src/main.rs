@@ -341,6 +341,8 @@ pub struct App {
     hold_context: Option<(bool, String)>,
     pointer_press: Option<PointerPress>,
     pending_home_button: Option<(home::HomePointerTarget, u32, KeySource)>,
+    notification_probe_at: Option<u32>,
+    notification_probe_active: bool,
     pending_panel_button: Option<(control_center::HandoffTarget, u32)>,
     pending_lab_open: Option<u32>,
     pointer_entry_pending: bool,
@@ -827,6 +829,7 @@ impl App {
                 }
             }
             Action::Top("settings") => self.open_settings(),
+            Action::Top("notifications") => self.open_lg_notifications(),
             Action::Top(which) => {
                 note!("top: {}", which);
                 self.home.toast(&format!("{} is not built yet", home::TOP_ITEMS.iter().find(|t| t.0 == which).map_or(which, |t| t.1)), false, ticks());
@@ -865,6 +868,40 @@ impl App {
         }
     }
 
+    fn open_lg_notifications(&mut self) {
+        const LG_NOTIFICATIONS: &str = "com.webos.app.notificationcenter";
+        bus::call(LAUNCH, json!({"id": LG_NOTIFICATIONS}), 5000, |reply| {
+            if !reply.is_ok_and(|response| response["returnValue"].as_bool() == Some(true)) {
+                post(|app| {
+                    app.home.toast("Could not open LG Notifications", true, ticks());
+                    app.redraw = true;
+                });
+            }
+        });
+    }
+
+    fn notification_probe_wait_ms(&mut self, now: u32) -> Option<u32> {
+        const REFRESH_MS: u32 = 5_000;
+        if !cfg!(feature = "webos") || self.hidden || self.on_its_own() || self.screen.is_some()
+            || self.guide.is_some() || self.lab.is_some() || self.saver.is_some()
+            || self.saver_at.is_some() || !self.home.top_shortcuts_expanded() {
+            self.notification_probe_at = None;
+            self.redraw |= self.home.set_notification_count(None);
+            return None;
+        }
+        if self.notification_probe_active { return None; }
+        if let Some(wait) = self.notification_probe_at.and_then(|at| hold_time_left(at, now, REFRESH_MS)) {
+            return Some(wait);
+        }
+        self.notification_probe_at = Some(now);
+        self.notification_probe_active = true;
+        root::notification_count(|result| post(move |app| {
+            app.notification_probe_active = false;
+            app.redraw |= app.home.set_notification_count(result);
+        }));
+        Some(REFRESH_MS)
+    }
+
     fn open_panel(&mut self, kind: control_center::Kind) {
         let clock = match self.settings.clock_format {
             ClockFormat::Twelve => "12h",
@@ -872,7 +909,7 @@ impl App {
             ClockFormat::FollowTv => "auto",
         };
         let now = ticks();
-        let pill = if kind == control_center::Kind::Controls { 0 } else { 2 };
+        let pill = if kind == control_center::Kind::Controls { home::CONTROLS_BUTTON } else { home::INPUTS_BUTTON };
         let origin_x = home::pill_left(pill) + home::PILL / 2.0;
         let mut panel = control_center::ControlCenter::new(kind, clock, &self.draw.look, 0.0, origin_x, now);
         panel.set_reduce_button_motion(self.settings.reduce_motion);
@@ -895,6 +932,7 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        self.home.release_shortcut_hover(&self.draw, ticks());
         let config = if self.saved.get("config").is_some_and(Value::is_object) { self.saved["config"].clone() } else { self.saved.clone() };
         let listed = apps::listed(&self.launch_points, &self.known);
         let mut screen = settings_screen::SettingsScreen::new(config, listed, ticks());
@@ -1093,11 +1131,16 @@ impl App {
     }
 
     fn settings_changed(&mut self, changes: Vec<(String, Value)>) {
+        let grids_only = !changes.is_empty() && changes.iter()
+            .all(|(key, _)| matches!(key.as_str(), "appIds" | "sourceIds" | "liveChannels"));
         self.edit_settings(|c| {
             for (name, value) in changes {
                 c.insert(name, value);
             }
         });
+        // edit_settings already updates Home and Live. A grid change does
+        // not change the wallpaper, clock, weather or open-app state.
+        if grids_only { return; }
         self.tick_clock();
         self.show_wallpaper();
         self.fetch_a_wallpaper_if_wanted();
@@ -1625,6 +1668,9 @@ impl App {
         }
         if let Some(panel) = self.panel.as_mut() {
             self.redraw |= self.home.clear_pointer_tilt();
+            if self.home.shortcut_at(dx, dy).is_none() {
+                self.redraw |= self.home.release_shortcut_hover(&self.draw, self.touched_at);
+            }
             self.redraw |= panel.point(dx, dy, ticks());
             return;
         }
@@ -2021,6 +2067,26 @@ impl App {
             Some(other) => note!("view {}: not built yet", other),
         }
         self.redraw = true;
+    }
+
+    fn prepare_launch_tile_return(&mut self, now: u32) {
+        if !self.home.launch_tile_return_pending() { return; }
+        let home_visible = self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
+            && self.lab.is_none() && self.saver.is_none() && self.saver_at.is_none()
+            && (self.side.is_none() || self.side == Some(side_apps::Side::Dock));
+        if home_visible && (self.pointer_entry_pending || self.home.return_pointer_owned()) {
+            if unsafe { SDL_GetMouseFocus() } == self.window {
+                // Resolve actionable pointer focus before painting the returning tile,
+                // using the Home hit map saved from before switching apps.
+                if self.home.has_painted_pointer_map() {
+                    self.pointer_entry_pending = true;
+                    self.sample_pointer_entry(now);
+                }
+            } else if self.home.return_pointer_owned() {
+                self.redraw |= self.home.pointer_left(&self.draw, now);
+            }
+        }
+        self.home.finish_launch_tile_return(home_visible, now);
     }
 
     fn sample_pointer_entry(&mut self, now: u32) {
@@ -2624,6 +2690,8 @@ fn run() -> i32 {
         hold_context: None,
         pointer_press: None,
         pending_home_button: None,
+        notification_probe_at: None,
+        notification_probe_active: false,
         pending_panel_button: None,
         pending_lab_open: None,
         pointer_entry_pending: false,
@@ -2782,6 +2850,7 @@ fn run() -> i32 {
         let idle_saver_wait = app.idle_wait_ms();
         let idle_dock_wait = app.home_dock_wait_ms(ticks());
         let app_list_wait = app.launch_points_wait_ms(ticks());
+        let notification_wait = app.notification_probe_wait_ms(ticks());
         let sound_output_wait = if app.hidden { None } else { app.panel.as_mut().and_then(|panel| panel.sound_output_wait_ms(ticks())) };
         app.preview_tick(ticks());
         let cache_wait = control_cache::wait_ms();
@@ -2791,7 +2860,7 @@ fn run() -> i32 {
             app.panel.as_mut().and_then(|panel| panel.open_wait_ms(ticks()))
         };
         let hold_wait = hold_wait.into_iter().chain(pointer_hold_wait).chain(button_wait).chain(panel_button_wait).chain(lab_open_wait).chain(app.guide_wait_ms()).chain(idle_saver_wait)
-            .chain(idle_dock_wait).chain(app_list_wait).chain(app.preview.wait_ms(ticks())).chain(sound_output_wait).chain(side_wait).chain(cache_wait).chain(panel_open_wait).min();
+            .chain(idle_dock_wait).chain(app_list_wait).chain(notification_wait).chain(app.preview.wait_ms(ticks())).chain(sound_output_wait).chain(side_wait).chain(cache_wait).chain(panel_open_wait).min();
         if !app.boot_written && first_frame_shown && app.began.elapsed().as_millis() >= BOOT_WINDOW_MS {
             app.write_boot_line();
         }
@@ -2824,7 +2893,9 @@ fn run() -> i32 {
         app.redraw = false;
 
         let draw_from = unsafe { SDL_GetPerformanceCounter() };
+        app.prepare_launch_tile_return(now);
         app.draw_frame(now);
+        app.pointer_entry_pending |= app.home.take_shortcut_pointer_recheck(now);
         app.sample_pointer_entry(now);
         if app.draw.look.finish != 0.0 || app.lab.is_some() {
             unsafe { glFinish() }
