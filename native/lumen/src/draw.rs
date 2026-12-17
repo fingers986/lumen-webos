@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::ffi::CString;
 
 
+const DEFAULT_SCROLL_FADE: f32 = 40.0;
+
 const GLASS_SHADOW_SIDE: f32 = 19.0;
 const GLASS_SHADOW_ABOVE: f32 = 11.0;
 const GLASS_SHADOW_BELOW: f32 = 27.0;
@@ -25,6 +27,7 @@ pub struct Programs {
     pub bar_rim: Program,
     pub shine: Program,
     pub tile: Program,
+    cached_tile: Program,
     pub picture: Program,
     glass_picture: Program,
     rounded_art: Program,
@@ -169,12 +172,11 @@ fn notice_capture_rect(shapes: &[Shape], bend: f32, magnify: f32, merge: f32) ->
     (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
-/// The viewport is the fully visible core. Use a fixed gutter outside it
-/// for the shoulders of the mask, never stealing pixels from the core.
-fn scroll_paint_bounds((x, y, w, h): (f32, f32, f32, f32), [above, below]: [f32; 2]) -> ((f32, f32, f32, f32), [f32; 4]) {
-    let top = y - above.clamp(0.0, y.max(0.0));
-    let bottom = y + h + below.clamp(0.0, (DESIGN_H - y - h).max(0.0));
-    ((x, top, w, bottom - top), [top, bottom, y - top, bottom - (y + h)])
+fn scroll_fade_edges((_, y, _, h): (f32, f32, f32, f32), depth: f32) -> [f32; 4] {
+    // A popup can be briefly compressed during a transition. The two edges
+    // only narrow if they would otherwise overlap in that tiny rectangle.
+    let width = depth.max(0.0).min(h.max(0.0) * 0.5);
+    [y, y + h, width, width]
 }
 
 pub struct Draw {
@@ -287,6 +289,7 @@ impl Draw {
             bar_rim: Program::new("bar rim", shaders::BAR_RIM_FRAGMENT),
             shine: Program::new("shine", shaders::SHINE_FRAGMENT),
             tile: Program::fadable("tile", shaders::TILE_FRAGMENT),
+            cached_tile: Program::fadable("cached tile edge", shaders::CACHED_TILE_FRAGMENT),
             picture: Program::fadable("picture", shaders::PICTURE_FRAGMENT),
             glass_picture: Program::fadable("glass picture", shaders::GLASS_PICTURE_FRAGMENT),
             rounded_art: Program::fadable("rounded artwork", shaders::ROUNDED_ART_FRAGMENT),
@@ -370,14 +373,19 @@ impl Draw {
         self.gfx.scissor(x, y, w, h);
     }
 
-    /// Fade only the scroll content outward from the fully visible area.
-    /// Callers keep their original hit boxes and scroll limits.
-    pub(crate) fn clip_scroll(&self, area: (f32, f32, f32, f32), gutters: [f32; 2]) {
-        let (outer, fade) = scroll_paint_bounds(area, gutters);
-        self.clip(Some(outer));
-        if fade[2] > 0.0 || fade[3] > 0.0 {
-            self.gfx.set_vertical_fade(fade);
+    /// Keep the original scissor rectangle. Feather toward the inside
+    /// on both edges of an overflowing list, independent of scroll position.
+    pub(crate) fn clip_scroll(&self, area: (f32, f32, f32, f32), scrolls: bool) {
+        if scrolls {
+            self.clip_scroll_faded(area, DEFAULT_SCROLL_FADE);
+        } else {
+            self.clip(Some(area));
         }
+    }
+
+    pub(crate) fn clip_scroll_faded(&self, area: (f32, f32, f32, f32), depth: f32) {
+        self.clip(Some(area));
+        self.gfx.set_vertical_fade(scroll_fade_edges(area, depth));
     }
 
     fn screen_pixel(&self) -> [f32; 2] {
@@ -537,29 +545,23 @@ impl Draw {
     }
 
     pub fn glass_bent(&self, g: &Glass, depth: f32, bend: f32) {
-        self.draw_glass_from_scene(g, depth, bend, None, 1.0);
+        self.draw_glass_from_scene(g, depth, bend, None);
     }
 
-    fn draw_glass_from_scene(&self, g: &Glass, depth: f32, bend: f32, scene: Option<GlassScene>, finish: f32) {
+    fn draw_glass_from_scene(&self, g: &Glass, depth: f32, bend: f32, scene: Option<GlassScene>) {
         if let Some((sampled, uv)) = scene.or(self.glass_home_scene) {
-            return self.draw_glass(g, depth, bend, sampled, uv, None, None, finish);
+            return self.draw_glass(g, depth, bend, sampled, uv, None, None);
         }
-        self.draw_glass(g, depth, bend, self.glass_backdrop, [1.0, 1.0, 0.0, 0.0], self.glass_wallpaper_fade, self.glass_home_veil, finish);
+        self.draw_glass(g, depth, bend, self.glass_backdrop, [1.0, 1.0, 0.0, 0.0], self.glass_wallpaper_fade, self.glass_home_veil);
     }
 
-    pub(crate) fn control_list_glass(&self, mut g: Glass, depth: f32, bend: f32, scene: Option<GlassScene>, finish: f32) {
-        let finish = if self.see_through {
-            // Overlay cannot sample the compositor; preserve its existing
-            // transparent row treatment instead of pretending to blur it.
-            g.alpha *= finish;
-            1.0
-        } else {
-            // Cover the sharp backdrop even when the row's finish is at 50%.
-            // g.alpha still belongs to the list's opening/closing animation.
+    pub(crate) fn control_list_glass(&self, mut g: Glass, depth: f32, bend: f32, scene: Option<GlassScene>) {
+        // Keep the Home scene fully blurred for every option. The overlay
+        // still uses a translucent material over the unsampleable compositor.
+        if !self.see_through {
             g.blur = 1.0;
-            finish
-        };
-        self.draw_glass_from_scene(&g, depth, bend, scene, finish);
+        }
+        self.draw_glass_from_scene(&g, depth, bend, scene);
     }
 
     pub fn glass_over(&self, g: &Glass, sampled: Tex, uv: [f32; 4]) {
@@ -567,10 +569,10 @@ impl Draw {
     }
 
     pub(crate) fn glass_bent_over(&self, g: &Glass, depth: f32, bend: f32, (sampled, uv): GlassScene) {
-        self.draw_glass(g, depth, bend, sampled, uv, None, None, 1.0);
+        self.draw_glass(g, depth, bend, sampled, uv, None, None);
     }
 
-    fn draw_glass(&self, g: &Glass, depth: f32, bend: f32, backdrop: Tex, [sx, sy, dx, dy]: [f32; 4], previous: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, finish: f32) {
+    fn draw_glass(&self, g: &Glass, depth: f32, bend: f32, backdrop: Tex, [sx, sy, dx, dy]: [f32; 4], previous: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>) {
         let p = &self.p.glass;
         if let Some((old, _)) = previous {
             p.bind(1, c"u_prev_glass", old.tex);
@@ -592,8 +594,7 @@ impl Draw {
         p.set4(c"u_look", g.radius, blur, g.sheen * self.look.sheen, g.rim * self.look.rim_light);
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
         p.set1(c"u_alpha", g.alpha);
-        p.set1(c"u_finish_strength", finish);
-        p.set1(c"u_shadow_strength", self.look.glass_shadow * finish);
+        p.set1(c"u_shadow_strength", self.look.glass_shadow);
         p.set2(c"u_bend", self.bend(), self.look.bezel);
         p.set3(c"u_shape", [self.look.edge_shape, self.magnify(), self.look.glow]);
         let [lx, ly] = self.light();
@@ -772,6 +773,23 @@ impl Draw {
         self.gfx.quad(&self.p.copy, 0.0, 0.0, DESIGN_W, DESIGN_H);
     }
 
+    pub(crate) fn cached_tile(&self, picture: Tex, [x, y, w, h]: [f32; 4], radius: f32, pad: f32,
+        dye: [f32; 3], shadow: [f32; 3], alpha: f32)
+    {
+        let p = &self.p.cached_tile;
+        let [px, py] = self.screen_pixel();
+        let (cx, cy, cw, ch) = (x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad);
+        p.bind(0, c"u_tex", picture.tex);
+        p.set4(c"u_box", x, y, w, h);
+        p.set4(c"u_cache_box", cx, cy, cw, ch);
+        p.set2(c"u_pixel", px, py);
+        p.set1(c"u_radius", radius);
+        p.set3(c"u_dye", dye.map(|v| (v * 1.35).clamp(0.0, 1.0)));
+        p.set3(c"u_shadow", shadow);
+        p.set1(c"u_alpha", alpha);
+        self.gfx.quad(p, cx, cy, cw, ch);
+    }
+
     pub fn picture(&self, picture: Tex, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         self.p.picture.bind(0, c"u_tex", picture.tex);
         self.p.picture.set4(c"u_box", x, y, w, h);
@@ -937,23 +955,19 @@ mod panel_blur_tests {
 
 #[cfg(test)]
 mod scroll_fade_tests {
-    use super::scroll_paint_bounds;
+    use super::{scroll_fade_edges, DEFAULT_SCROLL_FADE};
 
     #[test]
-    fn stationary_scroll_masks_fade_outside_the_fully_visible_content() {
-        let area = (10.0, 170.0, 820.0, 720.0);
-        let (outer, fade) = scroll_paint_bounds(area, [16.0, 40.0]);
-        assert_eq!(outer, (10.0, 154.0, 820.0, 776.0));
-        assert_eq!(fade, [154.0, 930.0, 16.0, 40.0]);
-        assert_eq!(fade[0] + fade[2], area.1);
-        assert_eq!(fade[1] - fade[3], area.1 + area.3);
+    fn old_scroll_fade_width_stays_inside_original_edges() {
+        let fade = scroll_fade_edges((10.0, 170.0, 820.0, 720.0), DEFAULT_SCROLL_FADE);
+        assert_eq!(fade, [170.0, 890.0, 40.0, 40.0]);
+        assert_eq!(fade[0] + fade[2], 210.0);
+        assert_eq!(fade[1] - fade[3], 850.0);
     }
 
     #[test]
-    fn scroll_fade_uses_only_space_available_inside_the_screen() {
-        let (outer, fade) = scroll_paint_bounds((0.0, 8.0, 100.0, 1060.0), [40.0; 2]);
-        assert_eq!(outer, (0.0, 0.0, 100.0, 1080.0));
-        assert_eq!(fade, [0.0, 1080.0, 8.0, 12.0]);
-        assert_eq!(scroll_paint_bounds((0.0, 8.0, 100.0, 41.0), [0.0; 2]).1, [8.0, 49.0, 0.0, 0.0]);
+    fn popup_fade_respects_its_own_scale_and_does_not_overlap_in_short_clips() {
+        assert_eq!(scroll_fade_edges((0.0, 8.0, 100.0, 1060.0), 14.0 * 1.5), [8.0, 1068.0, 21.0, 21.0]);
+        assert_eq!(scroll_fade_edges((0.0, 8.0, 100.0, 20.0), DEFAULT_SCROLL_FADE), [8.0, 28.0, 10.0, 10.0]);
     }
 }

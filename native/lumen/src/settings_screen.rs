@@ -33,9 +33,7 @@ const ROW_STEP: f32 = 84.0;
 const ROW_PAD: f32 = 34.0;
 const SHADOW_ROOM: f32 = 48.0;
 const LIST_ROWS_IN_VIEW: usize = ((VIEW_H - SHADOW_ROOM) / ROW_STEP) as usize;
-const FADE: f32 = 40.0;
-const GRID_TOP_FADE: f32 = 8.0; // keep the header hint clear
-const WP_TOP_FADE: f32 = 22.0;  // Wallpaper has more space below the header
+const TILE_VIEW_TOP_ROOM: f32 = 20.0;
 const VALUE_MAX: f32 = 380.0;
 const SIDE_W: f32 = 640.0;
 const CARD: f32 = 480.0;
@@ -2293,10 +2291,9 @@ impl SettingsScreen {
     fn draw_rows(&mut self, d: &mut Draw, list: &ListPage, focus: usize, offset: f32, (dx, alpha): (f32, f32), frozen_lift: Option<f32>, now: u32) {
         let n = list.rows.len();
         let first = ((offset / ROW_STEP).floor() as usize).saturating_sub(1);
-        let last = (((offset + VIEW_H + FADE) / ROW_STEP).ceil() as usize + 1).min(n);
+        let last = (((offset + VIEW_H) / ROW_STEP).ceil() as usize + 1).min(n);
         let view_bottom = VIEW_TOP + VIEW_H;
-        let gutters = if n > LIST_ROWS_IN_VIEW { [FADE; 2] } else { [0.0; 2] };
-        d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H), gutters);
+        d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H), n > LIST_ROWS_IN_VIEW);
         let ticks = list.rows.iter().any(|r| r.ticked.is_some());
         let order: Vec<usize> = (first..last).filter(|i| *i != focus).chain((first..last).filter(|i| *i == focus)).collect();
         for i in order {
@@ -2511,6 +2508,7 @@ impl SettingsScreen {
         let p = &d.p.tile;
         p.bind(0, c"u_icon", icon.tex);
         p.set1(c"u_tile_opacity", opacity);
+        p.set1(c"u_cache_face", 0.0);
         // Apps, Sources and Channels use Home's flat-tile lighting, both
         // in the cached resting frame and throughout the focus animation.
         // The light moves with focus; the tile itself stays flat.
@@ -2551,6 +2549,7 @@ impl SettingsScreen {
                     unsafe { glDisable(GL_BLEND) }
                     d.gfx.at_design_scale_into(&resting);
                     Self::tile_uniforms(d, icon, bg, (TILE_MARGIN, TILE_MARGIN, TILE_W, TILE_H), SHADOW_REST, 0.0, matches!(item.look, Look::Channel(..)), 1.0);
+                    d.p.tile.set1(c"u_cache_face", 1.0);
                     d.gfx.quad(&d.p.tile, 0.0, 0.0, w, h);
                     d.keep(&key, resting);
                     resting
@@ -2600,8 +2599,8 @@ impl SettingsScreen {
         let view_top = CONTENT_TOP - LIFT_ROOM;
         let view_bottom = CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD;
         let rows = items.len().div_ceil(GRID_COLUMNS);
-        let gutters = if rows as f32 * GRID_STEP - GRID_GAP > GRID_VIEW_H { [GRID_TOP_FADE, FADE] } else { [0.0; 2] };
-        d.clip_scroll((0.0, view_top, DESIGN_W, view_bottom - view_top), gutters);
+        let scrolls = rows as f32 * GRID_STEP - GRID_GAP > GRID_VIEW_H;
+        d.clip_scroll((0.0, view_top, DESIGN_W, view_bottom - view_top), scrolls);
         let lifted = if interactive { self.held.as_ref().map(|h| h.index) } else { None };
         let order: Vec<usize> = (0..items.len()).filter(|i| Some(*i) != focused && Some(*i) != lifted).chain(focused).chain(lifted.filter(|l| Some(*l) != focused)).collect();
         for i in order {
@@ -2611,7 +2610,7 @@ impl SettingsScreen {
                 let (x, y) = grid_cell_origin(i); (x, y - offset)
             };
             let x = x + dx;
-            if y + TILE_H + 80.0 < view_top - gutters[0] || y - 80.0 > view_bottom + gutters[1] {
+            if y + TILE_H + 80.0 < view_top || y - 80.0 > view_bottom {
                 continue;
             }
             let checked = !grid.reorder && shown.iter().any(|s| s.key == item.key);
@@ -2626,9 +2625,9 @@ impl SettingsScreen {
                 let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
                 self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some([CONTENT_TOP - LIFT_ROOM, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]));
             }
-            let travelling = dx != 0.0 || (interactive && (self.grid_scroll.busy(now) || self.grid_moves.contains_key(&item.key)));
-            if !travelling && f <= 0.0 && turn == 0.0 && scale == 1.0 {
-                d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN, tile_alpha);
+            if f <= 0.0 && turn == 0.0 && scale == 1.0 {
+                let [r, g, b, _] = tile_backdrop(bg, 0.0);
+                d.cached_tile(resting, [bx, by, w, h], TILE_RADIUS, TILE_MARGIN, [r, g, b], SHADOW_REST, tile_alpha);
             } else {
                 let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_LIFT[k] - SHADOW_REST[k]) * f);
                 let margin = shadow[0] + shadow[1] + 4.0;
@@ -2737,18 +2736,15 @@ impl SettingsScreen {
         let focused = view.focused;
         let rows = list.len().div_ceil(WP_COLUMNS);
         let scrolls = rows.saturating_sub(1) as f32 * WP_ROW_STEP + WP_ROW_END > WP_VIEW_H;
-        let gutters = if scrolls { [WP_TOP_FADE, FADE] } else { [0.0; 2] };
         let visible = wallpaper_visible_indices(offset, list.len());
-        let paint_last = if scrolls { (visible.end + WP_COLUMNS).min(list.len()) } else { visible.end };
-        let visible = visible.start..paint_last;
-        let edges = [top - 20.0, top + WP_VIEW_H];
-        d.clip_scroll((0.0, edges[0], DESIGN_W, edges[1] - edges[0]), gutters);
+        let edges = [top - TILE_VIEW_TOP_ROOM, top + WP_VIEW_H];
+        d.clip_scroll((0.0, edges[0], DESIGN_W, edges[1] - edges[0]), scrolls);
         let order: Vec<usize> = visible.clone().filter(|i| Some(*i) != focused).chain(focused.filter(|f| visible.contains(f))).collect();
         for i in order {
             let entry = &list[i];
             let x = wallpaper_cell_x(i) + dx;
             let y = top + (i / WP_COLUMNS) as f32 * WP_ROW_STEP - offset;
-            if y + WP_ROW_STEP < edges[0] - gutters[0] || y - 28.0 > edges[1] + gutters[1] {
+            if y + WP_ROW_STEP < edges[0] || y - 28.0 > edges[1] {
                 continue;
             }
             let f = if interactive { self.lift_of(i, now) } else { f32::from(focused == Some(i)) };

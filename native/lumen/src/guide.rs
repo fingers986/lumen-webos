@@ -841,8 +841,7 @@ impl Guide {
         let (in_view, _) = self.list_window();
         let top = self.scroll.at(now);
         let rows = rows_in_view(top, in_view, live.channels.len());
-        let gutters = if live.channels.len() > in_view { [18.0, 40.0] } else { [0.0; 2] };
-        d.clip_scroll((view_x, view_y, view_w, view_h), gutters);
+        d.clip_scroll((view_x, view_y, view_w, view_h), live.channels.len() > in_view);
         let order: Vec<usize> = rows.clone().filter(|&i| i != self.at).chain(rows.filter(|&i| i == self.at)).collect();
         for i in order {
             let y = view_y + 12.0 + (i as f32 - top) * ROW_STEP;
@@ -1046,9 +1045,7 @@ impl Guide {
         let top = self.scroll.at(now);
         let clip_y = Some([FG_TOP, FG_TOP + 570.0]);
         let full_view = (EDGE - 30.0, FG_TOP, DESIGN_W - 2.0 * EDGE + 60.0, 570.0);
-        // Leave the pinned hour labels above the top fade.
-        let gutters = if live.channels.len() > FG_IN_VIEW { [12.0, 40.0] } else { [0.0; 2] };
-        d.clip_scroll(full_view, gutters);
+        d.clip_scroll(full_view, live.channels.len() > FG_IN_VIEW);
         for i in rows_in_view(top, FG_IN_VIEW, live.channels.len()) {
             let c = &live.channels[i];
             let y = FG_TOP + 10.0 + (i as f32 - top) * FG_STEP;

@@ -1118,8 +1118,9 @@ fn tile_key(id: &str) -> String {
     format!("tile:{id}")
 }
 
-fn resting_key(id: &str, shade: f32) -> String {
-    if shade == 1.0 { tile_key(id) } else { format!("tile:{id}:{shade}") }
+fn resting_key(id: &str, shade: f32, face_only: bool) -> String {
+    let key = if shade == 1.0 { tile_key(id) } else { format!("tile:{id}:{shade}") };
+    if face_only { format!("{key}:face") } else { key }
 }
 
 fn shaded(shadow: [f32; 3], shade: f32) -> [f32; 3] {
@@ -3201,6 +3202,7 @@ impl Home {
         let p = &d.p.tile;
         p.bind(0, c"u_icon", icon.tex);
         p.set1(c"u_tile_opacity", 1.0);
+        p.set1(c"u_cache_face", 0.0);
         p.set2(c"u_icon_fit", 0.0, 0.0);
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", radius);
@@ -3221,8 +3223,8 @@ impl Home {
         p.set1(c"u_pointer_light", 0.0);
     }
 
-    fn resting_tile(d: &mut Draw, tile: &mut Tile, icon: Tex, shade: f32) -> Tex {
-        let key = resting_key(&tile.app.id, shade);
+    fn resting_tile(d: &mut Draw, tile: &mut Tile, icon: Tex, shade: f32, face_only: bool) -> Tex {
+        let key = resting_key(&tile.app.id, shade, face_only);
         if let Some(resting) = d.pictures.find(&key) {
             return resting;
         }
@@ -3231,6 +3233,8 @@ impl Home {
         unsafe { glDisable(GL_BLEND) }
         d.gfx.at_design_scale_into(&resting);
         Self::tile_uniforms(d, tile, icon, (TILE_MARGIN, TILE_MARGIN, TILE_W, TILE_H), TILE_RADIUS, shaded(SHADOW_REST, shade), 0.0);
+        d.p.tile.set1(c"u_cache_face", f32::from(face_only));
+        d.p.tile.set1(c"u_turn", 0.0);
         d.gfx.quad(&d.p.tile, 0.0, 0.0, w, h);
         d.keep(&key, resting);
         resting
@@ -3417,14 +3421,14 @@ impl Home {
         let scale = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
             .map_or(1.0, |press| press.painted_scale(LaunchTile::Home, self.shows_tile_focus() && at == self.focus, f, now));
         let (x, y, w, h) = centred_tile_box((x + w / 2.0, y + h / 2.0), (w * scale, h * scale));
-        // Keep the stationary cache, but don't resample the baked rim in flight.
-        // The Dock retains its existing renderer.
-        let travelling = !self.dock && (self.shift.busy(now) || self.drop.busy(now)
-            || self.rows_at.get(row).is_some_and(|a| a.busy(now)) || self.row_pull.busy(now)
-            || self.order_slides.get(&tile.app.id).is_some_and(|s| s.active(now)));
-        if !travelling && scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
-            let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
-            return d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, rw, rh, 1.0);
+        if scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
+            if self.dock {
+                let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
+                return d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, rw, rh, 1.0);
+            }
+            let [r, g, b, _] = tile_backdrop(tile.bg, 0.0);
+            let shadow = shaded(SHADOW_REST, if row > 0 { d.look.grid_shadow } else { 1.0 });
+            return d.cached_tile(resting, [x, y, w, h], TILE_RADIUS, TILE_MARGIN, [r, g, b], shadow, 1.0);
         }
         let lifted = if row > 0 { SHADOW_GRID } else { SHADOW_BAR };
         let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (lifted[i] - SHADOW_REST[i]) * f.max(carry)), if row > 0 { d.look.grid_shadow } else { 1.0 });
@@ -3442,14 +3446,18 @@ impl Home {
     }
 
     fn bar_uniforms(&self, d: &Draw, program: &crate::gfx::Program, gloss: Tex, plate: (f32, f32, f32, f32), veiled: f32, fade: f32) {
-        // Dock refraction must use the original sharp wallpapers on both
-        // ends of a fade, never either of Home's blurred textures.
+        // Home Dock remains sharp at rest. Follow Home's existing veil
+        // only as the app grid appears, for both wallpapers in a crossfade.
         program.bind(0, c"u_glass", self.sharp.tex);
+        program.bind(1, c"u_veil", self.veil.tex);
         program.bind(2, c"u_gloss", gloss.tex);
-        let old = if self.fading_from.sharp.tex != 0 { self.fading_from.sharp } else { self.sharp };
-        program.bind(4, c"u_prev_glass", old.tex);
+        let old = &self.fading_from;
+        let sharp = if old.sharp.tex != 0 { old.sharp } else { self.sharp };
+        let veil = if old.veil.tex != 0 { old.veil } else { self.veil };
+        program.bind(4, c"u_prev_glass", sharp.tex);
+        program.bind(5, c"u_prev_veil", veil.tex);
         program.set1(c"u_wall_fade", fade);
-        program.set1(c"u_t", 1.0 - VEIL_TINT * veiled);
+        program.set1(c"u_t", veiled);
         program.set4(c"u_plate", plate.0, plate.1, plate.2, plate.3);
         program.set3(c"u_tone", [d.look.saturate, d.look.brighten, d.look.tint]);
         program.set1(c"u_clear", if self.dock { 1.0 } else { 0.0 });
@@ -3812,10 +3820,15 @@ impl Home {
             let old = usize::from(!self.menu.folders);
             let live = usize::from(self.menu.folders);
             let inset = 10.0 * scale;
-            d.clip(Some((x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset)));
+            let can_uninstall = self.menu_app().is_some_and(crate::root::can_uninstall);
+            let outgoing = menu_items(false, old == 1, can_uninstall, self.folder_targets.len());
+            let clip = (x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset);
+            if items.len().max(outgoing.len()) > MENU_VISIBLE_ROWS {
+                d.clip_scroll_faded(clip, 14.0 * scale);
+            } else {
+                d.clip(Some(clip));
+            }
             if poses[old].alpha > 0.01 {
-                let can_uninstall = self.menu_app().is_some_and(crate::root::can_uninstall);
-                let outgoing = menu_items(false, old == 1, can_uninstall, self.folder_targets.len());
                 self.draw_menu_rows(d, &outgoing, motion.from_first, x + poses[old].dx * scale, y, scale,
                     alpha * poses[old].alpha, None, false, now);
             }
@@ -3836,8 +3849,8 @@ impl Home {
         let clip_top = top + 6.0 * panel_scale;
         let clip_bottom = top + (menu_height(items.len()) - 6.0) * panel_scale;
         if clip_rows {
-            // Use the popup's existing padding, not the visible text rows.
-            d.clip_scroll((left - 8.0 * panel_scale, clip_top, (MENU_W + 16.0) * panel_scale, clip_bottom - clip_top), [6.0 * panel_scale; 2]);
+            d.clip_scroll_faded((left - 8.0 * panel_scale, clip_top, (MENU_W + 16.0) * panel_scale,
+                clip_bottom - clip_top), 14.0 * panel_scale);
         }
         let pad_rows = usize::from(clip_rows);
         let visible = (first.floor() as usize).saturating_sub(pad_rows)
@@ -3940,6 +3953,7 @@ impl Home {
         let rows = inside.len().div_ceil(FOLDER_COLUMNS).max(1);
         let visible = rows.min(FOLDER_ROWS_IN_VIEW);
         let left = DESIGN_W / 2.0 - FOLDER_PANEL_W / 2.0;
+        let clipped = rows > visible;
         let height = FOLDER_HEADER_H + visible as f32 * FOLDER_ROW_STEP - 4.0;
         let panel = Box2 { cx: DESIGN_W / 2.0, cy: FOLDER_PANEL_TOP + height / 2.0, w: FOLDER_PANEL_W, h: height };
         let tile = Box2 { cx: m.from.0, cy: m.from.1, w: TILE_W, h: TILE_H };
@@ -3959,15 +3973,9 @@ impl Home {
         let grid_top = FOLDER_PANEL_TOP + FOLDER_HEADER_H;
         let scroll = self.folder_scroll.at(now).min(rows.saturating_sub(visible) as f32);
         let (clip_top, clip_bottom) = (map(left, grid_top - 12.0).1, now_box.cy + now_box.h / 2.0);
-        let clipped = rows > visible;
         if clipped {
-            // The opened folder is its own scrollable popup; the Home
-            // rows behind it do not get a fade.
-            // Preserve the full tile and its label, using the gap just
-            // above the glass edge for the bottom feather.
-            let bottom_gutter = 10.0 * sy;
-            d.clip_scroll((0.0, clip_top, DESIGN_W, (clip_bottom - bottom_gutter - clip_top).max(0.0)),
-                [14.0 * sy, bottom_gutter]);
+            // The title stays fixed and only the folder rows are feathered.
+            d.clip_scroll_faded((0.0, clip_top, DESIGN_W, (clip_bottom - clip_top).max(0.0)), 40.0 * sy);
         }
         let focus_ms = self.ms(d.look.focus_ms);
         let selected = (self.zone == Zone::Folder || self.zone == Zone::Menu).then_some(self.folder_index);
@@ -4121,7 +4129,7 @@ impl Home {
                 let tile = &mut self.tiles[at];
                 let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
                 let shade = if row > 0 { d.look.grid_shadow } else { 1.0 };
-                Some((Self::resting_tile(d, tile, icon, shade), icon))
+                Some((Self::resting_tile(d, tile, icon, shade, !self.dock), icon))
             } else {
                 None
             });
@@ -4131,7 +4139,7 @@ impl Home {
             for (_, live) in self.live.iter_mut().enumerate().filter(|(at, l)| l.shown.id != GUIDE_TILE && live_in_view(*at, offset)) {
                 let icon = Self::channel_icon(d, &live.tile);
                 let shade = d.look.grid_shadow;
-                Self::resting_tile(d, &mut live.tile, icon, shade);
+                Self::resting_tile(d, &mut live.tile, icon, shade, true);
             }
         }
         let ends = self.dock_ends(now);
@@ -4247,7 +4255,7 @@ impl Home {
         let mut pictures = Vec::with_capacity(self.bar_count);
         for tile in self.tiles.iter_mut().take(self.bar_count) {
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
-            pictures.push((Self::resting_tile(d, tile, icon, 1.0), icon));
+            pictures.push((Self::resting_tile(d, tile, icon, 1.0, false), icon));
         }
         let ends = self.dock_ends(now);
         let (lens, gloss) = self.bar_plates(d, ends);
@@ -4358,10 +4366,11 @@ impl Home {
                 continue;
             }
             let icon = Self::channel_icon(d, &self.live[at].tile);
-            let travelling = self.live_offset.busy(now) || self.shift.busy(now) || self.drop.busy(now);
-            let resting = if !travelling && f <= 0.0 && press == 1.0 { d.pictures.find(&resting_key(&self.live[at].tile.app.id, d.look.grid_shadow)) } else { None };
+            let resting = if f <= 0.0 && press == 1.0 { d.pictures.find(&resting_key(&self.live[at].tile.app.id, d.look.grid_shadow, true)) } else { None };
             if let Some(resting) = resting {
-                d.picture(resting, left - TILE_MARGIN, top - TILE_MARGIN, TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN, 1.0);
+                let [r, g, b, _] = tile_backdrop(self.live[at].tile.bg, 0.0);
+                d.cached_tile(resting, [left, top, TILE_W, TILE_H], TILE_RADIUS, TILE_MARGIN,
+                    [r, g, b], shaded(SHADOW_REST, d.look.grid_shadow), 1.0);
             } else {
                 let shadow = shaded([0, 1, 2].map(|i| SHADOW_REST[i] + (SHADOW_GRID[i] - SHADOW_REST[i]) * f), d.look.grid_shadow);
                 let margin = shadow[0] + shadow[1] + 4.0;

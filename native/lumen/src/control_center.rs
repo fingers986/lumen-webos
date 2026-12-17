@@ -485,11 +485,6 @@ impl Drop for ControlCenter {
     }
 }
 
-// Fade the finish only; the blur, labels, icons and hit-testing are independent.
-fn option_finish_strength(chosen: bool, focus: f32) -> f32 {
-    if chosen { 1.0 } else { 0.5 + 0.5 * focus.clamp(0.0, 1.0) }
-}
-
 impl ControlCenter {
     pub(crate) fn submenu_uses_current_home(&self) -> bool {
         // Keep using the same glass while the selected row morphs back into
@@ -1664,10 +1659,9 @@ impl ControlCenter {
                 if s.alpha > 0.05 {
                     self.pointer_bounds.add([s.cx - s.hw, s.cy - s.hh, 2.0 * s.hw, 2.0 * s.hh]);
                 }
-                let finish = option_finish_strength(list[j].0 == chosen_value, f);
                 let glass = Self::cell_glass(s.cx, s.cy, 2.0 * s.hw, 2.0 * s.hh, f, s.alpha);
                 let (depth, bend) = (d.look.cc_list_glass_depth, d.look.cc_list_glass_bend);
-                d.control_list_glass(glass, depth, bend, submenu_scene, finish);
+                d.control_list_glass(glass, depth, bend, submenu_scene);
             }
         }
         let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
@@ -1888,14 +1882,6 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn submenu_plate_is_half_strength_only_when_neither_chosen_nor_focused() {
-        assert_eq!(option_finish_strength(false, 0.0), 0.5);
-        assert_eq!(option_finish_strength(true, 0.0), 1.0);
-        assert_eq!(option_finish_strength(false, 1.0), 1.0);
-        assert_eq!(option_finish_strength(false, 0.5), 0.75);
-    }
 
     #[test]
     fn control_tiles_shorten_labels_without_renaming_menu_choices() {

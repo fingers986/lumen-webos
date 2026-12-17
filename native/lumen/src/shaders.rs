@@ -207,16 +207,21 @@ void main() {
 "#;
 
 pub const BAR_MIDDLE_FRAGMENT: &str = r#"uniform sampler2D u_glass;
+uniform sampler2D u_veil;
 uniform sampler2D u_gloss;
 uniform sampler2D u_prev_glass;
+uniform sampler2D u_prev_veil;
 uniform float u_t;
 uniform float u_wall_fade;
 uniform vec4 u_plate;
 uniform vec3 u_tone;
 vec3 behind(vec2 uv) {
-  vec3 current = texture2D(u_glass, uv).rgb;
-  if (u_wall_fade < 1.0) current = mix(texture2D(u_prev_glass, uv).rgb, current, u_wall_fade);
-  return current * u_t;
+  vec3 current = u_t >= 1.0 ? texture2D(u_veil, uv).rgb : texture2D(u_glass, uv).rgb;
+  if (u_t > 0.0 && u_t < 1.0) current = mix(current, texture2D(u_veil, uv).rgb, u_t);
+  if (u_wall_fade >= 1.0) return current;
+  vec3 old = u_t >= 1.0 ? texture2D(u_prev_veil, uv).rgb : texture2D(u_prev_glass, uv).rgb;
+  if (u_t > 0.0 && u_t < 1.0) old = mix(old, texture2D(u_prev_veil, uv).rgb, u_t);
+  return mix(old, current, u_wall_fade);
 }
 uniform vec3 u_mag;
 uniform float u_clear;
@@ -233,16 +238,21 @@ void main() {
 "#;
 
 pub const BAR_RIM_FRAGMENT: &str = r#"uniform sampler2D u_glass;
+uniform sampler2D u_veil;
 uniform sampler2D u_gloss;
 uniform sampler2D u_prev_glass;
+uniform sampler2D u_prev_veil;
 uniform float u_t;
 uniform float u_wall_fade;
 uniform vec4 u_plate;
 uniform vec3 u_tone;
 vec3 behind(vec2 uv) {
-  vec3 current = texture2D(u_glass, uv).rgb;
-  if (u_wall_fade < 1.0) current = mix(texture2D(u_prev_glass, uv).rgb, current, u_wall_fade);
-  return current * u_t;
+  vec3 current = u_t >= 1.0 ? texture2D(u_veil, uv).rgb : texture2D(u_glass, uv).rgb;
+  if (u_t > 0.0 && u_t < 1.0) current = mix(current, texture2D(u_veil, uv).rgb, u_t);
+  if (u_wall_fade >= 1.0) return current;
+  vec3 old = u_t >= 1.0 ? texture2D(u_prev_veil, uv).rgb : texture2D(u_prev_glass, uv).rgb;
+  if (u_t > 0.0 && u_t < 1.0) old = mix(old, texture2D(u_prev_veil, uv).rgb, u_t);
+  return mix(old, current, u_wall_fade);
 }
 uniform vec3 u_mag;
 uniform float u_clear;
@@ -306,6 +316,7 @@ uniform vec3 u_gradient_bottom;
 uniform vec3 u_shadow;
 uniform float u_focus;
 uniform float u_tile_opacity;
+uniform float u_cache_face;
 uniform float u_wide;
 uniform vec2 u_icon_fit;
 uniform float u_turn;
@@ -344,9 +355,16 @@ void main() {
   float cs = cos(u_turn), sn = sin(u_turn);
   p = vec2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y);
   float d = rr(p, hs, u_radius);
+  bool cache_face = u_cache_face > 0.5;
   float a = clamp(0.5 - d, 0.0, 1.0);
-  float shadow = u_shadow.z * (1.0 - smoothstep(-0.6 * u_shadow.y, u_shadow.y, rr(p - vec2(0.0, u_shadow.x), hs, u_radius)));
-  if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow * u_tile_opacity); return; }
+  // Cache only the unmasked face, with enough pigment beyond its edge
+  // for bilinear filtering. Do not bake the coverage or rim.
+  if (cache_face && d > 3.0) { gl_FragColor = vec4(0.0); return; }
+  float shadow = 0.0;
+  if (!cache_face) {
+    shadow = u_shadow.z * (1.0 - smoothstep(-0.6 * u_shadow.y, u_shadow.y, rr(p - vec2(0.0, u_shadow.x), hs, u_radius)));
+    if (a <= 0.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, shadow * u_tile_opacity); return; }
+  }
   vec4 face = vec4(u_bg.rgb * u_bg.a, u_bg.a);
   if (u_gradient_top.a > 0.5) {
     float height = u_icon_fit.y > 0.0 ? u_icon_fit.y : u_box.w;
@@ -416,6 +434,7 @@ void main() {
     float dither_weight = smoothstep(0.0, 0.15, u_focus) * smoothstep(0.0, 0.004, reflection);
     float smooth_reflection = max(0.0, reflection + tile_reflection_dither() * dither_weight);
     face = tile_coat_light(face, tint, smooth_reflection);
+    if (cache_face) { gl_FragColor = face; return; }
     vec2 direction = near / max(0.00001, length(near));
     vec2 uv = p / hs;
     // The two quiet horizontal reflections fade at their ends only when
@@ -450,6 +469,48 @@ void main() {
   }
   // Keep the outer shadow outside the face, even when the face is translucent.
   gl_FragColor = (face * a + vec4(0.0, 0.0, 0.0, (1.0 - a) * shadow)) * u_tile_opacity;
+}
+"#;
+
+// Translation-only tiles reuse the face. AA, the narrow rim and the
+// cheap outer shadow follow the exact fractional pose of the destination.
+pub const CACHED_TILE_FRAGMENT: &str = r#"uniform sampler2D u_tex;
+uniform vec4 u_box;
+uniform vec4 u_cache_box;
+uniform vec2 u_pixel;
+uniform float u_radius;
+uniform vec3 u_dye;
+uniform vec3 u_shadow;
+uniform float u_alpha;
+void main() {
+  vec2 hs = u_box.zw * 0.5;
+  vec2 p = v_px - (u_box.xy + hs);
+  float d = rr(p, hs, u_radius);
+  vec2 uv = (v_px - u_cache_box.xy) / u_cache_box.zw;
+  if (d < -max(2.0, max(u_pixel.x, u_pixel.y))) {
+    gl_FragColor = texture2D(u_tex, uv) * u_alpha;
+    return;
+  }
+  vec2 n = rr_normal(p, hs, u_radius);
+  float px = max(0.0001, dot(abs(n), u_pixel));
+  float cover = clamp(0.5 - d / px, 0.0, 1.0);
+  float shadow = u_shadow.z * (1.0 - smoothstep(-0.6 * u_shadow.y, u_shadow.y,
+      rr(p - vec2(0.0, u_shadow.x), hs, u_radius)));
+  if (cover <= 0.0) {
+    gl_FragColor = vec4(0.0, 0.0, 0.0, shadow * u_alpha);
+    return;
+  }
+  vec4 face = texture2D(u_tex, uv);
+  float dye_max = max(u_dye.r, max(u_dye.g, u_dye.b));
+  float chroma = dye_max - min(u_dye.r, min(u_dye.g, u_dye.b));
+  float colored = smoothstep(0.035, 0.35, chroma);
+  float rim = (0.32 + 0.18 * colored) * abs(n.y)
+              * (1.0 - smoothstep(0.0, 1.0, abs(p.x / hs.x)))
+              * (1.0 - smoothstep(0.0, 2.0, -d));
+  vec3 add = clamp(mix(u_dye, vec3(dye_max), 0.12 * colored) * rim, 0.0, 1.0);
+  float added_alpha = max(add.r, max(add.g, add.b));
+  face += (1.0 - face) * vec4(add, added_alpha);
+  gl_FragColor = (face * cover + vec4(0.0, 0.0, 0.0, (1.0 - cover) * shadow)) * u_alpha;
 }
 "#;
 
@@ -540,7 +601,6 @@ uniform sampler2D u_prev_home_veil;
 uniform float u_home_veil_mix;
 uniform float u_live_tint;
 uniform float u_liquid_finish;
-uniform float u_finish_strength;
 uniform float u_wall_fade;
 uniform float u_shadow_strength;
 uniform vec4 u_box;
@@ -647,9 +707,6 @@ void main() {
   float spark = clamp(u_light.z * (pow(max(facing, 0.0), 6.0) * (smoothstep(-4.0, -0.5, d) + 0.35 * glow) + 0.5 * pow(max(-facing, 0.0), 6.0) * smoothstep(-4.0, -0.5, d)), 0.0, 1.0);
   col = col * (1.0 - spark) + spark;
   alpha = alpha + (1.0 - alpha) * spark;
-  // Option rows dial back the decoration against the already-blurred
-  // sample instead of making the row translucent over the sharp scene.
-  col = mix(seen, col, u_finish_strength);
   gl_FragColor = vec4(col * a, alpha * a + (1.0 - alpha * a) * shadow) * u_alpha;
 }
 "#;
