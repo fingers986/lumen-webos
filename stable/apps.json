@@ -1,71 +1,25 @@
 {
   "paging": {
     "page": 1,
-    "count": 5,
+    "count": 3,
     "maxPage": 1,
-    "itemsTotal": 5,
+    "itemsTotal": 3,
     "prevUrl": null,
     "nextUrl": null
   },
   "packages": [
     {
-      "id": "com.samrenfrew.lumen.native",
-      "title": "Lumen Native",
-      "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.native.png",
-      "manifestUrl": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.native.manifest.json",
-      "manifest": {
-        "id": "com.samrenfrew.lumen.native",
-        "version": "3.2.1",
-        "type": "native",
-        "title": "Lumen Native",
-        "appDescription": "Lumen, rewritten as a native app. The home screen so far.",
-        "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.native.png",
-        "sourceUrl": "https://github.com/samrenfrew/lumen-webos",
-        "rootRequired": true,
-        "ipkUrl": "https://github.com/samrenfrew/lumen-webos/releases/download/v3.2.1/com.samrenfrew.lumen.native_3.2.1_arm.ipk",
-        "ipkHash": {
-          "sha256": "b22bda10e152fa97f6b28d50aba60f162d1173f90956973277363ae0f7078746"
-        },
-        "ipkSize": 1473058
-      },
-      "pool": "main",
-      "shortDescription": "Lumen, rewritten as a native app. The home screen so far."
-    },
-    {
-      "id": "com.samrenfrew.lumen.native.overlay",
-      "title": "Lumen Overlay",
-      "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.native.overlay.png",
-      "manifestUrl": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.native.overlay.manifest.json",
-      "manifest": {
-        "id": "com.samrenfrew.lumen.native.overlay",
-        "version": "3.2.1",
-        "type": "native",
-        "title": "Lumen Overlay",
-        "appDescription": "The Guide, Quick Settings and the screensaver over the app you are watching, from Lumen Native.",
-        "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.native.overlay.png",
-        "sourceUrl": "https://github.com/samrenfrew/lumen-webos",
-        "rootRequired": true,
-        "ipkUrl": "https://github.com/samrenfrew/lumen-webos/releases/download/v3.2.1/com.samrenfrew.lumen.native.overlay_3.2.1_arm.ipk",
-        "ipkHash": {
-          "sha256": "737da2e247c090b9f69497125ea7126f7531fc322beb25796cfb27c5f15f70aa"
-        },
-        "ipkSize": 1367448
-      },
-      "pool": "main",
-      "shortDescription": "The Guide, Quick Settings and the screensaver over the app you are watching, from Lumen Native."
-    },
-    {
       "id": "com.samrenfrew.lumen",
       "title": "Lumen (old web version)",
-      "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.png",
-      "manifestUrl": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.manifest.json",
+      "iconUri": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.png",
+      "manifestUrl": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.manifest.json",
       "manifest": {
         "id": "com.samrenfrew.lumen",
         "version": "2.2.1",
         "type": "web",
         "title": "Lumen (old web version)",
         "appDescription": "Minimalist home screen: apps, inputs and a way back to LG's home.",
-        "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.png",
+        "iconUri": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.png",
         "sourceUrl": "https://github.com/samrenfrew/lumen-webos",
         "rootRequired": true,
         "ipkUrl": "https://github.com/samrenfrew/lumen-webos/releases/download/v2.2.1/com.samrenfrew.lumen_2.2.1_all.ipk",
@@ -80,15 +34,15 @@
     {
       "id": "com.samrenfrew.lumen.guide",
       "title": "Lumen Guide (old web version)",
-      "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.guide.png",
-      "manifestUrl": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.guide.manifest.json",
+      "iconUri": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.guide.png",
+      "manifestUrl": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.guide.manifest.json",
       "manifest": {
         "id": "com.samrenfrew.lumen.guide",
         "version": "2.2.1",
         "type": "web",
         "title": "Lumen Guide (old web version)",
         "appDescription": "A narrow channel guide over Live TV, opened with LIST.",
-        "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.guide.png",
+        "iconUri": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.guide.png",
         "sourceUrl": "https://github.com/samrenfrew/lumen-webos",
         "rootRequired": true,
         "ipkUrl": "https://github.com/samrenfrew/lumen-webos/releases/download/v2.2.1/com.samrenfrew.lumen.guide_2.2.1_all.ipk",
@@ -103,15 +57,15 @@
     {
       "id": "com.samrenfrew.lumen.quick",
       "title": "Lumen Quick Settings (old web version)",
-      "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.quick.png",
-      "manifestUrl": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.quick.manifest.json",
+      "iconUri": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.quick.png",
+      "manifestUrl": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.quick.manifest.json",
       "manifest": {
         "id": "com.samrenfrew.lumen.quick",
         "version": "1.0.0",
         "type": "web",
         "title": "Lumen Quick Settings (old web version)",
         "appDescription": "Sound, picture and backlight over any app, opened with the gear button.",
-        "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.quick.png",
+        "iconUri": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.quick.png",
         "sourceUrl": "https://github.com/samrenfrew/lumen-webos",
         "rootRequired": true,
         "ipkUrl": "https://github.com/samrenfrew/lumen-webos/releases/download/v2.2.1/com.samrenfrew.lumen.quick_1.0.0_all.ipk",

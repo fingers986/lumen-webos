@@ -4,7 +4,7 @@
   "type": "web",
   "title": "Lumen Quick Settings (old web version)",
   "appDescription": "Sound, picture and backlight over any app, opened with the gear button.",
-  "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.quick.png",
+  "iconUri": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.quick.png",
   "sourceUrl": "https://github.com/samrenfrew/lumen-webos",
   "rootRequired": true,
   "ipkUrl": "https://github.com/samrenfrew/lumen-webos/releases/download/v2.2.1/com.samrenfrew.lumen.quick_1.0.0_all.ipk",

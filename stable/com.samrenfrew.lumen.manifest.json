@@ -4,7 +4,7 @@
   "type": "web",
   "title": "Lumen (old web version)",
   "appDescription": "Minimalist home screen: apps, inputs and a way back to LG's home.",
-  "iconUri": "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.png",
+  "iconUri": "https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/com.samrenfrew.lumen.png",
   "sourceUrl": "https://github.com/samrenfrew/lumen-webos",
   "rootRequired": true,
   "ipkUrl": "https://github.com/samrenfrew/lumen-webos/releases/download/v2.2.1/com.samrenfrew.lumen_2.2.1_all.ipk",
