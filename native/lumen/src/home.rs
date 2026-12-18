@@ -536,6 +536,7 @@ enum TileHover {
 const KEY_TILT_ATTACK_MS: u32 = 85;
 const KEY_TILT_REBOUND_MS: u32 = 125;
 const KEY_TILT_SETTLE_MS: u32 = 100;
+const HOME_FOCUS_HANDOFF_MS: u32 = KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS;
 const DEPARTING_TILT_ATTACK_MS: u32 = 200;
 const DEPARTING_TILT_REBOUND_MS: u32 = 270;
 const DEPARTING_TILT_SETTLE_MS: u32 = 180;
@@ -625,7 +626,9 @@ impl DirectionalTilt {
     }
 
     fn phase_times(&self) -> (u32, u32, u32) {
-        let (attack, release, settle) = if self.departing {
+        let (attack, release, settle) = if self.departing && !self.overlay_rebound {
+            (KEY_TILT_REBOUND_MS, KEY_TILT_ATTACK_MS, 0)
+        } else if self.departing {
             (DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS, DEPARTING_TILT_SETTLE_MS)
         } else {
             (KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS)
@@ -675,6 +678,17 @@ impl DirectionalTilt {
         let elapsed = now.wrapping_sub(self.started);
         let (attack, rebound, settle) = self.phase_times();
         let ease = |elapsed, span| directional_tilt_ease(elapsed as f32 / span as f32, false);
+        if self.departing && !self.overlay_rebound {
+            let reversed = HOME_FOCUS_HANDOFF_MS.saturating_sub(elapsed);
+            let light = if elapsed >= HOME_FOCUS_HANDOFF_MS {
+                0.0
+            } else if reversed < KEY_TILT_ATTACK_MS / 2 {
+                ease(reversed, KEY_TILT_ATTACK_MS / 2)
+            } else {
+                1.0 - ease(reversed.saturating_sub(KEY_TILT_ATTACK_MS), KEY_TILT_REBOUND_MS)
+            };
+            return light + (1.0 - light) * self.from_light * (1.0 - ease(elapsed, attack));
+        }
         // Reach cursor lighting during the lean, then return to the static
         // light while the tile straightens. The detached Dock keeps its curve.
         if elapsed < attack / 2 {
@@ -704,7 +718,7 @@ impl DirectionalTilt {
 
     fn at(&self, now: u32) -> Option<[f32; 4]> {
         let t = now.wrapping_sub(self.started);
-        let ease = |at: u32, length: u32| directional_tilt_ease(at as f32 / length as f32, self.departing);
+        let ease = |at: u32, length: u32| directional_tilt_ease(at as f32 / length as f32, self.departing && self.overlay_rebound);
         let (attack_ms, rebound_ms, settle_ms) = self.phase_times();
         if self.edge_key.is_some() || t <= attack_ms {
             let n = ease(t, attack_ms);
@@ -2321,12 +2335,12 @@ impl Home {
             self.update_pointer_tilt(None, None, now);
             // D-pad never picks up a tilt from a previous hover of the tile
             // that has just gained navigation focus.
-            self.directional_tile_feedback(was_in_rows, key, source, now);
+            self.directional_tile_feedback(was_in_rows, key, source, &d.look, now);
         }
         action
     }
 
-    fn directional_tile_feedback(&mut self, was_in_rows: Option<usize>, key: Key, source: KeySource, now: u32) {
+    fn directional_tile_feedback(&mut self, was_in_rows: Option<usize>, key: Key, source: KeySource, look: &crate::look::Look, now: u32) {
         let focused = self.shows_tile_focus().then_some(self.focus);
         let prior = focused.and_then(|at| self.tile_tilt_uniform(at, now));
         let prior_light = focused.map_or(0.0, |at| self.directional_light_at(at, now));
@@ -2339,6 +2353,14 @@ impl Home {
                     self.release_directional_tilt(now);
                     self.returning_tilts.retain(|r| r.tile != self.focus && r.tile != from);
                     self.departing_tilts.retain(|p| p.tile != from && p.tile != self.focus && p.active(now));
+                    if !self.dock {
+                        // Keep the incoming lift unchanged. Only the departing
+                        // tile uses the incoming spring's parameters in reverse
+                        // spatial direction, instead of the faster generic drop.
+                        if let Some(tile) = self.tiles.get_mut(from) {
+                            tile.motion.lift.to(0.0, look.row_lift_ms, look.row_lift_bounce, now);
+                        }
+                    }
                     self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.for_dock_overlay(self.dock).starting_at(prior).continuing_light(prior_light));
                     if let Some(pulse) = DirectionalTilt::leaving(from, key, now) {
                         self.departing_tilts.push(pulse.for_dock_overlay(self.dock).starting_at(departing).continuing_light(departing_light));
@@ -3596,7 +3618,10 @@ impl Home {
         let directional_light = if matches!(self.zone, Zone::Rows | Zone::Top) {
             self.directional_light_at(at, now) * (1.0 - carry)
         } else { 0.0 };
-        if scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none()
+        // The cached resting quad has fixed dimensions. Paint live while
+        // the lift spring undershoots so its smaller bounds stay centred.
+        if scale == 1.0 && f <= 0.0 && tile.motion.lift.at(now) >= 0.0
+            && carry == 0.0 && angle == 0.0 && tilt.is_none()
             && directional_light <= 0.0 && tile.motion.resting(now)
         {
             if self.dock {
@@ -5868,31 +5893,35 @@ mod tests {
             let mut home = hover_home(false, from);
             assert_eq!(home.react(key), None);
             assert_eq!(home.focus, to);
-            home.directional_tile_feedback(Some(from), key, KeySource::Dpad, 100);
-            let angle = |at, elapsed| home.tile_tilt_uniform(at, 100 + elapsed).unwrap()[axis].asin().to_degrees();
-            let old = angle(from, DEPARTING_TILT_ATTACK_MS);
-            let old_early = angle(from, KEY_TILT_ATTACK_MS);
-            assert!(old_early * old > 0.0 && old_early.abs() < old.abs());
-            let new = angle(to, KEY_TILT_ATTACK_MS);
-            assert!((old + new).abs() < 0.001);
-            assert!((new.abs() - 10.0).abs() < 0.001);
-            let new_done = 100 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS;
-            let old_done = 100 + DEPARTING_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS;
-            for (tile, attack, release, peak) in [
-                (to, KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS, new),
-                (from, DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS, old),
-            ] {
-                let mut prior = peak.abs();
-                for ms in 1..release {
-                    let current = home.tile_tilt_uniform(tile, 100 + attack + ms).map_or(0.0, |t| t[axis]);
-                    let current = current.asin().to_degrees();
-                    assert!(current * peak >= 0.0 && current.abs() <= prior + 1e-5);
-                    prior = current.abs();
-                }
+            let look = crate::look::Look::defaults();
+            home.update_tile_focus(&look, 100);
+            let incoming_before = home.tiles[to].motion.lift;
+            home.directional_tile_feedback(Some(from), key, KeySource::Dpad, &look, 100);
+            let angle = |at, elapsed| home.tile_tilt_uniform(at, 100 + elapsed)
+                .map_or(0.0, |pose| pose[axis].asin().to_degrees());
+            assert!((angle(to, KEY_TILT_ATTACK_MS).abs() - 10.0).abs() < 0.001);
+            assert!((angle(from, KEY_TILT_REBOUND_MS).abs() - 10.0).abs() < 0.001);
+            for ms in 0..=HOME_FOCUS_HANDOFF_MS {
+                let mirrored = HOME_FOCUS_HANDOFF_MS - ms;
+                assert!((angle(from, ms) + angle(to, mirrored)).abs() < 0.001);
             }
-            assert!(home.tile_tilt_uniform(to, new_done).is_none());
-            assert!(home.tile_tilt_uniform(from, new_done).is_some());
-            assert!(home.tile_tilt_uniform(from, old_done).is_none());
+            for ms in 0..=800 {
+                let now = 100 + ms;
+                let old = home.tile_focus(from, now);
+                let new = home.tile_focus(to, now);
+                assert_eq!(new, incoming_before.at(now), "receiving focus must not change");
+                assert!((old + new - 1.0).abs() < 1e-5, "opposite spring trajectories at {ms} ms");
+                assert_eq!(home.tiles[from].motion.lift.busy(now), home.tiles[to].motion.lift.busy(now));
+            }
+            for at in [from, to] {
+                assert!(home.tile_tilt_uniform(at, 100 + HOME_FOCUS_HANDOFF_MS).is_none());
+            }
+            let spring_peak = 100 + (look.row_lift_ms / (2.0 * (1.0_f32 - (1.0 - look.row_lift_bounce).powi(2)).sqrt())).round() as u32;
+            let small = home.tile_box(from, spring_peak);
+            let rested = home.tile_box(from, 900);
+            assert!(small.2 < rested.2 * 0.99);
+            assert!((small.0 + small.2 / 2.0 - (rested.0 + rested.2 / 2.0)).abs() < 0.001);
+
         }
     }
 
@@ -5902,17 +5931,16 @@ mod tests {
             let mut home = hover_home(false, from);
             let start = 1000;
             assert_eq!(home.react(key), None);
-            home.directional_tile_feedback(Some(from), key, KeySource::Dpad, start);
-            for (tile, attack, release) in [
-                (to, KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS),
-                (from, DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS),
-            ] {
-                let at = |elapsed| home.directional_light_at(tile, start + elapsed);
-                assert_eq!(at(0), 0.0);
-                assert!(at(attack / 4) > 0.0 && at(attack / 4) < 1.0);
-                assert_eq!(at(attack), 1.0);
-                assert!((at(attack + release / 2) - 0.5).abs() < 0.012);
-                assert_eq!(at(attack + release), 0.0);
+            home.directional_tile_feedback(Some(from), key, KeySource::Dpad, &crate::look::Look::defaults(), start);
+            let incoming = |elapsed| home.directional_light_at(to, start + elapsed);
+            let outgoing = |elapsed| home.directional_light_at(from, start + elapsed);
+            assert_eq!(incoming(0), 0.0);
+            assert_eq!(incoming(KEY_TILT_ATTACK_MS), 1.0);
+            assert!(incoming(KEY_TILT_ATTACK_MS / 4) > 0.0);
+            assert_eq!(outgoing(0), 0.0);
+            assert_eq!(outgoing(KEY_TILT_REBOUND_MS), 1.0);
+            for ms in 0..=HOME_FOCUS_HANDOFF_MS {
+                assert!((outgoing(ms) - incoming(HOME_FOCUS_HANDOFF_MS - ms)).abs() < 1e-5);
             }
             home.reduce_motion = true;
             assert_eq!(home.directional_light_at(from, start + 200), 0.0);
@@ -5934,12 +5962,16 @@ mod tests {
     fn rapid_dpad_reversal_continues_from_each_tiles_current_angle() {
         let mut home = hover_home(false, 0);
         assert_eq!(home.react(Key::Right), None);
-        home.directional_tile_feedback(Some(0), Key::Right, KeySource::Dpad, 100);
+        home.update_tile_focus(&crate::look::Look::defaults(), 100);
+        home.directional_tile_feedback(Some(0), Key::Right, KeySource::Dpad, &crate::look::Look::defaults(), 100);
         let before = [0, 1].map(|at| home.tile_tilt_uniform(at, 140).unwrap()[3]);
         let before_light = [0, 1].map(|at| home.directional_light_at(at, 140));
+        let before_lift = [0, 1].map(|at| home.tile_focus(at, 140));
         assert_eq!(home.react(Key::Left), None);
-        home.directional_tile_feedback(Some(1), Key::Left, KeySource::Dpad, 140);
+        home.update_tile_focus(&crate::look::Look::defaults(), 140);
+        home.directional_tile_feedback(Some(1), Key::Left, KeySource::Dpad, &crate::look::Look::defaults(), 140);
         assert_eq!([0, 1].map(|at| home.directional_light_at(at, 140)), before_light);
+        assert_eq!([0, 1].map(|at| home.tile_focus(at, 140)), before_lift);
         for (at, expected) in before.into_iter().enumerate() {
             assert!((home.tile_tilt_uniform(at, 140).unwrap()[3] - expected).abs() < 0.0001);
         }
@@ -5979,8 +6011,8 @@ mod tests {
     fn held_edge_tilt_does_not_restart_and_only_the_matching_release_unpins_it() {
         let mut home = hover_home(false, 0);
         assert_eq!(home.react(Key::Left), None);
-        home.directional_tile_feedback(Some(0), Key::Left, KeySource::Dpad, 100);
-        home.directional_tile_feedback(Some(0), Key::Left, KeySource::Dpad, 130);
+        home.directional_tile_feedback(Some(0), Key::Left, KeySource::Dpad, &crate::look::Look::defaults(), 100);
+        home.directional_tile_feedback(Some(0), Key::Left, KeySource::Dpad, &crate::look::Look::defaults(), 130);
         assert!(home.directional_tilt.as_ref().unwrap().animating(140));
         let peak = home.tile_tilt_uniform(0, 190).unwrap();
         assert!((peak[3].asin().to_degrees() + 10.0).abs() < 0.001);

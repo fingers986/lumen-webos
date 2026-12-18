@@ -70,13 +70,15 @@ These screenshots come from the TV. The wallpaper is "Amanhecer no Hercules" by 
 
 You need a rooted LG TV with the [Homebrew Channel](https://www.webosbrew.org/), with root turned on. Lumen Native runs its TV commands as root, so it does not work without it.
 
+These Homebrew Channel steps require the fork's catalogue to be published. Until then, install the IPKs manually from a published release as described below.
+
 1. Open the Homebrew Channel on the TV, then its settings.
-2. Add this repository URL: `https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/apps.json`
+2. Add this repository URL: `https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/apps.json`
 3. Install **Lumen Native** from the Channel's app list. On the TV it is called "Home".
 4. Open it, then go to Settings > System > TV scripts and press OK. This puts the scripts Lumen Native needs on the TV and starts them. They start again at each boot.
-5. Optional: in Settings > Side apps, turn on Lumen Overlay. It brings the Guide over Live TV, Quick Settings, the screensaver over apps and the Dock, each with its own switch. It does not show in the TV's app list. The remote's buttons and the screensaver open it.
+5. Optional: install Lumen Overlay from Settings > Side apps once the fork's catalogue lists it, or install its IPK separately from the release. It brings the Guide over Live TV, Quick Settings, the screensaver over apps and the Dock, each with its own switch. It does not show in the TV's app list. The remote's buttons and the screensaver open it.
 
-The [releases page](https://github.com/samrenfrew/lumen-webos/releases) also has each `.ipk`. You can install one with [Dev Manager](https://github.com/webosbrew/dev-manager-desktop/releases) or `ares-install`.
+The [releases page](https://github.com/fingers986/lumen-webos/releases) also has each `.ipk`. You can install one with [Dev Manager](https://github.com/webosbrew/dev-manager-desktop/releases) or `ares-install`.
 
 The public build has no third-party app logos and no SF font. Apps without an icon get a plain tile, and the text uses LG's own font.
 
@@ -90,11 +92,15 @@ The scripts live in `/var/lib/homehook/` on the TV, and the Homebrew Channel sta
 
 Settings > Home and Power > Home button opens makes the Home button, Exit and Back out of an app open Lumen Native. The same page can make the TV start on Lumen Native when it is switched on.
 
-If you use [LG Input Hook](https://github.com/Simon34545/lginputhook), you can map the Home button to `com.samrenfrew.lumen.native` there instead.
+If you use [LG Input Hook](https://github.com/Simon34545/lginputhook), you can map the Home button to `com.fingers986.lumen.native` there instead.
+
+### Moving from the previous Native and Overlay IDs
+
+Install both new IPKs beside the previous Lumen apps, close the old Native, and open the new Home. The new packages keep reading the existing Lumen settings and wallpaper store. In the new Home, open **Settings > System > TV Scripts** and choose **Update** to transfer Lumen's existing Home route and switch its Overlay shortcuts. For TV Inputs, turn off **Show as TV input** in the previous Lumen before switching scripts; turn it on separately in the new Lumen if wanted. If the old Overlay is installed, install the new Overlay before this step. This does not remove old packages, reset settings, or reboot the TV. An existing Lumen power-on override targets the new ID at the next full restart; Last Input remains Last Input. Check Home, Inputs and Overlay before removing the old packages separately.
 
 ### Moving from the web Lumen
 
-Lumen Native has a new app id, `com.samrenfrew.lumen.native`, so it installs beside the web Lumen and never replaces it through a Channel update.
+Lumen Native has a new app id, `com.fingers986.lumen.native`, so it installs beside the web Lumen and never replaces it through a Channel update.
 
 - **Your settings come with you.** Both apps read the same settings file, so your apps, wallpaper, Immich server and brightness schedule are there on the first launch.
 - **Remove the old one when you are happy.** Settings > Home and Power shows an "Old Lumen" row while the web Lumen or its side apps are installed. Remove points the Home button and power-on at Lumen Native first, then uninstalls the old apps. If the TV still opens the old one at power-on, they go at the next restart.

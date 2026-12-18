@@ -43,7 +43,7 @@ check_end() { [ "$wakeuntil" = "$1" ] || exit 41; }
 
     def test_home_seen_once_then_immediate_hdmi_never_reopens_home(self):
         calls = self.run_case("""
-front=com.samrenfrew.lumen.native
+front=com.fingers986.lumen.native
 app=$front
 wake_follow
 check_end 0
@@ -124,7 +124,7 @@ wake_follow
 
     def test_a_new_wake_can_open_home_again(self):
         calls = self.run_case("""
-front=com.samrenfrew.lumen.native
+front=com.fingers986.lumen.native
 wake_follow
 check_end 0
 now=200

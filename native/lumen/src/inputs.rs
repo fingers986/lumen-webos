@@ -38,7 +38,7 @@ pub fn from_tv(input_status: &Value, has_tuner: bool) -> Vec<Input> {
         .into_iter()
         .chain(devices.into_iter().map(|d| {
             let app_id = d["appId"].as_str().unwrap_or("");
-            let icon = if app_id == crate::APP_ID {
+            let icon = if app_id == crate::APP_ID || app_id == crate::LEGACY_APP_ID {
                 LIVE_TV_ICON
             } else {
                 d["icon"].as_str().map(source_icon).unwrap_or(HDMI_ICON)
@@ -56,7 +56,13 @@ pub fn chosen(all: &[Input], ids: &[String]) -> Vec<Input> {
     if ids.is_empty() {
         return all.to_vec();
     }
-    ids.iter().filter_map(|id| all.iter().find(|input| &input.app_id == id).cloned()).collect()
+    let mut seen = std::collections::HashSet::new();
+    let new_lumen = all.iter().any(|input| input.app_id == crate::APP_ID);
+    ids.iter().filter_map(|id| {
+        let id = if new_lumen && id == crate::LEGACY_APP_ID { crate::APP_ID } else { id.as_str() };
+        let input = all.iter().find(|input| input.app_id == id)?;
+        seen.insert(id).then(|| input.clone())
+    }).collect()
 }
 
 pub fn last_read() -> Option<Vec<Input>> {
@@ -79,6 +85,17 @@ pub fn read(then: impl FnOnce(Result<Vec<Input>, String>) + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_source_order_follows_the_new_lumen_input() {
+        let lumen = |id: &str| Input { app_id: id.into(), label: "Home".into(), icon: "tv.png".into() };
+        let old = lumen(crate::LEGACY_APP_ID);
+        let new = lumen(crate::APP_ID);
+        let hdmi = Input { app_id: "com.webos.app.hdmi1".into(), label: "HDMI 1".into(), icon: HDMI_ICON.into() };
+        let saved = vec![hdmi.app_id.clone(), old.app_id.clone(), new.app_id.clone()];
+        assert_eq!(chosen(&[old.clone(), hdmi.clone()], &saved), [hdmi.clone(), old.clone()]);
+        assert_eq!(chosen(&[new.clone(), hdmi.clone(), old], &saved), [hdmi, new]);
+    }
 
     #[test]
     fn live_tv_comes_first_then_the_inputs_by_port_with_a_stand_in_icon_for_an_odd_one() {
@@ -107,8 +124,8 @@ mod tests {
     #[test]
     fn lumen_home_input_reuses_the_tv_icon_without_renaming_or_changing_other_inputs() {
         let input = json!({"devices": [
-            {"appId": crate::APP_ID, "id": "MVPD_IP-com.samrenfrew.lumen.native", "label": "Home", "port": 1,
-             "icon": "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native/icon.png"},
+            {"appId": crate::APP_ID, "id": "MVPD_IP-com.fingers986.lumen.native", "label": "Home", "port": 1,
+             "icon": "/media/developer/apps/usr/palm/applications/com.fingers986.lumen.native/icon.png"},
             {"appId": "com.webos.app.hdmi3", "id": "HDMI_3", "label": "PC", "port": 3, "icon": "pc.png"},
             {"appId": "example.app", "id": "MVPD_IP-example.app", "label": "Other", "port": 4, "icon": "hdmigeneric.png"}
         ]});

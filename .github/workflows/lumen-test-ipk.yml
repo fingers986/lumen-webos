@@ -28,6 +28,7 @@ jobs:
           test -z "$(git status --porcelain)"
           python3 tools/test/test_wake_follow.py
           python3 tools/test/test_mahta_keys.py
+          python3 tools/test/test_tv_input.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -66,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$LUMEN_BUILD_DIR"
-          files=(com.samrenfrew.lumen.native_3.2.0_arm.ipk com.samrenfrew.lumen.native.overlay_3.2.0_arm.ipk)
+          files=(com.fingers986.lumen.native_3.2.0_arm.ipk com.fingers986.lumen.native.overlay_3.2.0_arm.ipk)
           sha256sum "${files[@]}" | tee SHA256SUMS.txt
           printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT.txt
           for ipk in "${files[@]}"; do
@@ -82,7 +83,7 @@ jobs:
           d, app = Path(sys.argv[1]), sys.argv[2]
           info = json.loads((d / 'appinfo.json').read_text())
           assert (info['id'], info['version']) == (app, '3.2.0'), info
-          assert (info.get('supportGIP') is True) == (app == 'com.samrenfrew.lumen.native'), info
+          assert (info.get('supportGIP') is True) == (app == 'com.fingers986.lumen.native'), info
           f = (d / info['main']).read_bytes()
           assert f[:6] == bytes.fromhex('7f454c460101') and int.from_bytes(f[18:20], 'little') == 40, 'Expected ARMv7 ELF32'
           asset = 'chromium-browser-chrome-dark.png'

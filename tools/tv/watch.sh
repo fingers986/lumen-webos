@@ -43,7 +43,8 @@
 # Never spins: reacts only when the app changes, and at most once every 3 s. Does nothing if the app is not installed.
 # ME lists every Lumen build (stable, dev). Home opens the one that was last in front, or the first installed one in this list. The flag files in
 # /var/lib/homehook/ are shared by all of them, which is fine while only one is in front at a time.
-ME="com.samrenfrew.lumen.native com.samrenfrew.lumen com.samrenfrew.lumen.dev com.ammar027.lumen com.ammar027.lumen.dev"
+PRIMARY=com.fingers986.lumen.native
+ME="$PRIMARY com.samrenfrew.lumen.native com.samrenfrew.lumen com.samrenfrew.lumen.dev com.ammar027.lumen com.ammar027.lumen.dev"
 FRAME=com.ammar027.lumen.gallery
 LGHOME=com.webos.app.home
 FLAG=/tmp/allow_lg_home
@@ -70,7 +71,7 @@ QUICK=com.samrenfrew.lumen.quick
 NATIVE_GUIDE=com.samrenfrew.lumen.native.guide
 NATIVE_QUICK=com.samrenfrew.lumen.native.quick
 SAVER=com.samrenfrew.lumen.native.saver
-OVERLAY=com.samrenfrew.lumen.native.overlay   # Lumen Overlay: the Guide, Quick Settings, the screensaver and the Dock in one app (docs/plans/one-overlay.md)
+OVERLAY=com.fingers986.lumen.native.overlay   # Lumen Overlay: the Guide, Quick Settings, the screensaver and the Dock in one app (docs/plans/one-overlay.md)
 HOMEKEY=/var/lib/homehook/home.sh
 OVERLAY_OFF=/var/lib/homehook/overlay   # overlay-<feature>-off switches off one of Lumen Overlay's features (home-setup.sh overlay)
 LGSAVER=com.webos.app.screensaver
@@ -145,6 +146,7 @@ pick_side_apps() {
 }
 
 me_target() {
+  [ -f "$APPS/$PRIMARY/appinfo.json" ] && { echo "$PRIMARY"; return 0; }
   if [ -n "$lastme" ] && [ -d "$APPS/$lastme" ]; then echo "$lastme"; return 0; fi
   for id in $ME; do [ -d "$APPS/$id" ] && { echo "$id"; return 0; }; done
   return 1
@@ -194,7 +196,7 @@ def open_lumen_guide(app):
     return {'action': 'exec', 'command': 'luna-send -n 1 luna://com.webos.applicationManager/launch \'{"id":"%s","params":{"view":"guide"}}\'' % app}
 
 if mode == 'off':
-    old_guides = (overlay, 'com.samrenfrew.lumen.native.guide', 'com.samrenfrew.lumen.guide')
+    old_guides = (overlay, 'com.samrenfrew.lumen.native.overlay', 'com.samrenfrew.lumen.native.guide', 'com.samrenfrew.lumen.guide')
     for key in ('787', '362'):
         current = want.get(key)
         if (isinstance(current, dict) and current.get('action') == 'launch' and current.get('id') in old_guides
@@ -210,6 +212,14 @@ else:
         want['362'] = open_lumen_guide(lumen)
     else:
         want.pop('362', None)
+for key in ('787', '362'):
+    prior = binds.get(key)
+    known = (overlay, 'com.samrenfrew.lumen.native.overlay', 'com.samrenfrew.lumen.native.guide', 'com.samrenfrew.lumen.guide')
+    if prior is not None and not (
+        isinstance(prior, dict) and prior.get('action') == 'launch' and prior.get('id') in known
+        or key == '362' and any(prior == open_lumen_guide(app) for app in home_apps.split())
+    ):
+        want[key] = prior
 if want != binds:
     with open(path + '.tmp', 'w') as f: json.dump(want, f)
     import os; os.rename(path + '.tmp', path)
@@ -276,6 +286,13 @@ elif lumen:
     want['773'] = {'action': 'launch', 'id': lumen}
 else:
     want.pop('773', None)
+prev = binds.get('773')
+known_homes = ('com.fingers986.lumen.native', 'com.samrenfrew.lumen.native', 'com.samrenfrew.lumen', 'com.samrenfrew.lumen.dev', 'com.ammar027.lumen', 'com.ammar027.lumen.dev')
+if prev is not None and not (prev == script(dock_script) or isinstance(prev, dict) and prev.get('action') == 'launch' and prev.get('id') in known_homes):
+    want['773'] = prev
+prev = binds.get('139')
+if prev is not None and not (isinstance(prev, dict) and prev.get('action') == 'exec' and prev.get('command') == 'sh ' + gear_script):
+    want['139'] = prev
 if want != binds:
     with open(path + '.tmp', 'w') as f: json.dump(want, f)
     os.rename(path + '.tmp', path)

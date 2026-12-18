@@ -17,7 +17,7 @@ use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-const NATIVE_DIR: &str = "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native";
+const NATIVE_DIR: &str = "/media/developer/apps/usr/palm/applications/com.fingers986.lumen.native";
 const ROWS_EDGE: f32 = 125.0;
 const HEADER_TOP: f32 = 84.0;
 const HEADER_CONTROL_Y: f32 = HEADER_TOP + 36.0;
@@ -1545,6 +1545,9 @@ impl SettingsScreen {
                     if side.latest.is_none() {
                         return Outcome::Toast("Could not check for side app updates".into(), false);
                     }
+                    if side.latest.as_ref().is_some_and(Vec::is_empty) {
+                        return Outcome::Toast("No side apps in the release catalogue yet".into(), false);
+                    }
                     let behind = side.behind();
                     if behind.is_empty() { return Outcome::Toast("The side apps are up to date".into(), false); }
                     let expected = behind.iter().filter_map(|&app| side.latest(app).map(|r| (app, Some(r.version.clone())))).collect();
@@ -1582,7 +1585,7 @@ impl SettingsScreen {
         if !s.scripts_ready() {
             return Outcome::Toast("Install the TV scripts first, in Settings > System > TV scripts.".into(), false);
         }
-        let lumen = |app: &str| ["com.samrenfrew.lumen", "com.samrenfrew.lumen.dev", "com.samrenfrew.lumen.native"].contains(&app);
+        let lumen = |app: &str| ["com.samrenfrew.lumen", "com.samrenfrew.lumen.dev", crate::APP_ID, crate::LEGACY_APP_ID].contains(&app);
         let action = match id {
             "tv-restart" => {
                 tv::run_job(live, id, dir, Some("Requesting a TV restart…".into()), tv::Verify::None,
@@ -3148,6 +3151,19 @@ mod tests {
     }
 
     #[test]
+    fn installed_overlay_without_a_catalogue_release_is_not_up_to_date() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.tv_jobs.lock().unwrap().side = Some(tv::SideApps {
+            installed: vec![(root::SIDE_APPS[0].into(), "3.2.0".into())],
+            latest: Some(Vec::new()),
+            offline: false,
+        });
+        assert_eq!(screen.action("side-update"), Outcome::Toast("No side apps in the release catalogue yet".into(), false));
+        let options = screen.options();
+        assert_eq!(options.iter().find(|item| item.id == "side-update").unwrap().value, "No release yet");
+    }
+
+    #[test]
     fn removing_an_installed_side_app_arms_the_row_and_back_or_focus_change_cancels() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
         screen.tv_jobs.lock().unwrap().side = Some(tv::SideApps {
@@ -3182,7 +3198,7 @@ mod tests {
             ("home_dock=off\nhome_key=dock", "Lumen Overlay is still releasing the Home button. Try again in a moment."),
         ] {
             screen.tv_jobs.lock().unwrap().tv = Some(tv::parse_tv_state(&format!(
-                "scripts=installed\nhome=com.samrenfrew.lumen.native\nnative=ok\n{status}")));
+                "scripts=installed\nhome=com.fingers986.lumen.native\nnative=ok\n{status}")));
             assert_eq!(screen.action("tv-home"), Outcome::Toast(message.into(), false));
             assert!(!screen.tv_jobs.lock().unwrap().has_pending_job());
         }

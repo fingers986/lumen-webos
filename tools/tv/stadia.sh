@@ -22,11 +22,11 @@ RESTART_AFTER=3
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 # every bus call has a time limit: on 2026-11-08 an unanswered hid/connect froze the old script for good
 ls1() { t=$1; shift; timeout "$t" luna-send -n 1 "$@" </dev/null 2>/dev/null; }
-toast() { ls1 5 luna://com.webos.notification/createToast "{\"sourceId\":\"com.samrenfrew.lumen\",\"message\":\"$1\"}" >/dev/null; }
+toast() { ls1 5 luna://com.webos.notification/createToast "{\"sourceId\":\"com.fingers986.lumen.native\",\"message\":\"$1\"}" >/dev/null; }
 alert_id=""
 alert() {
   close_alert
-  alert_id=$(ls1 5 luna://com.webos.notification/createAlert "{\"sourceId\":\"com.samrenfrew.lumen\",\"title\":\"$1\",\"message\":\"$2\",\"buttons\":[{\"label\":\"OK\"}]}" \
+  alert_id=$(ls1 5 luna://com.webos.notification/createAlert "{\"sourceId\":\"com.fingers986.lumen.native\",\"title\":\"$1\",\"message\":\"$2\",\"buttons\":[{\"label\":\"OK\"}]}" \
     | sed -n 's/.*"alertId": *"\([^"]*\)".*/\1/p')
 }
 close_alert() {

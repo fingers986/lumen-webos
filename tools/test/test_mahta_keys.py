@@ -52,7 +52,7 @@ class MahtaShortcutTest(unittest.TestCase):
     def test_both_original_manual_mappings_are_preserved(self):
         original = dict(self.unrelated, **{
             "139": {"action": "replace", "keycode": 4},
-            "773": {"action": "launch", "id": "com.samrenfrew.lumen.native"},
+            "773": {"action": "launch", "id": "com.fingers986.lumen.native"},
         })
         self.write(original)
         self.apply("139", "773")

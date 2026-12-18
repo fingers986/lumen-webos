@@ -18,13 +18,13 @@ const SET_SETTINGS: &str = "luna://com.webos.settingsservice/setSystemSettings";
 const SCREEN_OFF: &str = "luna://com.webos.service.tvpower/power/turnOffScreen";
 pub const PICTURE_MODES: [&str; 7] = ["vivid", "normal", "eco", "cinema", "sports", "game", "filmMaker"];
 pub const SLEEP_MINUTES: [&str; 9] = ["off", "10", "20", "30", "60", "90", "120", "180", "240"];
-const NATIVE_DIR: &str = "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native";
+const NATIVE_DIR: &str = "/media/developer/apps/usr/palm/applications/com.fingers986.lumen.native";
 const TV_SCRIPTS: [&str; 8] = ["watch.sh", "stadia.sh", "resume.sh", "home-setup.sh", "privacy.sh", "gear.sh", "home.sh", "mahta-keys.py"];
 const BOOT_DIR: &str = "/var/lib/webosbrew/init.d";
 const BOOT_HOOK: &str = "/var/lib/webosbrew/init.d/60-homehook";
 const DEV_APPS: &str = "/media/developer/apps/usr/palm/applications";
 const WEB_APPS: [&str; 3] = ["com.samrenfrew.lumen", "com.samrenfrew.lumen.guide", "com.samrenfrew.lumen.quick"];
-pub const SIDE_APPS: [&str; 1] = ["com.samrenfrew.lumen.native.overlay"];
+pub const SIDE_APPS: [&str; 1] = [crate::side_apps::OVERLAY_APP_ID];
 const HOME_ACTIONS: [(&str, &str); 17] = [
     ("overlayGuideOn", "overlay guide on"),
     ("overlayGuideOff", "overlay guide off"),
@@ -35,9 +35,9 @@ const HOME_ACTIONS: [(&str, &str); 17] = [
     ("overlayDockOn", "overlay dock on"),
     ("overlayDockOff", "overlay dock off"),
     ("retireSide", "retire-side"),
-    ("nativeOn", "native-home on com.samrenfrew.lumen.native"),
+    ("nativeOn", "native-home on com.fingers986.lumen.native"),
     ("nativeOff", "native-home off"),
-    ("powerOnOn", "power-on on com.samrenfrew.lumen.native"),
+    ("powerOnOn", "power-on on com.fingers986.lumen.native"),
     ("powerOnOff", "power-on off"),
     ("tvInputOn", "tv-input on"),
     ("tvInputOff", "tv-input off"),
@@ -281,7 +281,7 @@ fn write_shared_file_command(name: &str, text: &str) -> Option<String> {
 }
 
 pub fn can_uninstall(id: &str) -> bool {
-    let kept = ["com.samrenfrew.lumen", "com.ammar027.lumen", "com.webos.", "com.palm.", "com.lge."];
+    let kept = ["com.fingers986.lumen", "com.samrenfrew.lumen", "com.ammar027.lumen", "com.webos.", "com.palm.", "com.lge."];
     let plain = !id.is_empty() && id.len() < 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     plain && !kept.iter().any(|k| id.starts_with(k)) && id != "org.webosbrew.hbchannel"
 }
@@ -349,7 +349,7 @@ fn tv_status_command(app_dir: &str, compare_versions: bool) -> Option<String> {
         [
             "m=0; d=0".to_string(),
             files.join("; "),
-            format!("if [ ! -d {scripts} ]; then echo scripts=unshipped; elif [ $m = 1 ]; then echo scripts=missing; {status} fi"),
+            format!("if [ ! -d {scripts} ]; then echo scripts=unshipped; elif [ $m = 1 ]; then echo scripts=missing; elif ! grep -Fxq {} {HOMEHOOK}/app-identity 2>/dev/null; then echo scripts=old; {status} fi", crate::APP_ID),
             web_state_command(),
             format!("[ -f {HOMEHOOK}/home-setup.sh ] && sh {HOMEHOOK}/home-setup.sh state"),
             home_readback_command(),
@@ -371,11 +371,18 @@ fn install_tv_scripts_command(app_dir: &str) -> Option<String> {
     }
     let scripts = format!("{app_dir}/tv");
     let copy = |from: &str, to: &str| format!("cp {from} {to}.new && chmod +x {to}.new && mv -f {to}.new {to}");
-    let mut steps = vec![format!("[ -d {scripts} ]"), format!("mkdir -p {HOMEHOOK} {BOOT_DIR}")];
+    let mut steps = vec![
+        format!("[ -d {scripts} ]"),
+        format!("if [ -f {DEV_APPS}/com.samrenfrew.lumen.native.overlay/appinfo.json ] && [ ! -f {DEV_APPS}/{}/appinfo.json ]; then echo 'Install the new Lumen Overlay before switching TV scripts.'; exit 1; fi", SIDE_APPS[0]),
+        format!("mkdir -p {HOMEHOOK} {BOOT_DIR}"),
+        format!("rm -f {HOMEHOOK}/app-identity"),
+    ];
     steps.extend(TV_SCRIPTS.iter().map(|f| copy(&format!("{scripts}/{f}"), &format!("{HOMEHOOK}/{f}"))));
     steps.push(copy(&format!("{scripts}/60-homehook"), BOOT_HOOK));
     steps.push(format!("{{ [ -f {HOMEHOOK}/hosts-extra ] || cp {scripts}/hosts-extra {HOMEHOOK}/hosts-extra; }}"));
+    steps.push(format!("sh {HOMEHOOK}/home-setup.sh migrate-id"));
     steps.push(format!("{BOOT_HOOK} restart"));
+    steps.push(format!("printf '%s\\n' {} > {HOMEHOOK}/app-identity.new && mv -f {HOMEHOOK}/app-identity.new {HOMEHOOK}/app-identity", crate::APP_ID));
     steps.push("echo installed".to_string());
     Some(steps.join(" && "))
 }
@@ -413,7 +420,7 @@ pub fn side_app_versions_read(out: &str) -> Vec<(String, String)> {
 }
 
 fn release_version_of(id: &str, url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://github.com/samrenfrew/lumen-webos/releases/download/v")?;
+    let rest = url.strip_prefix("https://github.com/fingers986/lumen-webos/releases/download/v")?;
     let (tag, file) = rest.split_once('/')?;
     let file = file.strip_prefix(id)?.strip_prefix('_')?;
     let version = file.strip_suffix("_all.ipk").or_else(|| file.strip_suffix("_arm.ipk"))?;
@@ -908,7 +915,13 @@ fn install_scripts_acknowledged(stdout: &str) -> bool {
 }
 
 pub fn install_tv_scripts(app_dir: &str, then: impl FnOnce(Result<bool, String>) + Send + 'static) {
-    run(install_tv_scripts_command(app_dir), 20000, move |out| then(out.map(|text| install_scripts_acknowledged(&text))));
+    run(install_tv_scripts_command(app_dir), 90000, move |out| then(out.and_then(|text| {
+        if install_scripts_acknowledged(&text) { return Ok(true); }
+        let message = text.lines().rev().map(str::trim).find(|line| {
+            line.starts_with("Install the new Lumen Overlay") || line.starts_with("Could not ")
+        });
+        message.map_or(Ok(false), |message| Err(message.into()))
+    })));
 }
 
 pub fn home_setup(action: &str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
@@ -1105,7 +1118,7 @@ mod tests {
     #[test]
     fn lumen_the_tvs_own_apps_and_the_homebrew_channel_are_never_uninstalled() {
         assert!(can_uninstall("bbc.iplayer.3.0"));
-        for kept in ["com.samrenfrew.lumen.native", "com.webos.app.livetv", "com.palm.app.settings", "com.lge.app.x", "org.webosbrew.hbchannel", "a;reboot", ""] {
+        for kept in ["com.fingers986.lumen.native", "com.webos.app.livetv", "com.palm.app.settings", "com.lge.app.x", "org.webosbrew.hbchannel", "a;reboot", ""] {
             assert!(!can_uninstall(kept), "{kept}");
             assert_eq!(uninstall_command(kept), None);
         }
@@ -1246,8 +1259,8 @@ mod tests {
     fn the_tv_scripts_are_read_and_installed_only_from_lumen_natives_own_folder() {
         let status = tv_status_command(NATIVE_DIR, true).unwrap();
         assert!(status.contains("sh /var/lib/homehook/privacy.sh state"));
-        assert!(install_tv_scripts_command("/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native").unwrap().ends_with("echo installed"));
-        for elsewhere in ["/tmp", "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native; reboot", ""] {
+        assert!(install_tv_scripts_command("/media/developer/apps/usr/palm/applications/com.fingers986.lumen.native").unwrap().ends_with("echo installed"));
+        for elsewhere in ["/tmp", "/media/developer/apps/usr/palm/applications/com.fingers986.lumen.native; reboot", ""] {
             assert_eq!(tv_status_command(elsewhere, true), None);
             assert_eq!(install_tv_scripts_command(elsewhere), None);
         }
@@ -1261,23 +1274,24 @@ mod tests {
         assert_eq!(home_setup_command("tvInputOff").as_deref(), Some("sh /var/lib/homehook/home-setup.sh tv-input off 2>&1; true"));
         assert_eq!(home_setup_command("nativeOff").as_deref(), Some("sh /var/lib/homehook/home-setup.sh native-home off 2>&1; true"));
         assert_eq!(privacy_command("hosts on; reboot"), None);
-        assert_eq!(home_setup_command("nativeOn").as_deref(), Some("sh /var/lib/homehook/home-setup.sh native-home on com.samrenfrew.lumen.native 2>&1; true"));
+        assert_eq!(home_setup_command("nativeOn").as_deref(), Some("sh /var/lib/homehook/home-setup.sh native-home on com.fingers986.lumen.native 2>&1; true"));
         assert_eq!(home_setup_command("native-home on com.samrenfrew.lumen"), None);
     }
 
     #[test]
     fn a_side_app_installs_only_from_this_repos_releases_with_a_proper_checksum() {
-        let id = "com.samrenfrew.lumen.native.overlay";
-        let url = "https://github.com/samrenfrew/lumen-webos/releases/download/v2.3.0/com.samrenfrew.lumen.native.overlay_2.3.0_all.ipk";
+        let id = "com.fingers986.lumen.native.overlay";
+        let url = "https://github.com/fingers986/lumen-webos/releases/download/v2.3.0/com.fingers986.lumen.native.overlay_2.3.0_all.ipk";
         let sum = "a".repeat(64);
         assert!(install_side_app_command(id, url, &sum).unwrap().contains("\"version\": *\"2.3.0\""));
-        assert_eq!(install_side_app_command(id, "https://evil.example/com.samrenfrew.lumen.native.overlay_2.3.0_all.ipk", &sum), None);
+        assert_eq!(install_side_app_command(id, "https://evil.example/com.fingers986.lumen.native.overlay_2.3.0_all.ipk", &sum), None);
+        assert_eq!(install_side_app_command(id, &url.replace("fingers986/lumen-webos", "samrenfrew/lumen-webos"), &sum), None);
         assert_eq!(install_side_app_command(id, &url.replace("overlay_", "quick_"), &sum), None);
         assert_eq!(install_side_app_command("com.samrenfrew.lumen.native.guide", &url.replace("overlay", "guide"), &sum), None);
         assert_eq!(install_side_app_command(id, url, "'; reboot"), None);
         assert_eq!(install_side_app_command("bbc.iplayer.3.0", url, &sum), None);
         assert_eq!(uninstall_side_app_command("com.webos.app.home"), None);
-        assert_eq!(side_app_versions_read("com.samrenfrew.lumen.native.overlay 1.2.3\nother.app 1.0.0\ncom.samrenfrew.lumen.native.overlay 1.x\n"), [("com.samrenfrew.lumen.native.overlay".to_string(), "1.2.3".to_string())]);
+        assert_eq!(side_app_versions_read("com.fingers986.lumen.native.overlay 1.2.3\nother.app 1.0.0\ncom.fingers986.lumen.native.overlay 1.x\n"), [("com.fingers986.lumen.native.overlay".to_string(), "1.2.3".to_string())]);
     }
 
     #[test]

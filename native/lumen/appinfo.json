@@ -1,7 +1,7 @@
 {
-  "id": "com.samrenfrew.lumen.native",
+  "id": "com.fingers986.lumen.native",
   "version": "3.2.0",
-  "vendor": "samrenfrew",
+  "vendor": "fingers986",
   "type": "native",
   "main": "lumen",
   "title": "Home",

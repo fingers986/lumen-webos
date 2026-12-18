@@ -59,7 +59,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 use util::status_kb;
 
-pub const APP_ID: &str = "com.samrenfrew.lumen.native";
+pub const APP_ID: &str = "com.fingers986.lumen.native";
+pub const LEGACY_APP_ID: &str = "com.samrenfrew.lumen.native";
 const OPEN_APPS_READ_MS: [u64; 2] = [1500, 5000];
 const WEBOS_BACK_SCANCODE: c_int = 482;
 // From LG's SDL_webOS.h and xkbcommon-webos-keysyms.h, respectively.
@@ -3315,7 +3316,7 @@ mod tests {
 
     #[test]
     fn the_view_asked_for_at_launch_is_read_from_the_app_managers_argument() {
-        assert_eq!(launch_view(r#"{"event":"launch","appId":"com.samrenfrew.lumen.native","parameters":{"view":"ambient"},"interfaceVersion":2}"#).as_deref(), Some("ambient"));
+        assert_eq!(launch_view(r#"{"event":"launch","appId":"com.fingers986.lumen.native","parameters":{"view":"ambient"},"interfaceVersion":2}"#).as_deref(), Some("ambient"));
         assert_eq!(launch_view(r#"{"event":"launch","parameters":{}}"#), None);
         assert_eq!(launch_view("--shot"), None);
     }

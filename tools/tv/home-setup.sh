@@ -43,7 +43,9 @@ export PATH="/bin:/sbin:/usr/bin:/usr/sbin:$PATH"
 
 HH="${HH:-/var/lib/homehook}"
 APPS="${APPS:-/media/developer/apps/usr/palm/applications}"
-ME="com.samrenfrew.lumen.native com.samrenfrew.lumen com.samrenfrew.lumen.dev"
+NATIVE=com.fingers986.lumen.native
+LEGACY_NATIVE=com.samrenfrew.lumen.native
+ME="$NATIVE $LEGACY_NATIVE com.samrenfrew.lumen com.samrenfrew.lumen.dev"
 LGHOME=com.webos.app.home
 STOCK="${STOCK:-/etc/palm/bootd.json}"
 OVERRIDE="${OVERRIDE:-/var/luna/preferences/bootd.json}"
@@ -56,13 +58,12 @@ STAND_IN="$HH/home-app"               # the stand-in Home app, mounted over LG H
 TAKEOVER="$HH/home-mount"          # holds the Lumen id while the takeover is on; the guard mounts again at each boot
 LGSAVER=com.webos.app.screensaver
 LGSAVER_DIR="${LGSAVER_DIR:-/usr/palm/applications/$LGSAVER}"
-OVERLAY=com.samrenfrew.lumen.native.overlay
+OVERLAY=com.fingers986.lumen.native.overlay
 OLD_SIDE="com.samrenfrew.lumen.native.guide com.samrenfrew.lumen.native.quick com.samrenfrew.lumen.native.saver"
 OVERLAY_FEATURES="guide quick saver dock"
 SAVER=com.samrenfrew.lumen.native.saver   # or Lumen Overlay when installed, which is the screensaver when launched with no mode
 SAVER_MAIN=lumen-saver
-[ -d "$APPS/com.samrenfrew.lumen.native.overlay" ] && SAVER=com.samrenfrew.lumen.native.overlay && SAVER_MAIN=lumen-overlay
-NATIVE=com.samrenfrew.lumen.native
+[ -d "$APPS/com.fingers986.lumen.native.overlay" ] && SAVER=com.fingers986.lumen.native.overlay && SAVER_MAIN=lumen-overlay
 WEB="com.samrenfrew.lumen com.samrenfrew.lumen.guide com.samrenfrew.lumen.quick"
 RETIRE="$HH/retire-web"              # there while the web Lumen waits for a restart to be uninstalled
 SAVER_COPY="$HH/saver-app"           # the side app with LG's screensaver id, mounted over LG's screensaver folder
@@ -474,6 +475,30 @@ configure_tv_input () {
   say "$success"
 }
 
+# A TV Scripts install is the explicit handoff. Do not infer enabled
+# switches from package presence, and never remove either old IPK.
+migrate_identity () {
+  installed "$NATIVE" || { say "Could not transfer Lumen: the new Native app is not installed."; return 1; }
+  if installed com.samrenfrew.lumen.native.overlay && ! installed "$OVERLAY"; then
+    say "Install the new Lumen Overlay before switching TV scripts."; return 1
+  fi
+  # TV Inputs is a separate manual toggle in each edition. Never transfer it here.
+  if [ "$(cat "$TAKEOVER" 2>/dev/null)" = "$LEGACY_NATIVE" ] || [ "$(home_now)" = "$LEGACY_NATIVE" ]; then
+    if ! native_on "$NATIVE"; then
+      installed "$LEGACY_NATIVE" && native_on "$LEGACY_NATIVE" >/dev/null
+      say "Could not move the Home button to the new Lumen."; return 1
+    fi
+  fi
+  if ours && [ "$(override_app)" = "$LEGACY_NATIVE" ]; then
+    power_on "$NATIVE" || return 1
+  fi
+  # Restage only a screensaver already enabled, using the new Overlay.
+  if [ -f "$SAVER_FLAG" ] && installed "$OVERLAY" && { ! saver_mounted || ! saver_fresh; }; then
+    saver_on || return 1
+  fi
+  return 0
+}
+
 do_guard () {
   # once per boot (/tmp is empty after a restart): note what bootd read, so Settings can say when a restart is still needed
   if [ ! -f "$LOADED" ]; then if ours; then override_app > "$LOADED"; else echo off > "$LOADED"; fi; fi
@@ -590,6 +615,7 @@ case "$1" in
   native-home) case "$2" in on) native_on "$3" ;; off) native_off ;; *) echo "usage: native-home on [app-id] | off"; exit 2 ;; esac ;;
   power-on) case "$2" in on) power_on "$3" ;; off) power_off ;; *) echo "usage: power-on on [app-id] | off"; exit 2 ;; esac ;;
   tv-input) configure_tv_input "$2" ;;
+  migrate-id) migrate_identity ;;
   saver-mount) case "$2" in on) saver_on ;; off) saver_off ;; *) echo "usage: saver-mount on | off"; exit 2 ;; esac ;;
   retire-web) retire_web ;;
   retire-side) retire_side ;;

@@ -151,8 +151,8 @@ impl AppWatch {
     }
 }
 
-pub const HIDDEN_IDS: [&str; 4] = [
-    "com.samrenfrew.lumen.native", "google.assistant.promo",
+pub const HIDDEN_IDS: [&str; 5] = [
+    crate::APP_ID, crate::LEGACY_APP_ID, "google.assistant.promo",
     "com.fingers986.lumen.shortcut.settings", "com.fingers986.lumen.shortcut.home",
 ];
 
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn lumen_itself_and_entries_with_no_id_or_title_are_left_out() {
         let apps = listed(&json!({"launchPoints": [
-            {"id": "com.samrenfrew.lumen.native", "title": "Home"},
+            {"id": "com.fingers986.lumen.native", "title": "Home"},
             {"id": "", "title": "Nameless"},
             {"id": "untitled"},
             {"id": "kept", "title": "Kept"}

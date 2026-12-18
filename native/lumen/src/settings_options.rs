@@ -17,7 +17,7 @@ pub const EYE: &str = "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 
 pub const GRID: &str = "M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z";
 pub(crate) use crate::home::{GEAR, INPUTS};
 
-const LUMEN_IDS: [&str; 3] = ["com.samrenfrew.lumen", "com.samrenfrew.lumen.dev", "com.samrenfrew.lumen.native"];
+const LUMEN_IDS: [&str; 4] = ["com.samrenfrew.lumen", "com.samrenfrew.lumen.dev", crate::APP_ID, crate::LEGACY_APP_ID];
 pub(crate) const WORKING: &str = "Working…";
 const SCRIPTS_UP_TO_DATE: &str = "Up to date";
 const SCRIPTS_INSTALLED: &str = "Installed";
@@ -460,6 +460,8 @@ fn side_rows(r: &mut Rows, facts: &Facts) {
             "Could not check".into()
         } else if side.latest.is_none() {
             (if side.offline { "Could not check" } else { "Checking" }).into()
+        } else if side.latest.as_ref().is_some_and(Vec::is_empty) {
+            "No release yet".into()
         } else if n > 0 {
             format!("Update {n} app{}", if n > 1 { "s" } else { "" })
         } else {
@@ -693,7 +695,7 @@ mod tests {
         let immich = Immich::default();
         for (power_on, loaded, label) in [
             ("off", "off", "Last Input"),
-            ("com.samrenfrew.lumen.native", "off", "Lumen (after a restart)"),
+            ("com.fingers986.lumen.native", "off", "Lumen (after a restart)"),
             ("foreign", "foreign", "Not available"),
         ] {
             let tv = TvState { scripts: "ok".into(), power_on: power_on.into(),

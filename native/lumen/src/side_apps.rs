@@ -6,7 +6,7 @@ use crate::settings::Settings;
 use crate::{note, store, ticks, App, SETTINGS_FILE};
 use serde_json::Value;
 
-pub const OVERLAY_APP_ID: &str = "com.samrenfrew.lumen.native.overlay";
+pub const OVERLAY_APP_ID: &str = "com.fingers986.lumen.native.overlay";
 const OVERLAY_PROGRAM: &str = "lumen-overlay";
 pub const IDLE_CLOSE_MS: u32 = 30_000;
 pub const CLOSE_AFTER_MS: u32 = 400;
@@ -305,15 +305,15 @@ mod tests {
     #[test]
     fn the_overlay_is_known_by_its_program_or_the_app_id_it_was_launched_as_and_the_old_side_apps_are_not() {
         assert_eq!(mode_of(&args("/apps/x/lumen-overlay", "{}")), Some(Mode::Saver));
-        assert_eq!(side_of(&args("lumen", r#"{"appId":"com.samrenfrew.lumen.native.overlay","parameters":{"mode":"guide","view":"full"}}"#)), Some(Side::Guide));
+        assert_eq!(side_of(&args("lumen", r#"{"appId":"com.fingers986.lumen.native.overlay","parameters":{"mode":"guide","view":"full"}}"#)), Some(Side::Guide));
         assert_eq!(mode_of(&args("/apps/x/lumen-guide", "{}")), None);
         assert_eq!(mode_of(&args("lumen", r#"{"appId":"com.samrenfrew.lumen.native.quick"}"#)), None);
-        assert_eq!(side_of(&args("lumen", r#"{"appId":"com.samrenfrew.lumen.native"}"#)), None);
+        assert_eq!(side_of(&args("lumen", r#"{"appId":"com.fingers986.lumen.native"}"#)), None);
     }
 
     #[test]
     fn the_mode_in_the_launch_parameters_wins_over_the_program_and_app_id() {
-        let overlay = |mode: &str| args("lumen-overlay", &format!(r#"{{"appId":"com.samrenfrew.lumen.native.overlay","parameters":{{"mode":"{mode}"}}}}"#));
+        let overlay = |mode: &str| args("lumen-overlay", &format!(r#"{{"appId":"com.fingers986.lumen.native.overlay","parameters":{{"mode":"{mode}"}}}}"#));
         assert_eq!(mode_of(&overlay("guide")), Some(Mode::Guide));
         assert_eq!(mode_of(&overlay("quick")), Some(Mode::Quick));
         assert_eq!(mode_of(&overlay("saver")), Some(Mode::Saver));
@@ -333,12 +333,12 @@ mod tests {
     #[test]
     fn the_overlay_app_with_no_mode_is_the_screensaver() {
         assert_eq!(mode_of(&args("lumen-overlay", "{}")), Some(Mode::Saver));
-        assert_eq!(mode_of(&args("lumen", r#"{"appId":"com.samrenfrew.lumen.native.overlay","parameters":{}}"#)), Some(Mode::Saver));
+        assert_eq!(mode_of(&args("lumen", r#"{"appId":"com.fingers986.lumen.native.overlay","parameters":{}}"#)), Some(Mode::Saver));
     }
 
     #[test]
     fn home_stays_home_whatever_mode_it_is_asked_for() {
-        assert_eq!(mode_of(&args("lumen", r#"{"appId":"com.samrenfrew.lumen.native","parameters":{"mode":"quick"}}"#)), None);
+        assert_eq!(mode_of(&args("lumen", r#"{"appId":"com.fingers986.lumen.native","parameters":{"mode":"quick"}}"#)), None);
         assert_eq!(mode_of(&args("lumen", "--shot")), None);
     }
 

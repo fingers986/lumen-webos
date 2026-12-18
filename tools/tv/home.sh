@@ -5,8 +5,8 @@
 # closes. With Lumen or LG Home in front it opens Lumen as before. Over any other app it goes to Lumen Overlay, named in "app": the
 # Dock opens and starts on that app, a press over the Dock opens Lumen, and one over the Guide or Quick Settings switches to the Dock.
 # One TV query only (the app in front, about 30 ms), as the press waits for it.
-HOME_ID=com.samrenfrew.lumen.native
-OVERLAY=com.samrenfrew.lumen.native.overlay
+HOME_ID=com.fingers986.lumen.native
+OVERLAY=com.fingers986.lumen.native.overlay
 LAUNCH=luna://com.webos.applicationManager/launch
 up=0
 for f in /tmp/lumen-saver-*/showing; do
@@ -23,7 +23,7 @@ if [ "$up" = 0 ] && [ -f /var/lib/homehook/overlay-dock-off ]; then
   exec luna-send -n 1 "$LAUNCH" "{\"id\":\"$HOME_ID\"}" </dev/null >/dev/null 2>&1
 fi
 [ "$up" = 1 ] || case "$app" in
-  ''|com.samrenfrew.lumen|com.samrenfrew.lumen.*|com.webos.app.home) exec luna-send -n 1 $LAUNCH "{\"id\":\"$HOME_ID\"}" </dev/null >/dev/null 2>&1 ;;
+  ''|com.samrenfrew.lumen|com.samrenfrew.lumen.*|com.fingers986.lumen.*|com.webos.app.home) exec luna-send -n 1 $LAUNCH "{\"id\":\"$HOME_ID\"}" </dev/null >/dev/null 2>&1 ;;
 esac
 printf '%s' "$app" | grep -qE '^[A-Za-z0-9._-]+$' || app=""
 

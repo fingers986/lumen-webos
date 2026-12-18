@@ -1,7 +1,7 @@
 {
-  "id": "com.samrenfrew.lumen.native.overlay",
+  "id": "com.fingers986.lumen.native.overlay",
   "version": "3.0.0",
-  "vendor": "samrenfrew",
+  "vendor": "fingers986",
   "type": "native",
   "main": "lumen-overlay",
   "title": "Lumen Overlay",

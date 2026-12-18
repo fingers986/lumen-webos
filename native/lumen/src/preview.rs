@@ -3,7 +3,8 @@ use serde_json::{json, Value};
 
 const BROADCAST: &str = "luna://com.webos.service.utp.broadcast";
 const MUTES: &str = "luna://com.webos.service.avmutemanager/listMuteStatus";
-const APP_ID: &str = "com.samrenfrew.lumen.native";
+const APP_ID: &str = "com.fingers986.lumen.native";
+const LEGACY_APP_ID: &str = "com.samrenfrew.lumen.native";
 const LIVE_TV_APP_ID: &str = "com.webos.app.livetv";
 pub const DWELL_MS: u32 = 600;
 const SETTLE_MS: u32 = 4000;

@@ -7,7 +7,7 @@ Usage: gen_hbc_repo.py [--keep <old-dir> <id>[,<id>...]] <base-url-of-out-dir> <
 stays installable from the Channel. Apps in LISTED_AS get that name in the Channel; on the TV they keep their appinfo.json title."""
 import hashlib, json, os, shutil, sys
 LISTED_AS = {
-    'com.samrenfrew.lumen.native': 'Lumen Native',
+    'com.fingers986.lumen.native': 'Lumen Native',
     'com.samrenfrew.lumen': 'Lumen (old web version)',
     'com.samrenfrew.lumen.guide': 'Lumen Guide (old web version)',
     'com.samrenfrew.lumen.quick': 'Lumen Quick Settings (old web version)',
@@ -41,7 +41,7 @@ for i in range(0, len(apps), 3):
     manifest = {
         'id': app_id, 'version': info['version'], 'type': info.get('type', 'web'), 'title': info['title'],
         'appDescription': info.get('appDescription', ''), 'iconUri': f'{base}/{app_id}.png',
-        'sourceUrl': 'https://github.com/samrenfrew/lumen-webos', 'rootRequired': True,
+        'sourceUrl': 'https://github.com/fingers986/lumen-webos', 'rootRequired': True,
         'ipkUrl': ipk_url, 'ipkHash': {'sha256': hashlib.sha256(open(ipk, 'rb').read()).hexdigest()}, 'ipkSize': os.path.getsize(ipk),
     }
     packages.append(entry(manifest, f'{app_id}.manifest.json'))

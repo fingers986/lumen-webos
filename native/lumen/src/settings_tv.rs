@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 const INPUT_STATUS: &str = "luna://com.webos.service.eim/getAllInputStatus";
 const APP_LOAD_STATUS: &str = "luna://com.webos.applicationManager/getAppLoadStatus";
 const LIVE_TV: &str = "com.webos.app.livetv";
-// Temporarily disconnect discovery. Leave the release source here for re-enabling.
-const SIDE_LISTING: Option<&str> = None;
-// const SIDE_LISTING: Option<&str> = Some("https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/apps.json");
+// The fork's release catalogue supplies the exact IPK URL and checksum.
+const SIDE_LISTING: Option<&str> = Some("https://raw.githubusercontent.com/fingers986/lumen-webos/hbc-repo/stable/apps.json");
 // Pause background version comparisons, not the explicit install readback.
 const AUTO_COMPARE_TV_SCRIPTS: bool = false;
 const VERIFY_FAILED: &str = "Couldn’t verify the change on the TV";
@@ -477,9 +476,9 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 fn tv_matches(action: &str, raw: &str, state: &TvState) -> bool {
     let see = |key, want: &str| field(raw, key).is_some_and(|v| v.eq_ignore_ascii_case(want));
     match action {
-        "nativeOn" => state.home == "com.samrenfrew.lumen.native",
+        "nativeOn" => state.home == "com.fingers986.lumen.native",
         "nativeOff" => state.lg_home_restored(),
-        "powerOnOn" => state.power_on == "com.samrenfrew.lumen.native",
+        "powerOnOn" => state.power_on == "com.fingers986.lumen.native",
         "powerOnOff" => state.power_on == "off",
         "tvInputOn" => state.tv_input == Some(true),
         "tvInputOff" => state.tv_input == Some(false),
@@ -606,7 +605,9 @@ fn verify_job(shared: Shared, epoch: u64, dir: String, verify: Verify, command: 
                     // Retry the read, never the install or watcher restart.
                     return delay_verification(shared, epoch, dir, Verify::Scripts, command);
                 }
-                let (text, error) = scripts_result(!command.1, state.as_ref());
+                let (text, error) = if command.1 && (command.0.starts_with("Install the new Lumen Overlay") || command.0.starts_with("Could not ") && command.0 != "Could not install the TV scripts") {
+                    command
+                } else { scripts_result(!command.1, state.as_ref()) };
                 finish(&shared, epoch, Some(Readback::Tv(state)), text, error);
             });
         }
@@ -797,7 +798,7 @@ lg-home: LG Home opened
             raw.replace("home_dock=off", "home_dock=on"),
             raw.replace("home_route=unmounted", "home_route=override"),
             raw.replace("LG Electronics", "Lumen"),
-            raw.replace("home=\n", "home=com.samrenfrew.lumen.native\n"),
+            raw.replace("home=\n", "home=com.fingers986.lumen.native\n"),
             "scripts=installed\nhome=com.webos.app.home\n".into(),
         ] {
             assert!(!tv_matches("nativeOff", &raw, &parse_tv_state(&raw)), "{raw}");
@@ -835,7 +836,7 @@ tv_input=on")))), Some(true));
     #[test]
     fn tv_input_status_is_not_inferred_from_power_on_policy() {
         assert_eq!(parse_tv_state("poweron=off\ntv_input=on\n").tv_input, Some(true));
-        assert_eq!(parse_tv_state("poweron=com.samrenfrew.lumen.native\ntv_input=off\n").tv_input, Some(false));
+        assert_eq!(parse_tv_state("poweron=com.fingers986.lumen.native\ntv_input=off\n").tv_input, Some(false));
         assert_eq!(parse_tv_state("poweron=off\ntv_input=unknown\n").tv_input, None);
     }
 
@@ -854,12 +855,12 @@ tv_input=on")))), Some(true));
     #[test]
     fn a_side_app_is_behind_only_when_a_newer_release_is_listed() {
         let listing = json!({"packages": [
-            {"id": "com.samrenfrew.lumen.native.overlay", "manifest": {"version": "1.10.0", "ipkUrl": "u", "ipkHash": {"sha256": "s"}}},
+            {"id": "com.fingers986.lumen.native.overlay", "manifest": {"version": "1.10.0", "ipkUrl": "u", "ipkHash": {"sha256": "s"}}},
             {"id": "com.samrenfrew.lumen.native.guide", "manifest": {"version": "9.0.0", "ipkUrl": "u", "ipkHash": {"sha256": "s"}}},
             {"id": "someone.else", "manifest": {"version": "9.0.0", "ipkUrl": "u", "ipkHash": {"sha256": "s"}}}
         ]});
-        let behind = |have: &str| SideApps { installed: vec![("com.samrenfrew.lumen.native.overlay".into(), have.into())], latest: Some(releases_in(&listing)), offline: false }.behind();
-        assert_eq!(behind("1.9.3"), ["com.samrenfrew.lumen.native.overlay"]);
+        let behind = |have: &str| SideApps { installed: vec![("com.fingers986.lumen.native.overlay".into(), have.into())], latest: Some(releases_in(&listing)), offline: false }.behind();
+        assert_eq!(behind("1.9.3"), ["com.fingers986.lumen.native.overlay"]);
         assert!(behind("1.10.0").is_empty());
     }
 
@@ -875,8 +876,8 @@ tv_input=on")))), Some(true));
         let reply = json!({"devices": [
             {"id": "HDMI_3", "label": "HDMI 3", "port": 3, "appId": "com.webos.app.hdmi3", "icon": "HDMI_3.png"},
             {"id": "HDMI_1", "label": "Chromecast", "port": 1, "appId": "com.webos.app.hdmi1", "icon": "../x.png"},
-            {"id": "MVPD_IP-com.samrenfrew.lumen.native", "label": "Home", "port": 1, "appId": crate::APP_ID,
-             "icon": "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native/icon.png"},
+            {"id": "MVPD_IP-com.fingers986.lumen.native", "label": "Home", "port": 1, "appId": crate::APP_ID,
+             "icon": "/media/developer/apps/usr/palm/applications/com.fingers986.lumen.native/icon.png"},
             {"id": "X", "label": "", "port": 2, "appId": "com.webos.app.x"}
         ]});
         let labels: Vec<(String, String)> = inputs_from(&reply, true).into_iter().map(|i| (i.label, i.icon)).collect();
