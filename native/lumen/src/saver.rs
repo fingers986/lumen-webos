@@ -101,6 +101,7 @@ pub struct Setup {
     pub wants: Wants,
     pub seconds: u32,
     pub night: bool,
+    pub print_photos: bool,
     pub reduce_motion: bool,
     pub alone: bool,
     pub fetch: bool,
@@ -162,13 +163,15 @@ pub fn clock_spot(d: &mut Draw, weather: Option<&Weather>, forecast: Forecast, u
 }
 
 pub(crate) fn draw_idle_right(d: &mut Draw, date: &str, weather: Option<&Weather>, alpha: f32) {
-    if alpha <= 0.0 { return; }
-    if let Some(t) = d.text(date, &LINE) {
-        t.draw(d, RIGHT - t.advance, DATE_BASELINE, alpha);
-    }
-    if let Some(weather) = weather {
-        draw_weather_right(d, weather, alpha);
-    }
+    d.photo_readout(|d| {
+        if alpha <= 0.0 { return; }
+        if let Some(t) = d.text(date, &LINE) {
+            t.draw(d, RIGHT - t.advance, DATE_BASELINE, alpha);
+        }
+        if let Some(weather) = weather {
+            draw_weather_right(d, weather, alpha);
+        }
+    });
 }
 
 fn draw_weather_right(d: &mut Draw, w: &Weather, alpha: f32) -> f32 {
@@ -445,7 +448,12 @@ impl Saver {
     fn zoomed(&self, picture: Tex, since: u32, now: u32, alpha: f32, d: &Draw) {
         let grown = if self.setup.reduce_motion { 0.0 } else { zoom_after(now.saturating_sub(since)) };
         let (w, h) = (DESIGN_W * (1.0 + grown), DESIGN_H * (1.0 + grown));
-        d.picture(picture, (DESIGN_W - w) / 2.0, (DESIGN_H - h) / 2.0, w, h, alpha);
+        let (x, y) = ((DESIGN_W - w) / 2.0, (DESIGN_H - h) / 2.0);
+        if self.setup.print_photos {
+            d.printed_photo(picture, [x, y, w, h], alpha);
+        } else {
+            d.picture(picture, x, y, w, h, alpha);
+        }
     }
 
     pub fn let_go(&mut self, d: &mut Draw) {
@@ -606,89 +614,83 @@ impl Saver {
     }
 
     fn draw_status(&mut self, d: &mut Draw, alpha: f32) {
-        let (time, period, date) = self.clock.clone();
-        let time_style = if d.fonts.is_sf("600-clock") { TIME } else { TIME_TNUM };
-        if self.forecast == Forecast::Large {
-            if let Some(w) = self.weather.clone() {
-                let hours = weather::hours_ahead(&w, self.unix_now, LARGE_HOURS);
-                let large = (!hours.is_empty()).then(|| Large::lay_out(d, &w, &hours, self.twenty_four_hour));
-                let clock_baseline = clock_spot(d, Some(&w), self.forecast, self.unix_now, self.twenty_four_hour).1;
-                if let Some(t) = d.text(&time, &time_style) {
-                    t.draw(d, CLOCK_LEFT, clock_baseline, alpha);
-                    if let Some(p) = d.text(&period, &PERIOD) {
-                        p.draw(d, CLOCK_LEFT + t.advance + PERIOD_GAP, clock_baseline - 3.0, alpha);
+        d.photo_readout(|d| {
+            let (time, period, date) = self.clock.clone();
+            let time_style = if d.fonts.is_sf("600-clock") { TIME } else { TIME_TNUM };
+            if self.forecast == Forecast::Large {
+                if let Some(w) = self.weather.clone() {
+                    let hours = weather::hours_ahead(&w, self.unix_now, LARGE_HOURS);
+                    let large = (!hours.is_empty()).then(|| Large::lay_out(d, &w, &hours, self.twenty_four_hour));
+                    let clock_baseline = clock_spot(d, Some(&w), self.forecast, self.unix_now, self.twenty_four_hour).1;
+                    if let Some(t) = d.text(&time, &time_style) {
+                        t.draw(d, CLOCK_LEFT, clock_baseline, alpha);
+                        if let Some(p) = d.text(&period, &PERIOD) {
+                            p.draw(d, CLOCK_LEFT + t.advance + PERIOD_GAP, clock_baseline - 3.0, alpha);
+                        }
                     }
+                    if let Some(t) = d.text(&date, &LINE) {
+                        t.draw(d, LEFT + 2.0, BOTTOM - DATE_LINE + baseline_in(32, DATE_LINE), alpha);
+                    }
+                    if let Some(l) = large {
+                        l.draw(d, &w, &hours, self.twenty_four_hour, RIGHT, BOTTOM - 8.0, alpha);
+                    }
+                    return;
                 }
-                if let Some(t) = d.text(&date, &LINE) {
-                    t.draw(d, LEFT + 2.0, BOTTOM - DATE_LINE + baseline_in(32, DATE_LINE), alpha);
+            }
+            let mut clock_w = 0.0;
+            if let Some(t) = d.text(&time, &time_style) {
+                t.draw(d, CLOCK_LEFT, CLOCK_BASELINE, alpha);
+                clock_w = t.advance;
+                if let Some(p) = d.text(&period, &PERIOD) {
+                    p.draw(d, CLOCK_LEFT + t.advance + PERIOD_GAP, PERIOD_BASELINE, alpha);
+                    clock_w += PERIOD_GAP + p.advance;
                 }
-                if let Some(l) = large {
-                    l.draw(d, &w, &hours, self.twenty_four_hour, RIGHT, BOTTOM - 8.0, alpha);
-                }
+            }
+            let mut row_w = 0.0f32;
+            if let Some(t) = d.text(&date, &LINE) {
+                t.draw(d, RIGHT - t.advance, DATE_BASELINE, alpha);
+                row_w = t.advance;
+            }
+            let large = self.forecast == Forecast::Large;
+            if let Some(w) = self.weather.clone().filter(|_| self.weather_line && !large) {
+                row_w = row_w.max(draw_weather_right(d, &w, alpha));
+            }
+            let Some(w) = self.weather.clone().filter(|_| self.forecast != Forecast::Off) else { return };
+            let hours = weather::hours_ahead(&w, self.unix_now, CAST_HOURS);
+            if hours.is_empty() {
                 return;
             }
-        }
-        let mut clock_w = 0.0;
-        if let Some(t) = d.text(&time, &time_style) {
-            t.draw(d, CLOCK_LEFT, CLOCK_BASELINE, alpha);
-            clock_w = t.advance;
-            if let Some(p) = d.text(&period, &PERIOD) {
-                p.draw(d, CLOCK_LEFT + t.advance + PERIOD_GAP, PERIOD_BASELINE, alpha);
-                clock_w += PERIOD_GAP + p.advance;
+            let cast_w = hours.len() as f32 * (CAST_COL + CAST_GAP) - CAST_GAP;
+            let free = (RIGHT - LEFT) - (clock_w - 6.0) - (cast_w + 48.0) - row_w;
+            let left = LEFT + (clock_w - 6.0) + free / 2.0 + 24.0;
+            let top = ROW_BOTTOM - CAST_HEIGHT;
+            for (i, hour) in hours.iter().enumerate() {
+                let centre = left + i as f32 * (CAST_COL + CAST_GAP) + CAST_COL / 2.0;
+                let icon = d.glyph(weather::icon(hour.kind, hour.day), CAST_ICON as i32, 1.8);
+                d.inked_picture(icon, centre - CAST_ICON / 2.0, top + 1.0, CAST_ICON, CAST_ICON, [0.0, 0.0, 0.0, 0.35 * alpha]);
+                d.inked_picture(icon, centre - CAST_ICON / 2.0, top, CAST_ICON, CAST_ICON, [1.0, 1.0, 1.0, alpha]);
+                if let Some(t) = d.text(&format!("{}°", hour.temp), &CAST_TEMP) {
+                    t.draw(d, centre - t.advance / 2.0, top + 57.4, alpha);
+                }
+                if let Some(t) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &CAST_TIME) {
+                    t.draw(d, centre - t.advance / 2.0, top + 85.8, alpha * 0.6);
+                }
+                let pill_y = ROW_BOTTOM - 5.0;
+                Self::pill(d, centre - 22.0, pill_y, 44.0, [1.0, 1.0, 1.0], 0.24 * alpha);
+                if hour.rain > 0 {
+                    let strength = if hour.rain >= RAIN_LIKELY { 1.0 } else { 0.6 };
+                    Self::pill(d, centre - 22.0, pill_y, (44.0 * hour.rain.min(100) as f32 / 100.0).max(5.0), RAIN_BLUE, strength * alpha);
+                }
             }
-        }
-        let mut row_w = 0.0f32;
-        if let Some(t) = d.text(&date, &LINE) {
-            t.draw(d, RIGHT - t.advance, DATE_BASELINE, alpha);
-            row_w = t.advance;
-        }
-        let large = self.forecast == Forecast::Large;
-        if let Some(w) = self.weather.clone().filter(|_| self.weather_line && !large) {
-            row_w = row_w.max(draw_weather_right(d, &w, alpha));
-        }
-        let Some(w) = self.weather.clone().filter(|_| self.forecast != Forecast::Off) else { return };
-        let hours = weather::hours_ahead(&w, self.unix_now, CAST_HOURS);
-        if hours.is_empty() {
-            return;
-        }
-        let cast_w = hours.len() as f32 * (CAST_COL + CAST_GAP) - CAST_GAP;
-        let free = (RIGHT - LEFT) - (clock_w - 6.0) - (cast_w + 48.0) - row_w;
-        let left = LEFT + (clock_w - 6.0) + free / 2.0 + 24.0;
-        let top = ROW_BOTTOM - CAST_HEIGHT;
-        for (i, hour) in hours.iter().enumerate() {
-            let centre = left + i as f32 * (CAST_COL + CAST_GAP) + CAST_COL / 2.0;
-            let icon = d.glyph(weather::icon(hour.kind, hour.day), CAST_ICON as i32, 1.8);
-            d.inked_picture(icon, centre - CAST_ICON / 2.0, top + 1.0, CAST_ICON, CAST_ICON, [0.0, 0.0, 0.0, 0.35 * alpha]);
-            d.inked_picture(icon, centre - CAST_ICON / 2.0, top, CAST_ICON, CAST_ICON, [1.0, 1.0, 1.0, alpha]);
-            if let Some(t) = d.text(&format!("{}°", hour.temp), &CAST_TEMP) {
-                t.draw(d, centre - t.advance / 2.0, top + 57.4, alpha);
-            }
-            if let Some(t) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &CAST_TIME) {
-                t.draw(d, centre - t.advance / 2.0, top + 85.8, alpha * 0.6);
-            }
-            let pill_y = ROW_BOTTOM - 5.0;
-            Self::pill(d, centre - 22.0, pill_y, 44.0, [1.0, 1.0, 1.0], 0.24 * alpha);
-            if hour.rain > 0 {
-                let strength = if hour.rain >= RAIN_LIKELY { 1.0 } else { 0.6 };
-                Self::pill(d, centre - 22.0, pill_y, (44.0 * hour.rain.min(100) as f32 / 100.0).max(5.0), RAIN_BLUE, strength * alpha);
-            }
-        }
+        });
     }
 
     fn rect(d: &Draw, (x, y, w, h): (f32, f32, f32, f32), radius: f32, ink: [f32; 3], alpha: f32) {
-        d.p.fill.activate();
-        d.p.fill.set4(c"u_box", x, y, w, h);
-        d.p.fill.set1(c"u_radius", radius);
-        d.p.fill.set4(c"u_ink", ink[0], ink[1], ink[2], alpha);
-        d.gfx.quad(&d.p.fill, x, y, w, h);
+        d.fill(x, y, w, h, radius, [ink[0], ink[1], ink[2], alpha]);
     }
 
     fn pill(d: &Draw, x: f32, y: f32, w: f32, ink: [f32; 3], alpha: f32) {
-        d.p.fill.activate();
-        d.p.fill.set4(c"u_box", x, y, w, 5.0);
-        d.p.fill.set1(c"u_radius", 2.5);
-        d.p.fill.set4(c"u_ink", ink[0], ink[1], ink[2], alpha);
-        d.gfx.quad(&d.p.fill, x, y, w, 5.0);
+        d.fill(x, y, w, 5.0, 2.5, [ink[0], ink[1], ink[2], alpha]);
     }
 }
 
@@ -800,7 +802,7 @@ mod tests {
 
     fn saver_with_photo() -> Saver {
         let wants = Wants { immich: false, sources: String::new(), recent_days: 0, picks: Vec::new() };
-        let setup = Setup { app_dir: String::new(), wants, seconds: 30, night: false, reduce_motion: true, alone: false, fetch: false };
+        let setup = Setup { app_dir: String::new(), wants, seconds: 30, night: false, print_photos: true, reduce_motion: true, alone: false, fetch: false };
         let mut saver = Saver::new(setup, Arc::new(|_, _| {}), 0);
         saver.shown.tex = 1;
         saver.shown_at = Some(0);

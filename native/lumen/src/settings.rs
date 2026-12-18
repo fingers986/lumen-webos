@@ -7,6 +7,38 @@ pub enum ClockFormat {
     TwentyFour,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PrintLook {
+    Off,
+    #[default]
+    Ambient,
+    All,
+}
+
+impl PrintLook {
+    pub(crate) const OPTIONS: [(&'static str, Self); 3] = [
+        ("Off", Self::Off), ("Idle & Screensaver", Self::Ambient), ("All", Self::All),
+    ];
+
+    pub(crate) fn from_config(saved: &Value) -> Self {
+        match saved["printLookMode"].as_str() {
+            Some("off") => Self::Off,
+            Some("ambient") => Self::Ambient,
+            Some("all" | "wallpaper") => Self::All,
+            // The legacy switch could add Home to the existing ambient effect.
+            _ if saved["printLook"].as_bool() == Some(true) => Self::All,
+            _ => Self::default(),
+        }
+    }
+
+    pub(crate) fn value(self) -> &'static str {
+        match self { Self::Off => "off", Self::Ambient => "ambient", Self::All => "all" }
+    }
+
+    pub(crate) fn wallpaper(self) -> bool { self == Self::All }
+    pub(crate) fn ambient(self) -> bool { matches!(self, Self::Ambient | Self::All) }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub app_ids: Vec<String>,
@@ -23,7 +55,7 @@ pub struct Settings {
     pub home_forecast: Forecast,
     pub weather_city: String,
     pub captions: bool,
-    pub print_look: bool,
+    pub print_look: PrintLook,
     pub hide_names: bool,
     pub show_recents: bool,
     pub folders: Vec<Folder>,
@@ -118,7 +150,7 @@ impl Settings {
             home_forecast: Forecast::Off,
             weather_city: String::new(),
             captions: true,
-            print_look: false,
+            print_look: PrintLook::default(),
             hide_names: false,
             show_recents: true,
             folders: Vec::new(),
@@ -180,7 +212,7 @@ impl Settings {
             },
             weather_city: saved["weatherCity"].as_str().unwrap_or("").to_string(),
             captions: saved["wallpaperCaptions"].as_bool() != Some(false),
-            print_look: saved["printLook"].as_bool() == Some(true),
+            print_look: PrintLook::from_config(saved),
             hide_names: saved["hideNames"].as_bool() == Some(true),
             show_recents: saved["showRecents"].as_bool() != Some(false),
             folders: saved["folders"].as_array().map_or_else(Vec::new, |all| {

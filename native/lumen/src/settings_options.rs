@@ -1,4 +1,5 @@
 use crate::settings_tv::{side_title, Immich, SideApps, Test, TvState};
+use crate::settings::PrintLook;
 use serde_json::{json, Value};
 
 pub const HOUSE: &str = "M3 11.5 12 4l9 7.5M5.5 9.8V20h13V9.8M10 20v-6h4v6";
@@ -232,9 +233,11 @@ pub fn options(config: &Value, facts: &Facts) -> Vec<Opt> {
         r.switch("wp-new", Group::Wallpaper, "New picture on startup", "Opens on another of your pictures each time. Off, it opens on the last one it showed.", "wpNewOnLaunch", true);
     }
     r.named("night-dim", Group::Wallpaper, "Dim the wallpaper", "A darker wallpaper, easier on the eyes in a dark room. At night: between 7 pm and 6 am.", &["Off", "At night", "Always"], &["off", "night", "always"], "wallpaperDim", "off");
-    if kind != "plain" {
-        r.switch("print-look", Group::Wallpaper, "Print look", "Pictures look printed on paper rather than lit up: a little darker, a faint cream tint, and light falling from the top left.", "printLook", false);
-    }
+    r.listed("print-look", Group::Wallpaper, "Print Look",
+        "Choose which pictures look printed on paper. All includes Home, Idle and Screensaver. Clock, weather and captions keep their own finish.",
+        PrintLook::OPTIONS.iter().map(|(label, _)| label.to_string()).collect(),
+        PrintLook::OPTIONS.iter().map(|(_, mode)| json!(mode.value())).collect(),
+        json!(PrintLook::from_config(c).value()));
 
     let saver_on = flag(c, "ambientOn", false);
     r.listed("ambient-on", Group::Screensaver, "Screensaver", "Enabled: this app's screensaver replaces the TV's, a slow crossfade of pictures with the clock; any key returns to the home screen. Disabled: the TV's default LG screensaver runs. The TV's own auto power-off still applies.", words(&["Enabled", "Disabled"]), vec![json!("on"), json!("off")], json!(if saver_on { "on" } else { "off" }));
@@ -449,7 +452,6 @@ pub fn switched(id: &str, config: &Value) -> Option<Vec<(String, Value)>> {
         "hide-names" => ("hideNames", false),
         "show-recents" => ("showRecents", true),
         "wallpaper-captions" => ("wallpaperCaptions", true),
-        "print-look" => ("printLook", false),
         "show-weather" => ("showWeather", true),
         "wp-new" => ("wpNewOnLaunch", true),
         "reduce-motion" => ("reduceMotion", false),
@@ -504,6 +506,7 @@ pub fn chosen(opt: &Opt, index: usize, config: &Value, cities: &[City]) -> Resul
         "brightness-on" => one("brightnessOn", json!(v == "on")),
         "wp-type" => one("wallpaperType", value),
         "night-dim" => one("wallpaperDim", value),
+        "print-look" => one("printLookMode", value),
         "saver-show" => one("saverShow", value),
         "ambient-brightness" => one("ambientBrightness", value),
         "clock-format" => one("clockFormat", value),
@@ -589,10 +592,29 @@ mod tests {
         assert_eq!(find(&migrated, "home-dock-idle").value, "After idle");
         assert_eq!(find(&migrated, "home-dock-idle").group, Group::Home);
         assert_eq!(find(&all, "night-dim").value, "Off");
-        assert_eq!(find(&all, "print-look").value, "Off");
-        assert_eq!(switched("print-look", &json!({})), Some(vec![("printLook".to_string(), json!(true))]));
+        assert_eq!(find(&all, "print-look").value, "Idle & Screensaver");
         assert!(all.iter().all(|o| o.id != "show-ampm"));
         assert_eq!(find(&all, "tv-home").value, "Not on a TV");
+    }
+
+    #[test]
+    fn print_look_is_a_three_choice_page_even_with_a_plain_wallpaper() {
+        let immich = Immich::default();
+        let config = json!({"wallpaperType":"plain","printLook":true});
+        let opts = options(&config, &facts(&immich, &[]));
+        let opt = find(&opts, "print-look");
+        assert!(opt.opens_a_page());
+        assert_eq!(opt.value, "All");
+        for (index, (label, mode)) in PrintLook::OPTIONS.iter().enumerate() {
+            assert_eq!(chosen(opt, index, &config, &[]), Ok(vec![("printLookMode".into(), json!(mode.value()))]));
+            let saved = json!({"printLook":true,"printLookMode":mode.value()});
+            assert_eq!(PrintLook::from_config(&saved), *mode);
+            assert_eq!(find(&options(&saved, &facts(&immich, &[])), "print-look").value, *label);
+            assert_eq!((mode.wallpaper(), mode.ambient()), [(false, false), (false, true), (true, true)][index]);
+        }
+        assert_eq!(PrintLook::from_config(&json!({"printLook":false})), PrintLook::Ambient);
+        assert_eq!(PrintLook::from_config(&json!({"printLookMode":"wallpaper"})), PrintLook::All);
+        assert_eq!(switched("print-look", &config), None);
     }
 
     #[test]

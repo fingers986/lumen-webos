@@ -154,9 +154,10 @@ impl Curtain {
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         }
-        d.cover_veil(shown);
         if settings_backdrop {
-            SettingsScreen::dim_backdrop(d, shown);
+            d.cover_settings(shown);
+        } else {
+            d.cover_veil(shown);
         }
         if self.leaving.is_some() {
             return d.picture_part(self.layer, WHOLE, [0.0, d.look.screen_drop * (1.0 - shown), DESIGN_W, DESIGN_H], shown);

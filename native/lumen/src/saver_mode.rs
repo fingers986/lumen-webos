@@ -27,6 +27,7 @@ impl App {
             wants: wants(&self.settings),
             seconds: self.settings.saver_seconds,
             night: self.is_night(),
+            print_photos: self.settings.print_look.ambient(),
             reduce_motion: self.settings.reduce_motion,
             alone: self.alone,
             fetch,

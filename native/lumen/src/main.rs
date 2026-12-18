@@ -548,6 +548,7 @@ impl App {
     }
 
     fn show_wallpaper(&mut self) {
+        self.home.print_idle = self.settings.print_look.ambient();
         if self.settings.wallpaper_type == "plain" {
             self.home.night = self.is_night();
             self.home.print = false;
@@ -563,7 +564,7 @@ impl App {
         let from_store = kept.is_some();
         let Some(picture) = kept.or_else(|| decoded(&bundled)) else { return note!("wallpaper: none could be read") };
         self.home.night = self.is_night();
-        self.home.print = self.settings.print_look;
+        self.home.print = self.settings.print_look.wallpaper();
         let fade = self.shown_once;
         self.home.set_wallpaper(&mut self.draw, &picture, fade, ticks());
         let listed = std::fs::read_to_string(format!("{}/assets/wallpapers.tsv", self.draw.app_dir)).unwrap_or_default();
@@ -2282,6 +2283,7 @@ impl App {
 
     fn draw_frame(&mut self, now: u32) {
         self.draw.veil_fade = self.home.cover_wallpaper_fade_at(now);
+        self.draw.settings_ambient = self.home.settings_ambient_at(now);
         if self.saver.is_some() {
             return self.draw_saver(now);
         }

@@ -503,7 +503,7 @@ pub struct ControlCenter {
     open_x: Spring,
     open_y: Spring,
     shown: Spring,
-    ink: Spring,
+    input_ink: Spring,
     rows_in: Vec<Spring>,
     look: Look,
     bottom_down: Option<u32>,
@@ -513,7 +513,7 @@ pub struct ControlCenter {
     input_beads: Vec<Bead>,
     drawn_at_rest: bool,
     closing: bool,
-    close_label_ink: Option<f32>,
+    closing_content: Option<f32>,
 }
 
 impl Drop for ControlCenter {
@@ -544,7 +544,6 @@ impl ControlCenter {
                 panel.controls_generation = tvcontrols::open();
                 panel.open_pending = Some((now.wrapping_add(CONTROL_READ_WAIT_MS), wait));
                 panel.shown.set(0.0);
-                panel.ink.set(0.0);
             }
             Kind::Controls => panel.pour(wait, now),
             Kind::Inputs(ids) => {
@@ -591,7 +590,7 @@ impl ControlCenter {
             open_x: Spring::still(1.0),
             open_y: Spring::still(1.0),
             shown: Spring::still(1.0),
-            ink: Spring::still(1.0),
+            input_ink: Spring::still(1.0),
             rows_in: vec![Spring::still(1.0); MAX_ROWS],
             look: look.clone(),
             bottom_down: None,
@@ -601,7 +600,7 @@ impl ControlCenter {
             input_beads: Vec::new(),
             drawn_at_rest: false,
             closing: false,
-            close_label_ink: None,
+            closing_content: None,
         }
     }
 
@@ -703,13 +702,16 @@ impl ControlCenter {
 
     fn pour(&mut self, wait: f32, now: u32) {
         let l = &self.look;
-        for s in [&mut self.open_x, &mut self.open_y, &mut self.shown, &mut self.ink] {
+        for s in [&mut self.open_x, &mut self.open_y, &mut self.shown] {
             s.set(0.0);
         }
         self.open_x.to_after(wait, 1.0, l.cc_open_ms, l.cc_open_bounce, now);
         self.open_y.to_after(wait + l.cc_squash_ms, 1.0, l.cc_open_ms, l.cc_open_bounce, now);
         self.shown.to_after(wait, 1.0, 140.0, 0.0, now);
-        self.ink.to_after(wait + l.cc_ink_wait_ms, 1.0, 220.0, 0.0, now);
+        if self.showing_inputs() {
+            self.input_ink.set(0.0);
+            self.input_ink.to_after(wait + l.cc_ink_wait_ms, 1.0, 220.0, 0.0, now);
+        }
         for (r, s) in self.rows_in.iter_mut().enumerate() {
             s.set(0.0);
             s.to_after(wait + r as f32 * l.cc_row_stagger_ms, 1.0, l.cc_open_ms, l.cc_open_bounce, now);
@@ -1495,12 +1497,13 @@ impl ControlCenter {
             backdrop.close(growth, l.cc_close_ms, now);
         }
         if self.kind == Kind::Controls {
-            // Labels use the panel fade while closing. Keep the separate ink
-            // fade for icons and controls that are not labels.
-            self.close_label_ink = Some(self.ink.at(now).clamp(0.0, 1.0));
+            // Preserve the visible content even if Back interrupts opening.
+            // Only the panel fade removes it as the same geometry pinches.
+            self.closing_content = Some(self.content_reveal(&self.place(now)));
             self.focus_caption.opacity.set(self.focus_caption.opacity.at(now));
+        } else {
+            self.input_ink.to(0.0, 110.0, 0.0, now);
         }
-        self.ink.to(0.0, 110.0, 0.0, now);
         let n = self.rows_in.len();
         for (r, s) in self.rows_in.iter_mut().enumerate() {
             s.to_after((n - 1 - r) as f32 * l.cc_row_stagger_ms * 0.5 + 40.0, 0.0, l.cc_close_ms, l.cc_close_bounce, now);
@@ -1544,10 +1547,9 @@ impl ControlCenter {
     }
 
     fn row_inside(d: &mut Draw, row: &Row, cx: f32, cy: f32, scale: f32, alpha: f32) {
-        Self::row_inside_with_label_alpha(d, row, cx, cy, scale, alpha, alpha);
-    }
-
-    fn row_inside_with_label_alpha(d: &mut Draw, row: &Row, cx: f32, cy: f32, scale: f32, alpha: f32, label_alpha: f32) {
+        if alpha <= 0.0 {
+            return;
+        }
         let left = -row.width / 2.0 + ROW_LEFT_INSET;
         let (mx, glyph_alpha) = (cx + (left + row.mark_box / 2.0) * scale, if row.ink == GLYPH_INK { GLYPH_ALPHA } else { 1.0 });
         let (icon_centre, tag_baseline) = tile_mark_positions(row.mark_box, row.signal_tag.is_some());
@@ -1558,9 +1560,6 @@ impl ControlCenter {
                 d.inked_picture(picture, mx - s / 2.0, cy - s / 2.0, s, s, [1.0, 1.0, 1.0, GLYPH_ALPHA * alpha]);
             }
         }
-        if label_alpha <= 0.0 {
-            return;
-        }
         let tx = cx + (left + row.mark_box + ROW_MARK_GAP) * scale;
         if let Some(sub) = row.sub.as_deref() {
             let max_w = tile_label_budget(row.width, row.mark_box);
@@ -1570,16 +1569,16 @@ impl ControlCenter {
             let [name_y, value_y] = stacked_label_baselines(cy, scale,
                 name.map_or([-16.0, 4.0], |t| t.ink_y), value.map_or([-16.0, 4.0], |t| t.ink_y));
             if let Some(text) = name {
-                text.draw_scaled(d, tx, name_y, scale, label_alpha);
+                text.draw_scaled(d, tx, name_y, scale, alpha);
             }
             if let Some(tag) = row.signal_tag.and_then(|tag| d.text_fit(tag, &SIGNAL_TAG, row.mark_box)) {
-                tag.draw_scaled(d, mx - tag.advance * scale / 2.0, cy + tag_baseline * scale, scale, 0.8 * label_alpha);
+                tag.draw_scaled(d, mx - tag.advance * scale / 2.0, cy + tag_baseline * scale, scale, 0.8 * alpha);
             }
             if let Some(text) = value {
-                text.draw_scaled(d, tx, value_y, scale, 0.7 * label_alpha);
+                text.draw_scaled(d, tx, value_y, scale, 0.7 * alpha);
             }
         } else if let Some(text) = d.text(row.name, &NAME) {
-            text.draw_scaled(d, tx, cy + 8.0 * scale, scale, label_alpha);
+            text.draw_scaled(d, tx, cy + 8.0 * scale, scale, alpha);
         }
     }
 
@@ -1604,22 +1603,21 @@ impl ControlCenter {
         }
     }
 
-    fn draw_cell(&self, d: &mut Draw, cell: Cell, cx: f32, cy: f32, w: f32, h: f32, content_w: f32, sx: f32, f: f32, alpha: f32, ink: f32, label_ink: f32, values: &Controls) {
+    fn draw_cell(&self, d: &mut Draw, cell: Cell, cx: f32, cy: f32, w: f32, h: f32, content_w: f32, sx: f32, f: f32, alpha: f32, content_reveal: f32, values: &Controls) {
         if alpha <= 0.004 {
             return;
         }
         let glass = Self::cell_glass(cx, cy, w, h, f, alpha);
         d.glass_bent(&glass, d.look.cc_glass_depth, d.look.cc_glass_bend);
-        let ink = ink * alpha;
-        let label_ink = label_ink * alpha;
-        if ink <= 0.0 && label_ink <= 0.0 {
+        let ink = content_reveal * alpha;
+        if ink <= 0.0 {
             return;
         }
         match cell {
             Cell::Sound | Cell::Picture | Cell::Clock | Cell::Sleep => {
                 let mut row = self.tile_row(cell, values);
                 row.width = content_w / sx.max(0.001);
-                Self::row_inside_with_label_alpha(d, &row, cx, cy, sx, ink, label_ink);
+                Self::row_inside(d, &row, cx, cy, sx, ink);
             }
             Cell::Backlight => {
                 let (_, _, bw, bh) = cell_box(self.grid, cell);
@@ -1630,11 +1628,11 @@ impl ControlCenter {
                 let left = cx - content_w / 2.0 + 22.0 * sx;
                 Self::mark(d, SUN, 34, left + 17.0 * sx, cy, sx, GLYPH_INK, GLYPH_ALPHA * ink);
                 if let Some(text) = d.text(cell_label(cell), &NAME) {
-                    text.draw_scaled(d, left + (34.0 + 12.0) * sx, cy + 8.0 * sx, sx, label_ink);
+                    text.draw_scaled(d, left + (34.0 + 12.0) * sx, cy + 8.0 * sx, sx, ink);
                 }
                 let level = values.backlight.map_or_else(|| "—".into(), |level| level.to_string());
                 if let Some(text) = d.text(&level, &NUMBER) {
-                    text.draw_scaled(d, cx + content_w / 2.0 - (26.0 + text.advance) * sx, cy + 8.0 * sx, sx, label_ink);
+                    text.draw_scaled(d, cx + content_w / 2.0 - (26.0 + text.advance) * sx, cy + 8.0 * sx, sx, ink);
                 }
             }
             _ => {
@@ -1665,8 +1663,13 @@ impl ControlCenter {
         self.focus_caption.sample(self.caption(values), self.look.fade_ms, now)
     }
 
-    fn label_ink(&self, now: u32) -> f32 {
-        self.close_label_ink.unwrap_or_else(|| self.ink.at(now).clamp(0.0, 1.0))
+    fn content_reveal(&self, place: &Place) -> f32 {
+        self.closing_content.unwrap_or_else(|| {
+            // Fade all ink in with the unfolding panel, not with a timer.
+            // Width alone isn't enough: the opening starts with a flat pill.
+            let t = ((place.sx.min(place.sy) - 0.06) / 0.80).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        })
     }
 
     fn draw_controls(&mut self, d: &mut Draw, now: u32, submenu_scene: Option<GlassScene>) {
@@ -1679,8 +1682,8 @@ impl ControlCenter {
             self.lift_focused(before, now);
         }
         let place = self.place(now);
-        let (shown, ink) = (self.opened(now), self.ink.at(now).clamp(0.0, 1.0));
-        let label_ink = self.label_ink(now);
+        let shown = self.opened(now);
+        let content_reveal = self.content_reveal(&place);
         let (left, top) = (DESIGN_W - self.corner.0 - CONTROLS_W, self.corner.1);
         let menu_cell = self.menu.as_ref().map(|m| m.cell);
         let step = UNIT + GAP;
@@ -1723,7 +1726,7 @@ impl ControlCenter {
                     }
                 }
                 let alpha = if enabled { alpha } else { alpha * 0.48 };
-                self.draw_cell(d, cell, cx, cy, w, h, hit_w, content_scale, f.clamp(0.0, 1.0), alpha, ink, label_ink, &values);
+                self.draw_cell(d, cell, cx, cy, w, h, hit_w, content_scale, f.clamp(0.0, 1.0), alpha, content_reveal, &values);
             }
         }
         if let Some((caption, opacity)) = self.animated_caption(&values, now).filter(|(_, opacity)| *opacity > 0.0) {
@@ -1731,7 +1734,7 @@ impl ControlCenter {
                 let (cx, cy) = place.at(left + CONTROLS_W / 2.0, top + self.grid.len() as f32 * step + CAPTION_H / 2.0);
                 let k = place.ink();
                 self.pointer_bounds.add([cx - text.advance * k / 2.0, cy - CAPTION_H * k / 2.0, text.advance * k, CAPTION_H * k]);
-                text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, shown * label_ink * opacity);
+                text.draw_scaled(d, cx - text.advance * k / 2.0, cy + 8.0 * k, k, shown * content_reveal * opacity);
             }
         }
         self.draw_list(d, left, top, &place, shown, &values, now, submenu_scene);
@@ -1782,7 +1785,10 @@ impl ControlCenter {
                 d.control_list_glass(glass, depth, bend, submenu_scene);
             }
         }
-        let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0), menu.tile_ink.at(now).clamp(0.0, 1.0));
+        // The menu retains its own morph between the parent and option rows,
+        // but every mark and label still follows the enclosing panel.
+        let content = self.content_reveal(place);
+        let (ink, tile_ink) = (menu.ink.at(now).clamp(0.0, 1.0) * content, menu.tile_ink.at(now).clamp(0.0, 1.0) * content);
         let (tile_shape, [tile_hw, _]) = shapes[menu.chosen];
         if tile_ink > 0.0 {
             // Preserve the parent's icon/text size through the same morph.
@@ -1839,7 +1845,7 @@ impl ControlCenter {
     fn draw_inputs(&mut self, d: &mut Draw, now: u32) {
         let shown = self.inputs.lock().ok().and_then(|l| l.clone());
         let place = self.place(now);
-        let (seen, ink) = (self.shown.at(now).clamp(0.0, 1.0), self.ink.at(now).clamp(0.0, 1.0));
+        let (seen, ink) = (self.shown.at(now).clamp(0.0, 1.0), self.input_ink.at(now).clamp(0.0, 1.0));
         let (left, top) = (DESIGN_W - self.corner.0 - INPUTS_W, self.corner.1);
         if shown.as_ref().is_none_or(Vec::is_empty) {
             let message = if shown.is_none() { "Loading inputs…" } else { "No inputs selected: add some in Settings > Sources" };
@@ -1930,7 +1936,7 @@ impl ControlCenter {
     }
 
     fn busy(&self, now: u32) -> bool {
-        [&self.open_x, &self.open_y, &self.shown, &self.ink].iter().any(|s| s.busy(now))
+        [&self.open_x, &self.open_y, &self.shown, &self.input_ink].iter().any(|s| s.busy(now))
             || self.focus_caption.opacity.busy(now)
             || self.quick_backdrop.as_ref().and_then(|shade| shade.fade_out).is_some_and(|fade| fade.busy(now))
             || self.rows_in.iter().any(|s| s.busy(now))
@@ -2387,7 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn control_labels_keep_their_visible_opacity_and_fade_with_the_closing_panel() {
+    fn control_content_appears_while_growing_and_fades_with_the_closing_panel() {
         let look = Look::defaults();
         let values = tvcontrols::values();
         for grid in [GRID, QUICK_GRID] {
@@ -2400,19 +2406,48 @@ mod tests {
             let (caption, opacity) = panel.focus_caption.visible(close_at).unwrap();
             assert_eq!(caption, "Screensaver");
             assert!(opacity > 0.0 && opacity < 1.0);
-            panel.ink.set(0.7);
+            let place_before = panel.place(close_at);
+            let reveal = panel.content_reveal(&place_before);
+            assert_eq!(reveal, 1.0);
             panel.close(close_at, &look);
             let before_fade = close_at + 150;
             assert_eq!(panel.shown.at(before_fade), 1.0);
-            assert_eq!(panel.label_ink(before_fade), 0.7);
-            assert!(panel.ink.at(before_fade) < 0.7, "icons keep their original fade");
+            let shrinking = panel.place(before_fade);
+            assert!(shrinking.ink() < place_before.ink());
+            assert_eq!(panel.content_reveal(&shrinking) * panel.opened(before_fade), reveal);
             assert_eq!(panel.animated_caption(&values, before_fade), Some((caption, opacity)));
 
             let during = close_at + (look.cc_close_ms * 0.55) as u32 + 75;
             assert!(panel.shown.at(during) > 0.0 && panel.shown.at(during) < 1.0);
-            assert_eq!(panel.label_ink(during), 0.7);
+            assert_eq!(panel.content_reveal(&panel.place(during)), reveal);
+            assert!(panel.content_reveal(&panel.place(during)) * panel.opened(during) < reveal);
             assert_eq!(panel.animated_caption(&values, during), Some((caption, opacity)));
             assert!(panel.closed(close_at + 1600));
+        }
+    }
+
+    #[test]
+    fn interrupting_open_freezes_only_the_visible_amount_of_all_control_content() {
+        let look = Look::defaults();
+        for grid in [GRID, QUICK_GRID] {
+            let mut panel = ControlCenter::fresh(Kind::Controls, "auto", &look);
+            panel.grid = grid;
+            let start = 1_000;
+            let wait = 30.0;
+            panel.pour(wait, start);
+            let flat = start + wait as u32 + (look.cc_squash_ms / 2.0) as u32;
+            assert_eq!(panel.content_reveal(&panel.place(flat)), 0.0);
+            // Before the old delayed ink timer would have shown anything.
+            let growing = start + wait as u32 + look.cc_squash_ms as u32 + 35;
+            assert!(growing < start + wait as u32 + look.cc_ink_wait_ms as u32);
+            let pose = panel.place(growing);
+            let reveal = panel.content_reveal(&pose);
+            assert!(reveal > 0.0 && reveal < 1.0);
+            assert!(pose.ink() < 1.0);
+            let visible = reveal * panel.opened(growing);
+            panel.close(growing, &look);
+            assert_eq!(panel.content_reveal(&panel.place(growing)) * panel.opened(growing), visible);
+            assert_eq!(panel.content_reveal(&panel.place(growing + 150)), reveal);
         }
     }
 

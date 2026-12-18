@@ -21,6 +21,7 @@ pub struct Programs {
     pub blur: Program,
     pub liquid_blur: Program,
     pub backdrop: Program,
+    settings_ambient: Program,
     pub lens: Program,
     pub gloss: Program,
     pub bar_middle: Program,
@@ -216,8 +217,11 @@ pub struct Draw {
     glass_home_veil: Option<(Tex, Tex, f32)>,
     glass_home_scene: Option<GlassScene>,
     grid_control_glass: bool,
+    photo_ink_print: f32,
+    ambient_print_mix: f32,
     pub veil_backdrop: Tex,
     pub(crate) veil_fade: Option<(Tex, f32)>,
+    pub(crate) settings_ambient: (Tex, Option<(Tex, f32)>),
     measures: HashMap<String, (f32, f32, f32, [f32; 2])>,
     fits: HashMap<String, String>,
 }
@@ -296,6 +300,14 @@ impl LiquidKernel {
     }
 }
 
+fn vector_glyph_coverage(path: &str, size: i32, width: f32) -> Vec<u8> {
+    if path == crate::home::CONTROL_CENTER_GLYPH {
+        crate::vector::control_center(size as u32)
+    } else {
+        crate::vector::stroke(path, 24.0, size as u32, width)
+    }
+}
+
 impl Draw {
     pub fn new(screen_w: i32, screen_h: i32, app_dir: &str, look: Look) -> Draw {
         let began = std::time::Instant::now();
@@ -306,6 +318,7 @@ impl Draw {
             blur: Program::new("blur", shaders::BLUR_FRAGMENT),
             liquid_blur: Program::new("Liquid Gaussian blur", shaders::LIQUID_BLUR_FRAGMENT),
             backdrop: Program::new("backdrop", shaders::BACKDROP_FRAGMENT),
+            settings_ambient: Program::new("Settings ambient wallpaper", shaders::SETTINGS_AMBIENT_FRAGMENT),
             lens: Program::new("lens", shaders::LENS_FRAGMENT),
             gloss: Program::new("gloss", shaders::GLOSS_FRAGMENT),
             bar_middle: Program::new("bar middle", shaders::BAR_MIDDLE_FRAGMENT),
@@ -341,23 +354,31 @@ impl Draw {
             glass_home_veil: None,
             glass_home_scene: None,
             grid_control_glass: false,
+            photo_ink_print: 0.0,
+            ambient_print_mix: 0.0,
             veil_backdrop: Tex::default(),
             veil_fade: None,
+            settings_ambient: (Tex::default(), None),
             measures: HashMap::new(),
             fits: HashMap::new(),
         }
     }
 
     pub fn text(&mut self, text: &str, style: &Style) -> Option<Text> {
+        self.text_at_ink_alpha(text, style, 1.0)
+    }
+
+    pub(crate) fn text_at_ink_alpha(&mut self, text: &str, style: &Style, ink_opacity: f32) -> Option<Text> {
         if text.is_empty() {
             return None;
         }
-        let key = format!("text:{}:{}:{}:{}:{:?}:{}", style.px, style.weight, style.spacing_em, style.feature, style.ink, text);
+        let key = format!("text:{}:{}:{}:{}:{:?}:{:?}:{}:{}", style.px, style.weight, style.spacing_em,
+            style.feature, style.ink, style.shadows, ink_opacity.to_bits(), text);
         if let (Some(picture), Some(&(left, baseline, advance, ink_y))) = (self.pictures.find(&key), self.measures.get(&key)) {
             return Some(Text { picture, left, baseline, advance, ink_y });
         }
         let line = self.fonts.line(text, style.px, style.weight, style.spacing_em * style.px as f32, style.feature)?;
-        let shadowed = inked(&line, style.ink, style.shadows);
+        let shadowed = inked(&line, style.ink, style.shadows, ink_opacity);
         let picture = self.keep_line(&key, &shadowed);
         let made = (shadowed.left as f32, shadowed.baseline as f32, shadowed.advance as f32, text_ink_y(&line));
         if self.measures.len() > 2000 {
@@ -475,22 +496,39 @@ impl Draw {
                 return picture;
             }
         }
-        let coverage = if path == crate::home::CONTROL_CENTER_GLYPH {
-            crate::vector::control_center(size as u32)
-        } else {
-            crate::vector::stroke(path, 24.0, size as u32, width)
-        };
+        let coverage = vector_glyph_coverage(path, size, width);
         let rgba: Vec<u8> = coverage.iter().flat_map(|&a| [a, a, a, a]).collect();
         let picture = self.gfx.upload_rgba(&rgba, size, size);
         self.keep(&key, picture);
         picture
     }
 
+    pub(crate) fn shortcut_glyph_shadow(&mut self, path: &str, [x, y, w, h]: [f32; 4], alpha: f32) {
+        const SIZE: i32 = 34;
+        const SOFT: Shadow = Shadow { drop: 2, blur: 6, strength: 0.40 };
+        let key = format!("home-shortcut-shadow:{path}");
+        let picture = self.pictures.find(&key).unwrap_or_else(|| {
+            let rgba = vector_glyph_coverage(path, SIZE, 1.8).into_iter().flat_map(|a| [a; 4]).collect();
+            let mask = Line { rgba, w: SIZE, h: SIZE, left: 0, baseline: 0, advance: SIZE };
+            let shadow = inked(&mask, [0.0; 3], &[SOFT], 0.0);
+            self.keep_line(&key, &shadow)
+        });
+        let sx = w / SIZE as f32;
+        let sy = h / SIZE as f32;
+        let pad = (2 * SOFT.blur + SOFT.drop.abs()) as f32;
+        self.picture(picture, x - pad * sx, y - pad * sy, picture.w as f32 * sx, picture.h as f32 * sy, alpha);
+    }
+
     pub fn inked_picture(&self, picture: Tex, x: f32, y: f32, w: f32, h: f32, ink: [f32; 4]) {
+        self.inked_picture_region(picture, [x, y, w, h], [x, y, w, h], ink);
+    }
+
+    pub(crate) fn inked_picture_region(&self, picture: Tex, [x, y, w, h]: [f32; 4], [qx, qy, qw, qh]: [f32; 4], ink: [f32; 4]) {
         self.p.ink.bind(0, c"u_tex", picture.tex);
         self.p.ink.set4(c"u_box", x, y, w, h);
         self.p.ink.set4(c"u_ink", ink[0], ink[1], ink[2], ink[3]);
-        self.gfx.quad(&self.p.ink, x, y, w, h);
+        self.p.ink.set1(c"u_home_print", self.photo_ink_print);
+        self.gfx.quad(&self.p.ink, qx, qy, qw, qh);
     }
 
     pub fn hole(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
@@ -530,6 +568,30 @@ impl Draw {
         }
     }
 
+    pub(crate) fn bake_settings_ambient(&self, wallpaper: Tex) -> Tex {
+        // Work at 1/32 scale. A few short separable passes at this scale
+        // remove fine structure without doing wide full-screen blur on scroll.
+        let mut soft = self.blurred(wallpaper, 5, 4, 1.5, 1.0);
+        let ambient = self.gfx.blank(soft.w, soft.h);
+        self.gfx.stretched_over(&ambient);
+        let p = &self.p.settings_ambient;
+        p.bind(0, c"u_tex", soft.tex);
+        self.gfx.quad(p, 0.0, 0.0, DESIGN_W, DESIGN_H);
+        self.gfx.free(&mut soft);
+        ambient
+    }
+
+    pub(crate) fn cover_settings(&self, opacity: f32) {
+        let (ambient, previous) = self.settings_ambient;
+        if ambient.tex == 0 {
+            self.fill(0.0, 0.0, DESIGN_W, DESIGN_H, 0.0, [0.035, 0.038, 0.045, opacity]);
+        } else if let Some((previous, fade)) = previous {
+            self.wallpaper_mix_alpha([ambient; 2], [previous; 2], fade, 0.0, opacity);
+        } else {
+            self.picture(ambient, 0.0, 0.0, DESIGN_W, DESIGN_H, opacity);
+        }
+    }
+
     pub fn clear_alpha(&self) -> f32 {
         if self.gfx.drawing_layer() { 0.0 } else { 1.0 }
     }
@@ -562,7 +624,22 @@ impl Draw {
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", radius);
         p.set4(c"u_ink", ink[0], ink[1], ink[2], ink[3]);
+        p.set1(c"u_home_print", self.photo_ink_print);
         self.gfx.quad(p, x, y, w, h);
+    }
+
+    /// A readout over a photo uses Print Look by default. The ambient pass
+    /// takes over the ink grade as its mix advances, so settled Idle grades once.
+    pub(crate) fn photo_readout(&mut self, paint: impl FnOnce(&mut Self)) {
+        let previous = std::mem::replace(&mut self.photo_ink_print, 1.0 - self.ambient_print_mix);
+        paint(self);
+        self.photo_ink_print = previous;
+    }
+
+    pub(crate) fn with_ambient_print(&mut self, mix: f32, paint: impl FnOnce(&mut Self)) {
+        let previous = std::mem::replace(&mut self.ambient_print_mix, mix.clamp(0.0, 1.0));
+        paint(self);
+        self.ambient_print_mix = previous;
     }
 
     pub(crate) fn with_home_glass(&mut self, fade: Option<(Tex, f32)>, veil: Option<(Tex, Tex, f32)>, scene: Option<GlassScene>, paint: impl FnOnce(&mut Self)) {
@@ -645,7 +722,14 @@ impl Draw {
     }
 
     pub fn liquid_glass_transition(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32, previous: Option<(Tex, f32)>) {
-        self.draw_liquid(shapes, drops, merge, list_merge, LiquidSource::Wallpaper(previous));
+        self.draw_liquid(shapes, drops, merge, list_merge, LiquidSource::Wallpaper(previous), self.look.glass_shadow);
+    }
+
+    /// A single Home shortcut plate casts a soft shadow only while visible.
+    /// Reuse the existing glass shadow so it follows the plate's pose and fade.
+    pub(crate) fn home_shortcut_plate(&self, shape: Shape, previous: Option<(Tex, f32)>) {
+        self.draw_liquid(&[shape], &[], self.look.cc_merge, 3.0,
+            LiquidSource::Wallpaper(previous), self.look.glass_shadow.max(0.18));
     }
 
     pub(crate) fn liquid_notice(&self, shapes: &[Shape], backdrop: &mut NoticeBackdrop, overlay: bool) {
@@ -664,10 +748,10 @@ impl Draw {
                 });
             scene.map_or(LiquidSource::Wallpaper(None), LiquidSource::Scene)
         };
-        self.draw_liquid(shapes, &[], 1.0, merge, source);
+        self.draw_liquid(shapes, &[], 1.0, merge, source, self.look.glass_shadow);
     }
 
-    fn draw_liquid(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32, source: LiquidSource) {
+    fn draw_liquid(&self, shapes: &[Shape], drops: &[Drop], merge: f32, list_merge: f32, source: LiquidSource, shadow_strength: f32) {
         let shown: Vec<&Shape> = shapes.iter().filter(|s| s.alpha > 0.004 && s.hw > 0.5 && s.hh > 0.5).take(shaders::LIQUID_SHAPES).collect();
         if shown.is_empty() {
             return;
@@ -719,7 +803,7 @@ impl Draw {
         let full = if overlay { -1.0 } else if self.liquid { 1.0 } else { 0.0 };
         p.set4(c"u_look", 0.0, full, self.look.sheen, self.look.rim_light);
         p.set3(c"u_tone", [self.look.saturate, self.look.brighten, self.look.tint]);
-        p.set1(c"u_shadow_strength", self.look.glass_shadow);
+        p.set1(c"u_shadow_strength", shadow_strength);
         p.set2(c"u_bend", self.bend(), self.look.bezel);
         p.set3(c"u_shape", [self.look.edge_shape, self.magnify(), self.look.glow]);
         let [lx, ly] = self.light();
@@ -832,9 +916,18 @@ impl Draw {
     }
 
     pub fn picture(&self, picture: Tex, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+        self.picture_with_print(picture, [x, y, w, h], alpha, [self.photo_ink_print, 0.0]);
+    }
+
+    pub(crate) fn printed_photo(&self, picture: Tex, rect: [f32; 4], alpha: f32) {
+        self.picture_with_print(picture, rect, alpha, [1.0, 1.0]);
+    }
+
+    fn picture_with_print(&self, picture: Tex, [x, y, w, h]: [f32; 4], alpha: f32, [amount, photo]: [f32; 2]) {
         self.p.picture.bind(0, c"u_tex", picture.tex);
         self.p.picture.set4(c"u_box", x, y, w, h);
         self.p.picture.set1(c"u_alpha", alpha);
+        self.p.picture.set2(c"u_photo_print", amount, photo);
         self.gfx.quad(&self.p.picture, x, y, w, h);
     }
 
@@ -853,6 +946,7 @@ impl Draw {
         self.p.picture.bind(0, c"u_tex", picture.tex);
         self.p.picture.set4(c"u_box", to[0] - from[0] * kx, to[1] - from[1] * ky, DESIGN_W * kx, DESIGN_H * ky);
         self.p.picture.set1(c"u_alpha", alpha);
+        self.p.picture.set2(c"u_photo_print", self.photo_ink_print, 0.0);
         self.gfx.quad(&self.p.picture, to[0], to[1], to[2], to[3]);
     }
 

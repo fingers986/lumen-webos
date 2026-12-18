@@ -159,6 +159,25 @@ void main() {
 }
 "#;
 
+// Baked at low resolution, once per wallpaper. A four-corner colour wash
+// gives the dark base its hue; a little heavily blurred art gives it texture.
+pub const SETTINGS_AMBIENT_FRAGMENT: &str = r#"uniform sampler2D u_tex;
+vec3 grade(vec3 c) {
+  float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c *= min(1.0, 0.42 / max(y, 0.0001));
+  return mix(vec3(0.035, 0.038, 0.045), c, 0.28);
+}
+void main() {
+  vec3 tl = grade(texture2D(u_tex, vec2(0.16, 0.16)).rgb);
+  vec3 tr = grade(texture2D(u_tex, vec2(0.84, 0.16)).rgb);
+  vec3 bl = grade(texture2D(u_tex, vec2(0.16, 0.84)).rgb);
+  vec3 br = grade(texture2D(u_tex, vec2(0.84, 0.84)).rgb);
+  vec3 field = mix(mix(tl, tr, v_uv.x), mix(bl, br, v_uv.x), v_uv.y);
+  vec3 wallpaper = grade(texture2D(u_tex, v_uv).rgb);
+  gl_FragColor = vec4(mix(field, wallpaper, 0.28), 1.0);
+}
+"#;
+
 pub const LENS_FRAGMENT: &str = r#"uniform vec4 u_bar;
 uniform vec2 u_radii;
 uniform float u_bezel;
@@ -323,6 +342,7 @@ uniform float u_turn;
 uniform vec4 u_tilt;
 uniform float u_reflect;
 uniform float u_pointer_light;
+uniform float u_directional_light;
 // Add the coat light without washing the underlying art in white, and
 // keep the result premultiplied for tiles with translucent backgrounds.
 float tile_bayer2(vec2 cell) {
@@ -389,13 +409,14 @@ void main() {
   vec2 n = rr_normal(p, hs, u_radius);
   float edge = 1.0 - smoothstep(0.5, 2.0, -d);
   if (u_reflect > 0.0) {
-    // Only remote focus uses the photographed lighting pose. Unfocused
-    // tiles keep the original straight-on source, including the quiet rim.
-    // Cursor lighting still follows the actual tilt, not the fixed pose.
+    // Settled focus keeps its photographed pose; unfocused uses the
+    // straight-on source. During a key handoff, blend the lighting normal
+    // (not two highlights) toward the actual tilt used by cursor lighting.
     float follow = clamp(u_pointer_light, 0.0, 1.0);
-    vec2 reference_light_sines = vec2(-0.137925, 0.047030);
+    float directional = clamp(u_directional_light, 0.0, 1.0);
+    vec2 reference_light_sines = vec2(-0.137925, 0.047030) * clamp(u_focus, 0.0, 1.0);
     vec2 light_sines = follow > 0.0 ? u_tilt.zw * follow
-                                  : reference_light_sines * clamp(u_focus, 0.0, 1.0);
+                                  : mix(reference_light_sines, u_tilt.zw, directional);
     float sin_x = light_sines.x, sin_y = light_sines.y;
     float cos_x = sqrt(max(0.0, 1.0 - sin_x * sin_x));
     float cos_y = sqrt(max(0.0, 1.0 - sin_y * sin_y));
@@ -422,7 +443,7 @@ void main() {
     vec2 near = vec2(basis_x.z, basis_y.z);
     near = vec2(cs * near.x + sn * near.y, -sn * near.x + cs * near.y);
     float inclination = min(1.0, length(near) / 0.17364818); // sin(10 degrees)
-    float geometric_inclination = min(1.0, follow * length(u_tilt.zw) / 0.17364818);
+    float geometric_inclination = min(1.0, max(follow, directional) * length(u_tilt.zw) / 0.17364818);
     // The pigment colors both the face and the bevel. A small neutral
     // floor appears with tilt only while idle. Focus uses neutral light,
     // transitioning along with the existing focus animation.
@@ -514,11 +535,21 @@ void main() {
 }
 "#;
 
-pub const PICTURE_FRAGMENT: &str = r#"uniform sampler2D u_tex;
+pub const PICTURE_FRAGMENT: &str = concat!(r#"uniform sampler2D u_tex;
 uniform vec4 u_box;
 uniform float u_alpha;
-void main() { gl_FragColor = texture2D(u_tex, (v_px - u_box.xy) / u_box.zw) * u_alpha; }
-"#;
+uniform vec2 u_photo_print; // strength, photo (rather than shadowed ink)
+"#, print_look_glsl!(), r#"void main() {
+  vec4 c = texture2D(u_tex, (v_px - u_box.xy) / u_box.zw);
+  if (u_photo_print.x > 0.0) {
+    // Text is premultiplied with its shadow. Pure black shadow pixels stay black.
+    float ink = min(c.a, max(c.r, max(c.g, c.b)));
+    float coverage = mix(ink, c.a, u_photo_print.y);
+    c.rgb = mix(c.rgb, print_look(c.rgb, coverage), u_photo_print.x);
+  }
+  gl_FragColor = c * u_alpha;
+}
+"#);
 
 pub const GLASS_PICTURE_FRAGMENT: &str = r#"uniform sampler2D u_tex;
 uniform vec4 u_box;
@@ -588,11 +619,18 @@ void main() {
 }
 "#;
 
-pub const INK_FRAGMENT: &str = r#"uniform sampler2D u_tex;
+pub const INK_FRAGMENT: &str = concat!(r#"uniform sampler2D u_tex;
 uniform vec4 u_box;
 uniform vec4 u_ink;
-void main() { gl_FragColor = vec4(u_ink.rgb, 1.0) * texture2D(u_tex, (v_px - u_box.xy) / u_box.zw).a * u_ink.a; }
-"#;
+uniform float u_home_print;
+"#, print_look_glsl!(), r#"void main() {
+  vec3 ink = u_ink.rgb;
+  if (u_home_print > 0.0 && dot(ink, vec3(1.0)) > 0.0) {
+    ink = mix(ink, print_look(ink, 1.0), u_home_print);
+  }
+  gl_FragColor = vec4(ink, 1.0) * texture2D(u_tex, (v_px - u_box.xy) / u_box.zw).a * u_ink.a;
+}
+"#);
 
 pub const GLASS_FRAGMENT: &str = r#"uniform sampler2D u_glass;
 uniform sampler2D u_prev_glass;
@@ -715,15 +753,20 @@ pub const DIM_FRAGMENT: &str = r#"uniform float u_alpha;
 void main() { gl_FragColor = vec4(0.0, 0.0, 0.0, u_alpha); }
 "#;
 
-pub const FILL_FRAGMENT: &str = r#"uniform vec4 u_box;
+pub const FILL_FRAGMENT: &str = concat!(r#"uniform vec4 u_box;
 uniform float u_radius;
 uniform vec4 u_ink;
-void main() {
+uniform float u_home_print;
+"#, print_look_glsl!(), r#"void main() {
   vec2 hs = u_box.zw * 0.5;
   float a = clamp(0.5 - rr(v_px - (u_box.xy + hs), hs, min(u_radius, min(hs.x, hs.y))), 0.0, 1.0);
-  gl_FragColor = vec4(u_ink.rgb, 1.0) * u_ink.a * a;
+  vec3 ink = u_ink.rgb;
+  if (u_home_print > 0.0) {
+    ink = mix(ink, print_look(ink, 1.0), u_home_print);
+  }
+  gl_FragColor = vec4(ink, 1.0) * u_ink.a * a;
 }
-"#;
+"#);
 
 pub const SPIN_FRAGMENT: &str = r#"uniform vec4 u_box;
 uniform float u_width;

@@ -19,7 +19,7 @@ pub struct Line {
     pub advance: i32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Shadow {
     pub drop: i32,
     pub blur: i32,
@@ -86,7 +86,8 @@ fn box_blurred(plane: &mut [f32], w: usize, h: usize, radius: usize) {
     }
 }
 
-pub fn inked(line: &Line, ink: [f32; 3], shadows: &[Shadow]) -> Line {
+pub fn inked(line: &Line, ink: [f32; 3], shadows: &[Shadow], ink_opacity: f32) -> Line {
+    let ink_opacity = ink_opacity.clamp(0.0, 1.0);
     let margin = shadows.iter().map(|s| s.blur * 2 + s.drop.abs()).max().unwrap_or(0);
     let (w, h) = ((line.w + 2 * margin) as usize, (line.h + 2 * margin) as usize);
     let (lw, lh, m) = (line.w as usize, line.h as usize, margin as usize);
@@ -113,7 +114,9 @@ pub fn inked(line: &Line, ink: [f32; 3], shadows: &[Shadow]) -> Line {
     for y in 0..h {
         for x in 0..w {
             let inside = x >= m && x < m + lw && y >= m && y < m + lh;
-            let cover = if inside { line.rgba[((y - m) * lw + x - m) * 4 + 3] as f32 / 255.0 } else { 0.0 };
+            // Derive the shadow above from the original glyph mask. Only
+            // its overlaid coloured ink changes opacity here.
+            let cover = if inside { ink_opacity * line.rgba[((y - m) * lw + x - m) * 4 + 3] as f32 / 255.0 } else { 0.0 };
             let alpha = cover + shade[y * w + x] * (1.0 - cover);
             let out = &mut rgba[(y * w + x) * 4..(y * w + x) * 4 + 4];
             for c in 0..3 {
@@ -137,15 +140,32 @@ mod tests {
 
     #[test]
     fn ink_colours_the_letters_and_leaves_the_rest_clear() {
-        let line = inked(&dot(), [1.0, 0.5, 0.0], &[]);
+        let line = inked(&dot(), [1.0, 0.5, 0.0], &[], 1.0);
         assert_eq!((line.w, line.h, line.left, line.baseline), (5, 5, 2, 4));
         assert_eq!(&line.rgba[(2 * 5 + 2) * 4..(2 * 5 + 2) * 4 + 4], &[255, 128, 0, 255]);
         assert_eq!(&line.rgba[0..4], &[0, 0, 0, 0]);
     }
 
     #[test]
+    fn half_opacity_ink_keeps_the_same_shadow_and_layout() {
+        let glyph = dot();
+        let shadow = [Shadow { drop: 2, blur: 2, strength: 0.5 }];
+        let full = inked(&glyph, [1.0; 3], &shadow, 1.0);
+        let dim = inked(&glyph, [1.0; 3], &shadow, 0.5);
+        let only_shadow = inked(&glyph, [1.0; 3], &shadow, 0.0);
+        assert_eq!((dim.w, dim.h, dim.left, dim.baseline, dim.advance), (full.w, full.h, full.left, full.baseline, full.advance));
+        let spot = (8 * full.w as usize + 8) * 4;
+        assert_eq!(dim.rgba[spot], 128);
+        assert!(only_shadow.rgba[spot + 3] > 0);
+        assert!(dim.rgba[spot + 3] > 128);
+        let below = (10 * full.w as usize + 8) * 4;
+        assert!(full.rgba[below + 3] > 0);
+        assert_eq!(&dim.rgba[below..below + 4], &full.rgba[below..below + 4]);
+    }
+
+    #[test]
     fn a_shadow_grows_the_picture_keeps_the_baseline_in_place_and_falls_below_the_letters() {
-        let line = inked(&dot(), [1.0; 3], &[Shadow { drop: 2, blur: 2, strength: 0.5 }]);
+        let line = inked(&dot(), [1.0; 3], &[Shadow { drop: 2, blur: 2, strength: 0.5 }], 1.0);
         assert_eq!((line.w, line.h, line.left, line.baseline), (17, 17, 8, 10));
         let alpha = |x: usize, y: usize| line.rgba[(y * 17 + x) * 4 + 3];
         assert_eq!(alpha(8, 8), 255);

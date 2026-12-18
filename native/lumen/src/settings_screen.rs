@@ -43,8 +43,10 @@ const DESCRIPTION_W: f32 = 540.0;
 const DESCRIPTION_LINE: f32 = 26.0 * 1.45;
 const DESCRIPTION_TOP: f32 = CARD_TOP + CARD + 40.0;
 const DESCRIPTION_BOTTOM: f32 = VIEW_TOP + VIEW_H;
-const UNFOCUSED_ROW_PLATE_ALPHA: f32 = 0.50;
-const FOCUS_SHADOW: [f32; 3] = [14.0, 28.0, 0.30];
+const SETTINGS_REST_FILL: f32 = 0.09 * 0.50;
+const SETTINGS_DONE_FILL: f32 = 0.12;
+const FOCUS_SHADOW: [f32; 3] = [8.0, 36.0, 0.18];
+const KEY_SHADOW: [f32; 3] = [14.0, 28.0, 0.30];
 const GRID_COLUMNS: usize = 6;
 const TILE_W: f32 = 236.0;
 const TILE_H: f32 = 142.0;
@@ -115,11 +117,9 @@ const DESCRIPTION: Style = Style { px: 26, weight: "400", spacing_em: 0.0, featu
 const HINT: Style = Style { px: 22, weight: "400", spacing_em: 0.0, feature: "", ink: WHITE, shadows: &[] };
 const BUTTON: Style = Style { px: 26, weight: "500", spacing_em: 0.0, feature: "", ink: INK_1, shadows: &[] };
 const BUTTON_ON: Style = Style { weight: "600", ..BUTTON };
-const BUTTON_FOCUS: Style = Style { weight: "600", ink: FOCUS_INK, ..BUTTON };
 const TILE_LABEL: Style = Style { px: 18, weight: "600", spacing_em: -0.015, feature: "", ink: INK_1, shadows: &LABEL_SHADOW };
 const CHIP: Style = Style { px: 22, weight: "500", spacing_em: 0.0, feature: "", ink: INK_1, shadows: &[] };
 const CHIP_ON: Style = Style { weight: "600", ..CHIP };
-const CHIP_FOCUS: Style = Style { weight: "600", ink: FOCUS_INK, ..CHIP };
 const WP_TITLE: Style = Style { px: 22, weight: "400", spacing_em: 0.0, feature: "", ink: INK_2, shadows: &[] };
 const WP_TITLE_FOCUS: Style = Style { ink: INK_1, ..WP_TITLE };
 const WP_PLAIN: Style = Style { px: 26, weight: "400", spacing_em: 0.0, feature: "", ink: INK_2, shadows: &[] };
@@ -2156,6 +2156,15 @@ impl SettingsScreen {
         }
     }
 
+    fn write_control(d: &mut Draw, text: &str, style: &Style, x: f32, base: f32, scale: f32, alpha: f32, lift: f32) {
+        if let Some(t) = d.text(text, style) {
+            let lift = lift.clamp(0.0, 1.0);
+            let [r, g, b] = std::array::from_fn(|i| style.ink[i] + (FOCUS_INK[i] - style.ink[i]) * lift);
+            d.inked_picture(t.picture, x - t.left * scale, base - t.baseline * scale,
+                t.picture.w as f32 * scale, t.picture.h as f32 * scale, [r, g, b, alpha]);
+        }
+    }
+
     fn control_plate(d: &Draw, rect: [f32; 4], base: [f32; 2], radius: f32,
         fill: [f32; 4], rim: f32, shadow: [f32; 3], alpha: f32)
     {
@@ -2163,15 +2172,15 @@ impl SettingsScreen {
         d.settings_plate(&plate, rect, rect[2] / base[0], alpha);
     }
 
-    fn row_plate(d: &Draw, cx: f32, cy: f32, sx: f32, sy: f32, focused: bool, alpha: f32) {
-        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, settings_focus_shadow(1.0)) }
-            else { ([1.0, 1.0, 1.0, 0.09], 1.0, [0.0; 3]) };
-        let (w, h) = (ROW_W * sx, ROW_H * sy);
-        Self::control_plate(d, [cx - w / 2.0, cy - h / 2.0, w, h], [ROW_W, ROW_H], ROW_H / 2.0, fill, rim, shadow, alpha);
+    fn flat_plate(d: &Draw, rect: [f32; 4], base: [f32; 2], rest: f32, lift: f32, alpha: f32) {
+        let lift = lift.clamp(0.0, 1.0);
+        let fill = [1.0, 1.0, 1.0, rest + (1.0 - rest) * lift];
+        Self::control_plate(d, rect, base, base[1] / 2.0, fill, 0.0, settings_focus_shadow(lift), alpha);
     }
 
-    pub(crate) fn dim_backdrop(d: &Draw, shown: f32) {
-        d.fill(0.0, 0.0, DESIGN_W, DESIGN_H, 0.0, [0.0, 0.0, 0.0, 0.25 * shown]);
+    fn row_plate(d: &Draw, cx: f32, cy: f32, sx: f32, sy: f32, lift: f32, alpha: f32) {
+        let (w, h) = (ROW_W * sx, ROW_H * sy);
+        Self::flat_plate(d, [cx - w / 2.0, cy - h / 2.0, w, h], [ROW_W, ROW_H], SETTINGS_REST_FILL, lift, alpha);
     }
 
     pub fn draw(&mut self, d: &mut Draw, now: u32) {
@@ -2207,11 +2216,10 @@ impl SettingsScreen {
         unsafe {
             glDisable(GL_BLEND);
         }
-        d.veil();
-        d.blend_over(GL_ZERO, GL_ONE);
         if !d.gfx.drawing_layer() {
-            Self::dim_backdrop(d, 1.0);
+            d.cover_settings(1.0);
         }
+        d.blend_over(GL_ZERO, GL_ONE);
         let alpha = self.enter.at(now);
         if !self.enter.busy(now) {
             self.departing = None;
@@ -2429,12 +2437,8 @@ impl SettingsScreen {
             let (sx, sy) = (fx * px, fy * py);
             let x = ROW_X + dx;
             let (cx, cy) = (x + ROW_W / 2.0, y + ROW_H / 2.0);
-            // Keep the Settings material and animate its focus with the same
-            // spring as Control Center. Press changes the paint, not the hit area.
-            for (has_focus, visibility) in [(false, UNFOCUSED_ROW_PLATE_ALPHA * (1.0 - opacity)), (true, opacity)] {
-                if visibility <= 0.0 { continue; }
-                Self::row_plate(d, cx, cy, sx, sy, has_focus, a * visibility);
-            }
+            // Paint a single flat face and let the shadow follow the lift.
+            Self::row_plate(d, cx, cy, sx, sy, opacity, a);
             if frozen_lift.is_none() {
                 let left = (cx - ROW_W * fx / 2.0).max(LIST_LEFT);
                 let right = (cx + ROW_W * fx / 2.0).min(DESIGN_W);
@@ -2501,7 +2505,7 @@ impl SettingsScreen {
             }
         };
         let (x, y) = (ROW_X + dx, VIEW_TOP + TRACK_TOP);
-        Self::row_plate(d, x + ROW_W / 2.0, y + ROW_H / 2.0, 1.0, 1.0, true, alpha);
+        Self::row_plate(d, x + ROW_W / 2.0, y + ROW_H / 2.0, 1.0, 1.0, 1.0, alpha);
         let base = baseline(y, ROW_H, 32.0);
         let shown_text = if self.typed.is_empty() { placeholder.to_string() } else { self.typed.clone() };
         let room = ROW_W - 2.0 * ROW_PAD - 8.0;
@@ -2543,7 +2547,7 @@ impl SettingsScreen {
         let (px, py) = self.button_axes(SettingButton::Keyboard(id, r, c), shape, d.look.row_press_depth, now);
         let (sx, sy) = (fx * px, fy * py);
         let scale = PressShape::focus_ink_scale(fx, fy);
-        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, FOCUS_SHADOW) }
+        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, KEY_SHADOW) }
             else { ([1.0, 1.0, 1.0, 0.09], 1.0, [0.0; 3]) };
         let (sw, sh) = (kw * sx, KEY_H * sy);
         Self::control_plate(d, [kx + (kw - sw) / 2.0, ky + (KEY_H - sh) / 2.0, sw, sh],
@@ -2632,6 +2636,7 @@ impl SettingsScreen {
         // The light moves with focus; the tile itself stays flat.
         p.set1(c"u_reflect", 1.0);
         p.set1(c"u_pointer_light", 0.0);
+        p.set1(c"u_directional_light", 0.0);
         p.set4(c"u_box", x, y, w, h);
         p.set1(c"u_radius", TILE_RADIUS * w / TILE_W);
         let [r, g, b, a] = tile_backdrop(bg, focus);
@@ -2780,7 +2785,7 @@ impl SettingsScreen {
 
     fn draw_button(&mut self, d: &mut Draw, tab: Tab, label: &str, old_label: Option<(&str, f32)>, reordering: bool, focused: bool, alpha: f32, now: u32, interactive: bool) {
         let f = if interactive { self.button_lift.at(now) } else { f32::from(focused) };
-        let style = if focused { &BUTTON_FOCUS } else if reordering { &BUTTON_ON } else { &BUTTON };
+        let style = if reordering { &BUTTON_ON } else { &BUTTON };
         let [left, top, w, h] = grid_header_control();
         let (cx, cy) = (left + w / 2.0, top + h / 2.0);
         let (fx, fy) = PressShape::Bar.focus_axes(w, h, f);
@@ -2792,15 +2797,13 @@ impl SettingsScreen {
         if interactive && alpha > 0.05 {
             self.pointer_hits.add(PointerTarget::Button, PressShape::Bar.focus_rect(cx, cy, w, h, f), None);
         }
-        let (fill, rim) = if focused { ([1.0; 4], 0.0) }
-            else { ([1.0, 1.0, 1.0, if reordering { 0.22 } else { 0.1 }], 1.0) };
-        Self::control_plate(d, [x, y, sw, sh], [w, h], h / 2.0, fill, rim, settings_focus_shadow(f), alpha);
+        Self::flat_plate(d, [x, y, sw, sh], [w, h], if reordering { SETTINGS_DONE_FILL } else { SETTINGS_REST_FILL }, f, alpha);
         let mut write = |text: &str, opacity: f32| {
             if opacity <= 0.0 { return; }
             let width = self.measure(d, text, style);
             let k = scale.min((w * fx - 24.0) / width.max(1.0));
             let base = cy + (baseline(cy - h / 2.0, h, 26.0) - cy) * k;
-            Self::write_scaled(d, text, style, cx - width * k / 2.0, base, k, alpha * opacity);
+            Self::write_control(d, text, style, cx - width * k / 2.0, base, k, alpha * opacity, f);
         };
         if let Some((old, t)) = old_label {
             let (outgoing, incoming) = header_label_opacity(t);
@@ -2833,7 +2836,7 @@ impl SettingsScreen {
         if !chips.is_empty() {
             // Shadow the whole control once, not the moving selection inside it.
             Self::control_plate(d, [chips_x + dx, chips_y, chips_w, chips_h], [chips_w, chips_h], chips_h / 2.0,
-                [1.0, 1.0, 1.0, 0.1], 1.0, settings_focus_shadow(lift), alpha);
+                [1.0, 1.0, 1.0, SETTINGS_REST_FILL], 0.0, settings_focus_shadow(lift), alpha);
         }
         // Selection and focus share an edge-to-edge fill for the active segment.
         if selected.is_some() {
@@ -2849,10 +2852,10 @@ impl SettingsScreen {
                 self.pointer_hits.add(PointerTarget::Chip(i), [cx + dx, chips_y, cw, chips_h], None);
             }
             let on = i == self.wp_cat;
-            let style = if on && chips_focused { &CHIP_FOCUS } else if on { &CHIP_ON } else { &CHIP };
+            let style = if on { &CHIP_ON } else { &CHIP };
             let w = self.measure(d, name, style);
-            Self::write_scaled(d, name, style, cx + cw / 2.0 - w / 2.0 + dx,
-                baseline(chips_y, chips_h, 22.0), 1.0, alpha * if on { 1.0 } else { 0.75 });
+            Self::write_control(d, name, style, cx + cw / 2.0 - w / 2.0 + dx,
+                baseline(chips_y, chips_h, 22.0), 1.0, alpha * if on { 1.0 } else { 0.75 }, if on { lift } else { 0.0 });
         }
     }
 
@@ -3111,6 +3114,23 @@ mod tests {
         assert_eq!(screen.page(), Page::Group(Group::Photos));
         assert_eq!(screen.departing_key, Some(("immich-url", KEY_ROWS.len(), 3)));
         assert!(screen.press_scale(SettingButton::Keyboard("immich-url", KEY_ROWS.len(), 3), 528) < 1.0);
+    }
+
+    #[test]
+    fn print_look_opens_its_own_page_and_saves_only_on_ok() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        focus_row(&mut screen, "Wallpaper", 1);
+        screen.react(Key::Ok, 2);
+        focus_row(&mut screen, "Print Look", 225);
+        let row = screen.focus();
+        screen.react(Key::Ok, 230);
+        assert_eq!(screen.page(), Page::Choice("print-look"));
+        assert_eq!(screen.focus(), 1); // Idle & Screensaver is the current mode.
+        screen.react(Key::Up, 460);
+        assert!(screen.config["printLookMode"].is_null());
+        screen.react(Key::Ok, 461);
+        assert_eq!(screen.config["printLookMode"], json!("off"));
+        assert_eq!((screen.page(), screen.focus()), (Page::Group(Group::Wallpaper), row));
     }
 
     #[test]
@@ -3670,7 +3690,7 @@ mod tests {
     #[test]
     fn header_shadow_uses_the_settings_row_profile_and_fades_with_focus() {
         assert_eq!(settings_focus_shadow(1.0), FOCUS_SHADOW);
-        assert_eq!(settings_focus_shadow(0.5), [14.0, 28.0, 0.15]);
+        assert_eq!(settings_focus_shadow(0.5), [8.0, 36.0, 0.09]);
         assert_eq!(settings_focus_shadow(-0.1)[2], 0.0);
         assert_eq!(settings_focus_shadow(1.1), FOCUS_SHADOW);
     }

@@ -509,18 +509,19 @@ struct FadingWallpaper {
     idle_sharp: Tex,
     glass: Tex,
     veil: Tex,
+    settings_ambient: Tex,
 }
 
 impl FadingWallpaper {
     fn clear(&mut self, d: &Draw) {
-        for texture in [&mut self.sharp, &mut self.idle_sharp, &mut self.glass, &mut self.veil] {
+        for texture in [&mut self.sharp, &mut self.idle_sharp, &mut self.glass, &mut self.veil, &mut self.settings_ambient] {
             d.gfx.free(texture);
             *texture = Tex::default();
         }
     }
 
     fn bytes(&self) -> usize {
-        self.sharp.bytes() + self.idle_sharp.bytes() + self.glass.bytes() + self.veil.bytes()
+        self.sharp.bytes() + self.idle_sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.settings_ambient.bytes()
     }
 }
 
@@ -599,6 +600,7 @@ struct DirectionalTilt {
     edge_key: Option<Key>,
     departing: bool,
     from: [f32; 2],
+    from_light: f32,
 }
 
 impl DirectionalTilt {
@@ -611,7 +613,7 @@ impl DirectionalTilt {
             Key::Down => (limit, 0.0),
             _ => return None,
         };
-        Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, departing: false, from: [0.0; 2] })
+        Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, departing: false, from: [0.0; 2], from_light: 0.0 })
     }
 
     fn leaving(tile: usize, key: Key, now: u32) -> Option<Self> {
@@ -651,6 +653,30 @@ impl DirectionalTilt {
             self.from = [sx, sy];
         }
         self
+    }
+
+    fn continuing_light(mut self, blend: f32) -> Self {
+        self.from_light = blend;
+        self
+    }
+
+    fn light_blend(&self, now: u32) -> f32 {
+        if self.edge_key.is_some() {
+            return 0.0; // No focus handoff when pushing against an edge.
+        }
+        let elapsed = now.wrapping_sub(self.started);
+        let (attack, rebound, settle) = self.phase_times();
+        let ease = |elapsed, span| directional_tilt_ease(elapsed as f32 / span as f32, false);
+        // Reach the cursor light during the initial lean and keep tracking
+        // both the forward and reverse tilts. Blend back from the rebound.
+        if elapsed < attack / 2 {
+            let t = ease(elapsed, attack / 2);
+            self.from_light + (1.0 - self.from_light) * t
+        } else if elapsed < attack + rebound {
+            1.0
+        } else {
+            1.0 - ease(elapsed - attack - rebound, settle)
+        }
     }
 
     fn active(&self, now: u32) -> bool {
@@ -717,19 +743,20 @@ struct TiltReturn {
     tile: usize,
     tilt: [f32; 4],
     pointer: bool,
+    directional_light: f32,
     shrink: Option<(Spring, f32)>,
     fallback: Anim,
 }
 
 impl TiltReturn {
-    fn new(tile: usize, tilt: [f32; 4], lift: Option<Spring>, now: u32) -> Self {
+    fn new(tile: usize, tilt: [f32; 4], lift: Option<Spring>, directional_light: f32, now: u32) -> Self {
         let shrink = lift.and_then(|s| {
             let start = s.at(now);
             (s.target() == 0.0 && start >= 0.08).then_some((s, start))
         });
         let mut fallback = Anim::still(1.0);
         fallback.go(0.0, FREE_TILT_RETURN_MS, &EASE_VEIL, now);
-        Self { tile, tilt, pointer: false, shrink, fallback }
+        Self { tile, tilt, pointer: false, directional_light, shrink, fallback }
     }
 
     fn from_pointer(tile: usize, tilt: [f32; 4], lift: Option<Spring>, now: u32) -> Self {
@@ -741,7 +768,7 @@ impl TiltReturn {
         });
         let mut fallback = Anim::still(1.0);
         fallback.go_after(wait as f32, 0.0, DEPARTING_TILT_SETTLE_MS as f32, &EASE_VEIL, now);
-        Self { tile, tilt, pointer: true, shrink: None, fallback }
+        Self { tile, tilt, pointer: true, directional_light: 0.0, shrink: None, fallback }
     }
 
     fn amount(&self, now: u32) -> f32 {
@@ -941,8 +968,10 @@ pub struct Home {
     wallpaper_fade: Anim,
     pub night: bool,
     pub print: bool,
+    pub print_idle: bool,
     glass: Tex,
     veil: Tex,
+    settings_ambient: Tex,
     blurs_made_with: [i32; 6],
     bar_made_with: f32,
     bar_ends_painted: DockEnds,
@@ -1384,8 +1413,10 @@ impl Home {
             wallpaper_fade: Anim::still(1.0),
             night: false,
             print: false,
+            print_idle: true,
             glass: Tex::default(),
             veil: Tex::default(),
+            settings_ambient: Tex::default(),
             blurs_made_with: [0; 6],
             bar_made_with: 0.0,
             bar_ends_painted: DockEnds::default(),
@@ -1460,7 +1491,7 @@ impl Home {
     }
 
     fn ambient_sharp(sharp: Tex, idle: Tex) -> Tex {
-        // Once-printed Home wallpaper can be reused without allocating another texture.
+        // Reuse the Home texture only when its grade matches the ambient grade.
         if idle.tex != 0 { idle } else { sharp }
     }
 
@@ -1497,6 +1528,7 @@ impl Home {
             d.keep_wallpaper_source(&mut self.fading_from.sharp, &mut self.sharp, visible);
             d.keep_wallpaper_source(&mut self.fading_from.glass, &mut self.glass, visible);
             d.keep_wallpaper_source(&mut self.fading_from.veil, &mut self.veil, visible);
+            d.keep_wallpaper_source(&mut self.fading_from.settings_ambient, &mut self.settings_ambient, visible);
             self.wallpaper_fade = Anim::still(0.0);
             self.wallpaper_fade.go(1.0, WALLPAPER_FADE_MS, &EASE, now);
         } else {
@@ -1511,12 +1543,16 @@ impl Home {
         let crop = crate::wallpaper::home_crop(raw.w, raw.h);
         let light = crate::wallpaper::home_light(self.night);
         d.copy_printed(raw, crop, light, self.print);
-        if !self.print {
+        if self.print != self.print_idle {
             self.idle_sharp = d.gfx.blank(d.gfx.screen_w.min(DESIGN_W as i32), d.gfx.screen_h.min(DESIGN_H as i32));
-            d.gfx.stretched_over(&self.idle_sharp);
-            d.copy_printed(raw, crop, light, true);
+            if self.idle_sharp.tex != 0 {
+                d.gfx.stretched_over(&self.idle_sharp);
+                d.copy_printed(raw, crop, light, self.print_idle);
+            }
         }
         d.gfx.free(&mut raw);
+        d.gfx.free(&mut self.settings_ambient);
+        self.settings_ambient = d.bake_settings_ambient(self.sharp);
         self.blur_wallpaper(d);
     }
 
@@ -1590,13 +1626,19 @@ impl Home {
         (self.fading_from.veil.tex != 0 && fade < 1.0).then_some((self.fading_from.veil, fade))
     }
 
+    pub(crate) fn settings_ambient_at(&self, now: u32) -> (Tex, Option<(Tex, f32)>) {
+        let fade = self.wallpaper_fade.at(now);
+        let old = self.fading_from.settings_ambient;
+        (self.settings_ambient, (old.tex != 0 && fade < 1.0).then_some((old, fade)))
+    }
+
     pub(crate) fn glass_wallpaper_fade_at(&self, now: u32) -> Option<(Tex, f32)> {
         let fade = self.wallpaper_fade.at(now);
         (self.fading_from.glass.tex != 0 && fade < 1.0).then_some((self.fading_from.glass, fade))
     }
 
     pub fn backdrop_bytes(&self) -> usize {
-        self.sharp.bytes() + self.idle_sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.fading_from.bytes()
+        self.sharp.bytes() + self.idle_sharp.bytes() + self.glass.bytes() + self.veil.bytes() + self.settings_ambient.bytes() + self.fading_from.bytes()
             + self.menu_backdrop.bytes() + self.folder_backdrop.bytes() + self.guide_backdrop.bytes()
             + self.panel_backdrop.bytes() + self.notice_backdrop.bytes()
     }
@@ -2231,17 +2273,19 @@ impl Home {
     fn directional_tile_feedback(&mut self, was_in_rows: Option<usize>, key: Key, source: KeySource, now: u32) {
         let focused = self.shows_tile_focus().then_some(self.focus);
         let prior = focused.and_then(|at| self.tile_tilt_uniform(at, now));
+        let prior_light = focused.map_or(0.0, |at| self.directional_light_at(at, now));
         self.returning_tilts.retain(|r| Some(r.tile) != focused);
         if source == KeySource::Dpad && key.is_direction() && !self.reduce_motion && self.lab.is_none() && self.in_rows() {
             if let Some(from) = was_in_rows {
                 if from != self.focus {
                     let departing = self.tile_tilt_uniform(from, now);
+                    let departing_light = self.directional_light_at(from, now);
                     self.release_directional_tilt(now);
                     self.returning_tilts.retain(|r| r.tile != self.focus && r.tile != from);
                     self.departing_tilts.retain(|p| p.tile != from && p.tile != self.focus && p.active(now));
-                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.starting_at(prior));
+                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.starting_at(prior).continuing_light(prior_light));
                     if let Some(pulse) = DirectionalTilt::leaving(from, key, now) {
-                        self.departing_tilts.push(pulse.starting_at(departing));
+                        self.departing_tilts.push(pulse.starting_at(departing).continuing_light(departing_light));
                     }
                 } else if !self.directional_tilt.as_ref().is_some_and(|p| p.tile == self.focus && p.edge_key == Some(key)) {
                     self.release_directional_tilt(now);
@@ -2778,8 +2822,21 @@ impl Home {
         if let Some(angle) = pulse.at(now) {
             let lift = self.tiles.get(pulse.tile).map(|tile| tile.motion.lift);
             self.returning_tilts.retain(|r| r.tile != pulse.tile);
-            self.returning_tilts.push(TiltReturn::new(pulse.tile, angle, lift, now));
+            self.returning_tilts.push(TiltReturn::new(pulse.tile, angle, lift, pulse.light_blend(now), now));
         }
+    }
+
+    fn directional_light_at(&self, at: usize, now: u32) -> f32 {
+        if self.reduce_motion || self.lab.is_some() {
+            return 0.0;
+        }
+        if let Some(pulse) = self.directional_tilt.iter().chain(self.departing_tilts.iter())
+            .find(|pulse| pulse.tile == at && pulse.active(now))
+        {
+            return pulse.light_blend(now);
+        }
+        self.returning_tilts.iter().find(|r| r.tile == at)
+            .map_or(0.0, |r| r.directional_light * r.amount(now))
     }
 
     fn tile_tilt_uniform(&self, at: usize, now: u32) -> Option<[f32; 4]> {
@@ -3274,6 +3331,7 @@ impl Home {
         // Shared by the Home grid, Dock, folder tiles and Live TV tiles.
         p.set1(c"u_reflect", 1.0);
         p.set1(c"u_pointer_light", 0.0);
+        p.set1(c"u_directional_light", 0.0);
     }
 
     fn resting_tile(d: &mut Draw, tile: &mut Tile, icon: Tex, shade: f32, face_only: bool) -> Tex {
@@ -3474,7 +3532,14 @@ impl Home {
         let scale = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
             .map_or(1.0, |press| press.painted_scale(LaunchTile::Home, self.shows_tile_focus() && at == self.focus, f, now));
         let (x, y, w, h) = centred_tile_box((x + w / 2.0, y + h / 2.0), (w * scale, h * scale));
-        if scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none() && tile.motion.resting(now) {
+        // Keep the shader active when the rebound passes exactly through flat:
+        // the blend is still live even though there is no geometric tilt then.
+        let directional_light = if matches!(self.zone, Zone::Rows | Zone::Top) {
+            self.directional_light_at(at, now) * (1.0 - carry)
+        } else { 0.0 };
+        if scale == 1.0 && f <= 0.0 && carry == 0.0 && angle == 0.0 && tilt.is_none()
+            && directional_light <= 0.0 && tile.motion.resting(now)
+        {
             if self.dock {
                 let (rw, rh) = (TILE_W + 2.0 * TILE_MARGIN, TILE_H + 2.0 * TILE_MARGIN);
                 return d.picture(resting, x - TILE_MARGIN, y - TILE_MARGIN, rw, rh, 1.0);
@@ -3490,6 +3555,7 @@ impl Home {
         let hover_light = self.pointer_tilt.as_ref().is_some_and(|p| p.tile == at)
             || self.returning_tilts.iter().any(|p| p.tile == at && p.pointer && p.at(now).is_some());
         d.p.tile.set1(c"u_pointer_light", if hover_light { f.clamp(0.0, 1.0) } else { 0.0 });
+        d.p.tile.set1(c"u_directional_light", if hover_light { 0.0 } else { directional_light });
         if let Some([cx, cy, sx, sy]) = tilt {
             d.p.tile.set4(c"u_tilt", cx, cy, sx, sy);
         }
@@ -3615,17 +3681,19 @@ impl Home {
     }
 
     fn draw_travelling_clock(&mut self, d: &mut Draw, alpha: f32, asleep: f32, target: (f32, f32)) {
-        let (time, period, _) = self.clock.clone();
-        let time_style = if d.fonts.is_sf("600-clock") { crate::saver::TIME } else { crate::saver::TIME_TNUM };
-        let mix = |a: f32, b: f32| a + (b - a) * asleep;
-        let scale = mix(TIME.px as f32 / time_style.px as f32, 1.0);
-        let (x, baseline) = (mix(TIME_LEFT, target.0), mix(TIME_BASELINE, target.1));
-        let Some(time) = d.text(&time, &time_style) else { return };
-        time.draw_scaled(d, x, baseline, scale, alpha);
-        if let Some(p) = d.text(&period, &crate::saver::PERIOD) {
-            let period_scale = mix(PERIOD.px as f32 / crate::saver::PERIOD.px as f32, 1.0);
-            p.draw_scaled(d, x + time.advance * scale + mix(PERIOD_GAP, crate::saver::PERIOD_GAP), baseline - mix(9.0, crate::saver::PERIOD_RISE), period_scale, alpha);
-        }
+        d.photo_readout(|d| {
+            let (time, period, _) = self.clock.clone();
+            let time_style = if d.fonts.is_sf("600-clock") { crate::saver::TIME } else { crate::saver::TIME_TNUM };
+            let mix = |a: f32, b: f32| a + (b - a) * asleep;
+            let scale = mix(TIME.px as f32 / time_style.px as f32, 1.0);
+            let (x, baseline) = (mix(TIME_LEFT, target.0), mix(TIME_BASELINE, target.1));
+            let Some(time) = d.text(&time, &time_style) else { return };
+            time.draw_scaled(d, x, baseline, scale, alpha);
+            if let Some(p) = d.text(&period, &crate::saver::PERIOD) {
+                let period_scale = mix(PERIOD.px as f32 / crate::saver::PERIOD.px as f32, 1.0);
+                p.draw_scaled(d, x + time.advance * scale + mix(PERIOD_GAP, crate::saver::PERIOD_GAP), baseline - mix(9.0, crate::saver::PERIOD_RISE), period_scale, alpha);
+            }
+        });
     }
 
     fn draw_idle_status(&mut self, d: &mut Draw, clock_alpha: f32, idle: f32) {
@@ -3645,71 +3713,79 @@ impl Home {
         if alpha <= 0.0 {
             return;
         }
-        let (time, period, date) = self.clock.clone();
-        let weather = self.weather.clone().filter(|_| self.weather_line);
-        let time_style = if d.fonts.is_sf("600-clock") { TIME } else { TIME_TNUM };
-        if let Some(time) = d.text(&time, &time_style).filter(|_| asleep <= 0.0 && idle <= 0.0) {
-            time.draw(d, TIME_LEFT, TIME_BASELINE, alpha);
-            if let Some(period) = d.text(&period, &PERIOD) {
-                period.draw(d, TIME_LEFT + time.advance + PERIOD_GAP, TIME_BASELINE - 9.0, alpha);
+        self.draw_home_status(d, alpha, asleep <= 0.0 && idle <= 0.0);
+    }
+
+    fn draw_home_status(&mut self, d: &mut Draw, alpha: f32, with_clock: bool) {
+        d.photo_readout(|d| {
+            let (time, period, date) = self.clock.clone();
+            let weather = self.weather.clone().filter(|_| self.weather_line);
+            let time_style = if d.fonts.is_sf("600-clock") { TIME } else { TIME_TNUM };
+            if let Some(time) = d.text(&time, &time_style).filter(|_| with_clock) {
+                time.draw(d, TIME_LEFT, TIME_BASELINE, alpha);
+                if let Some(period) = d.text(&period, &PERIOD) {
+                    period.draw(d, TIME_LEFT + time.advance + PERIOD_GAP, TIME_BASELINE - 9.0, alpha);
+                }
             }
-        }
-        if let Some(date) = d.text(&date, &DATE) {
-            date.draw(d, ROWS_EDGE, DATE_BASELINE, alpha);
-        }
-        if let Some(w) = weather.filter(|_| self.forecast != Forecast::Large) {
-            let icon = d.glyph(weather::icon(w.kind, w.day), 32, 1.8);
-            let x = ROWS_EDGE - 2.0;
-            d.inked_picture(icon, x, WEATHER_ICON_TOP + 1.0, 32.0, 32.0, [0.0, 0.0, 0.0, 0.35 * alpha]);
-            d.inked_picture(icon, x, WEATHER_ICON_TOP, 32.0, 32.0, [INK_ON_PHOTO[0], INK_ON_PHOTO[1], INK_ON_PHOTO[2], alpha]);
-            let mut x = x + 32.0 + 10.0;
-            if let Some(temp) = d.text(&format!("{}°", w.temp), &WEATHER_LINE) {
-                temp.draw(d, x, WEATHER_BASELINE, alpha);
-                x += temp.advance + 12.0;
+            if let Some(date) = d.text(&date, &DATE) {
+                date.draw(d, ROWS_EDGE, DATE_BASELINE, alpha);
             }
-            if let Some(cond) = d.text(&w.label, &WEATHER_LINE) {
-                cond.draw(d, x, WEATHER_BASELINE, alpha);
+            if let Some(w) = weather.filter(|_| self.forecast != Forecast::Large) {
+                let icon = d.glyph(weather::icon(w.kind, w.day), 32, 1.8);
+                let x = ROWS_EDGE - 2.0;
+                d.inked_picture(icon, x, WEATHER_ICON_TOP + 1.0, 32.0, 32.0, [0.0, 0.0, 0.0, 0.35 * alpha]);
+                d.inked_picture(icon, x, WEATHER_ICON_TOP, 32.0, 32.0, [INK_ON_PHOTO[0], INK_ON_PHOTO[1], INK_ON_PHOTO[2], alpha]);
+                let mut x = x + 32.0 + 10.0;
+                if let Some(temp) = d.text(&format!("{}°", w.temp), &WEATHER_LINE) {
+                    temp.draw(d, x, WEATHER_BASELINE, alpha);
+                    x += temp.advance + 12.0;
+                }
+                if let Some(cond) = d.text(&w.label, &WEATHER_LINE) {
+                    cond.draw(d, x, WEATHER_BASELINE, alpha);
+                }
             }
-        }
+        });
     }
 
     fn draw_forecast(&mut self, d: &mut Draw, alpha: f32) {
-        let Some(w) = self.weather.clone().filter(|_| self.forecast != Forecast::Off) else { return };
-        if alpha <= 0.0 {
-            return;
-        }
-        if self.forecast == Forecast::Large {
-            let hours = weather::hours_ahead(&w, self.unix_now, crate::saver::LARGE_HOURS);
+        d.photo_readout(|d| {
+            let Some(w) = self.weather.clone().filter(|_| self.forecast != Forecast::Off) else { return };
+            if alpha <= 0.0 {
+                return;
+            }
+            if self.forecast == Forecast::Large {
+                let hours = weather::hours_ahead(&w, self.unix_now, crate::saver::LARGE_HOURS);
+                if hours.is_empty() {
+                    return;
+                }
+                let large = crate::saver::Large::lay_out(d, &w, &hours, self.twenty_four_hour);
+                return large.draw(d, &w, &hours, self.twenty_four_hour, ROWS_EDGE + large.width, CAST_BOTTOM, alpha);
+            }
+            let hours = weather::hours_ahead(&w, self.unix_now, CAST_HOURS);
             if hours.is_empty() {
                 return;
             }
-            let large = crate::saver::Large::lay_out(d, &w, &hours, self.twenty_four_hour);
-            return large.draw(d, &w, &hours, self.twenty_four_hour, ROWS_EDGE + large.width, CAST_BOTTOM, alpha);
-        }
-        let hours = weather::hours_ahead(&w, self.unix_now, CAST_HOURS);
-        if hours.is_empty() {
-            return;
-        }
-        let width = hours.len() as f32 * (CAST_COL + CAST_GAP) - CAST_GAP;
-        let top = CAST_BOTTOM - 103.8;
-        for (i, hour) in hours.iter().enumerate() {
-            let centre = ROWS_EDGE + i as f32 * (CAST_COL + CAST_GAP) + CAST_COL / 2.0;
-            let icon = d.glyph(weather::icon(hour.kind, hour.day), CAST_ICON as i32, 1.8);
-            d.inked_picture(icon, centre - CAST_ICON / 2.0, top + 1.0, CAST_ICON, CAST_ICON, [0.0, 0.0, 0.0, 0.35 * alpha]);
-            d.inked_picture(icon, centre - CAST_ICON / 2.0, top, CAST_ICON, CAST_ICON, [1.0, 1.0, 1.0, alpha]);
-            if let Some(temp) = d.text(&format!("{}°", hour.temp), &CAST_TEMP) {
-                temp.draw(d, centre - temp.advance / 2.0, top + 57.4, alpha);
+            let width = hours.len() as f32 * (CAST_COL + CAST_GAP) - CAST_GAP;
+            let top = CAST_BOTTOM - 103.8;
+            for (i, hour) in hours.iter().enumerate() {
+                let centre = ROWS_EDGE + i as f32 * (CAST_COL + CAST_GAP) + CAST_COL / 2.0;
+                let icon = d.glyph(weather::icon(hour.kind, hour.day), CAST_ICON as i32, 1.8);
+                d.inked_picture(icon, centre - CAST_ICON / 2.0, top + 1.0, CAST_ICON, CAST_ICON, [0.0, 0.0, 0.0, 0.35 * alpha]);
+                d.inked_picture(icon, centre - CAST_ICON / 2.0, top, CAST_ICON, CAST_ICON, [1.0, 1.0, 1.0, alpha]);
+                if let Some(temp) = d.text(&format!("{}°", hour.temp), &CAST_TEMP) {
+                    temp.draw(d, centre - temp.advance / 2.0, top + 57.4, alpha);
+                }
+                if let Some(time) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &CAST_TIME) {
+                    time.draw(d, centre - time.advance / 2.0, top + 85.8, alpha * 0.6);
+                }
+                let pill_y = CAST_BOTTOM - 5.0;
+                let fill = if hour.rain >= RAIN_LIKELY { [0.486, 0.769, 1.0, 1.0] } else { [0.486, 0.769, 1.0, 0.6] };
+                self.round_bar(d, centre - 22.0, pill_y, 44.0, [1.0, 1.0, 1.0, 0.24 * alpha]);
+                if hour.rain > 0 {
+                    self.round_bar(d, centre - 22.0, pill_y, 44.0 * hour.rain.min(100) as f32 / 100.0, [fill[0], fill[1], fill[2], fill[3] * alpha]);
+                }
             }
-            if let Some(time) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &CAST_TIME) {
-                time.draw(d, centre - time.advance / 2.0, top + 85.8, alpha * 0.6);
-            }
-            let pill_y = CAST_BOTTOM - 5.0;
-            let fill = if hour.rain >= RAIN_LIKELY { [0.486, 0.769, 1.0, 1.0] } else { [0.486, 0.769, 1.0, 0.6] };
-            self.round_bar(d, centre - 22.0, pill_y, 44.0, [1.0, 1.0, 1.0, 0.24 * alpha]);
-            if hour.rain > 0 {
-                self.round_bar(d, centre - 22.0, pill_y, 44.0 * hour.rain.min(100) as f32 / 100.0, [fill[0], fill[1], fill[2], fill[3] * alpha]);
-            }
-        }
+        });
     }
 
     fn round_bar(&self, d: &mut Draw, x: f32, y: f32, w: f32, ink: [f32; 4]) {
@@ -3733,10 +3809,8 @@ impl Home {
         let w = w.max(5.0);
         let ends = 2.5;
         let piece = |d: &Draw, from_u: f32, to_u: f32, at: f32, width: f32| {
-            d.p.ink.bind(0, c"u_tex", picture.tex);
-            d.p.ink.set4(c"u_box", at - from_u * width / (to_u - from_u), y, width / (to_u - from_u), 5.0);
-            d.p.ink.set4(c"u_ink", ink[0], ink[1], ink[2], ink[3]);
-            d.gfx.quad(&d.p.ink, at, y, width, 5.0);
+            let uv_width = width / (to_u - from_u);
+            d.inked_picture_region(picture, [at - from_u * uv_width, y, uv_width, 5.0], [at, y, width, 5.0], ink);
         };
         piece(d, 0.0, ends / 64.0, x, ends);
         piece(d, ends / 64.0, 1.0 - ends / 64.0, x + ends, w - 2.0 * ends);
@@ -3744,16 +3818,18 @@ impl Home {
     }
 
     fn draw_caption(&mut self, d: &mut Draw, alpha: f32) {
-        let Some((title, credit)) = self.caption.clone() else { return };
-        if alpha <= 0.0 {
-            return;
-        }
-        if let Some(t) = d.text(&title, &CAPTION_TITLE) {
-            t.draw(d, CAPTION_RIGHT - t.advance, CAPTION_TITLE_BASELINE, 0.7 * alpha);
-        }
-        if let Some(c) = d.text(&credit, &CAPTION_CREDIT) {
-            c.draw(d, CAPTION_RIGHT - c.advance, CAPTION_CREDIT_BASELINE, 0.7 * alpha);
-        }
+        d.photo_readout(|d| {
+            let Some((title, credit)) = self.caption.clone() else { return };
+            if alpha <= 0.0 {
+                return;
+            }
+            if let Some(t) = d.text(&title, &CAPTION_TITLE) {
+                t.draw(d, CAPTION_RIGHT - t.advance, CAPTION_TITLE_BASELINE, 0.7 * alpha);
+            }
+            if let Some(c) = d.text(&credit, &CAPTION_CREDIT) {
+                c.draw(d, CAPTION_RIGHT - c.advance, CAPTION_CREDIT_BASELINE, 0.7 * alpha);
+            }
+        });
     }
 
     fn pill_focus(&self, at: usize, now: u32) -> f32 {
@@ -3811,13 +3887,19 @@ impl Home {
                 let r = SHORTCUT_BUTTON / 2.0 * focus_x * press;
                 let shape = Shape { cx, cy, hw: r, hh: r, radius: r, alpha: plate, ..Shape::default() };
                 // Render individual plates, not a merged background for the row.
-                d.liquid_glass_transition(&[shape], &[], d.look.cc_merge, 3.0, self.glass_wallpaper_fade_at(now));
+                d.home_shortcut_plate(shape, self.glass_wallpaper_fade_at(now));
             }
             let g = (if at == SETTINGS_BUTTON { 34.0 } else { 32.0 + 2.0 * open }) * focus_x;
             let rect = shortcut_rect(cx, cy, g);
+            // The centre icon is always present; its resting 50% ink must
+            // not dim its shadow. Hidden siblings still fade as a whole.
+            let shadow_alpha = if at == CONTROLS_BUTTON { alpha } else { opacity };
+            d.shortcut_glyph_shadow(glyph, rect, shadow_alpha);
             let icon = d.glyph(glyph, 34, 1.8);
             let ink = if at == CONTROLS_BUTTON { opacity } else { (0.90 + 0.10 * focus * open) * opacity };
-            d.inked_picture(icon, rect[0], rect[1], rect[2], rect[3], [1.0, 1.0, 1.0, ink]);
+            d.photo_readout(|d| {
+                d.inked_picture(icon, rect[0], rect[1], rect[2], rect[3], [1.0, 1.0, 1.0, ink]);
+            });
             if hit_enabled && expanded && open >= 0.94 {
                 // An icon-only shortcut owns its full circular button area.
                 let size = SHORTCUT_BUTTON * focus_x;
@@ -3829,8 +3911,10 @@ impl Home {
                     if let Some(badge) = d.text(&count.to_string(), &NOTIFICATION_BADGE) {
                         let centre = cx + 14.0;
                         let wide = (badge.advance + 9.0).max(20.0);
-                        d.fill(centre - wide / 2.0, cy - 22.0, wide, 20.0, 10.0, [0.82, 0.25, 0.19, opacity]);
-                        badge.draw(d, centre - badge.advance / 2.0, cy - 7.0, opacity);
+                        d.photo_readout(|d| {
+                            d.fill(centre - wide / 2.0, cy - 22.0, wide, 20.0, 10.0, [0.82, 0.25, 0.19, opacity]);
+                            badge.draw(d, centre - badge.advance / 2.0, cy - 7.0, opacity);
+                        });
                     }
                 }
             }
@@ -4166,7 +4250,7 @@ impl Home {
         // Render the familiar scene (so glass still samples its background),
         // but track how much RGB belongs to the foreground in the alpha channel.
         d.gfx.screen_is(Some(self.idle_print_scene));
-        self.draw_home_scene(d, now, true);
+        d.with_ambient_print(idle, |d| self.draw_home_scene(d, now, true));
         // Like the clock and weather, notices shown on plain Idle are part of
         // its Print Look; cover and panel notices instead use the final frame.
         if toast_in_idle {
@@ -4611,6 +4695,23 @@ mod tests {
         assert_eq!(home.glass_wallpaper_fade_at(start), Some((old_blur, 0.0)));
         assert_eq!(home.glass_wallpaper_fade_at(half), Some((old_blur, home.wallpaper_fade.at(half))));
         assert_eq!(home.glass_wallpaper_fade_at(start + WALLPAPER_FADE_MS as u32), None);
+    }
+
+    #[test]
+    fn settings_wallpaper_fades_independently_of_the_home_veil() {
+        let mut home = Home::new();
+        let previous = Tex { tex: 12, w: 60, h: 33 };
+        let current = Tex { tex: 15, ..previous };
+        home.settings_ambient = current;
+        home.fading_from.settings_ambient = previous;
+        let start = 10_000;
+        home.wallpaper_fade = Anim::still(0.0);
+        home.wallpaper_fade.go(1.0, WALLPAPER_FADE_MS, &EASE, start);
+        let middle = start + (WALLPAPER_FADE_MS / 2.0) as u32;
+        assert_eq!(home.cover_wallpaper_fade_at(middle), None);
+        assert_eq!(home.settings_ambient_at(start), (current, Some((previous, 0.0))));
+        assert_eq!(home.settings_ambient_at(middle), (current, Some((previous, home.wallpaper_fade.at(middle)))));
+        assert_eq!(home.settings_ambient_at(start + WALLPAPER_FADE_MS as u32), (current, None));
     }
 
     #[test]
@@ -5677,13 +5778,41 @@ mod tests {
     }
 
     #[test]
+    fn dpad_handoff_blends_static_light_into_both_tilts_and_back() {
+        for (from, to, key) in [(0, 1, Key::Right), (1, 0, Key::Left), (0, 6, Key::Down), (6, 0, Key::Up)] {
+            let mut home = hover_home(false, from);
+            let start = 1000;
+            assert_eq!(home.react(key), None);
+            home.directional_tile_feedback(Some(from), key, KeySource::Dpad, start);
+            for (tile, attack, rebound, settle) in [
+                (to, KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS),
+                (from, DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS, DEPARTING_TILT_SETTLE_MS),
+            ] {
+                let at = |elapsed| home.directional_light_at(tile, start + elapsed);
+                assert_eq!(at(0), 0.0);
+                assert!(at(attack / 4) > 0.0 && at(attack / 4) < 1.0);
+                assert_eq!(at(attack), 1.0);
+                assert_eq!(at(attack + rebound), 1.0);
+                assert!((at(attack + rebound + settle / 2) - 0.5).abs() < 0.001);
+                assert_eq!(at(attack + rebound + settle), 0.0);
+            }
+            home.reduce_motion = true;
+            assert_eq!(home.directional_light_at(from, start + 200), 0.0);
+        }
+        let edge = DirectionalTilt::at_edge(0, Key::Left, 1000).unwrap();
+        assert_eq!(edge.light_blend(1250), 0.0);
+    }
+
+    #[test]
     fn rapid_dpad_reversal_continues_from_each_tiles_current_angle() {
         let mut home = hover_home(false, 0);
         assert_eq!(home.react(Key::Right), None);
         home.directional_tile_feedback(Some(0), Key::Right, KeySource::Dpad, 100);
         let before = [0, 1].map(|at| home.tile_tilt_uniform(at, 140).unwrap()[3]);
+        let before_light = [0, 1].map(|at| home.directional_light_at(at, 140));
         assert_eq!(home.react(Key::Left), None);
         home.directional_tile_feedback(Some(1), Key::Left, KeySource::Dpad, 140);
+        assert_eq!([0, 1].map(|at| home.directional_light_at(at, 140)), before_light);
         for (at, expected) in before.into_iter().enumerate() {
             assert!((home.tile_tilt_uniform(at, 140).unwrap()[3] - expected).abs() < 0.0001);
         }

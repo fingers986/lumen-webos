@@ -1165,11 +1165,7 @@ impl Guide {
         let open = self.rail.at(now);
         if interactive && open > 0.0 {
             let x = -RAIL_W * (1.0 - open);
-            d.p.fill.activate();
-            d.p.fill.set4(c"u_box", x, 0.0, RAIL_W, DESIGN_H);
-            d.p.fill.set1(c"u_radius", 0.0);
-            d.p.fill.set4(c"u_ink", 12.0 / 255.0, 14.0 / 255.0, 24.0 / 255.0, 0.94);
-            d.gfx.quad(&d.p.fill, x, 0.0, RAIL_W, DESIGN_H);
+            d.fill(x, 0.0, RAIL_W, DESIGN_H, 0.0, [12.0 / 255.0, 14.0 / 255.0, 24.0 / 255.0, 0.94]);
             self.pointer_hits.add(PointerTarget::Block, [0.0, 0.0, x + RAIL_W, DESIGN_H], None);
         }
         let target = if interactive && self.on_rail { self.rail_items().get(self.rail_at).map(|i| i.0) } else { None };
