@@ -1,4 +1,4 @@
-use crate::anim::{tile_reorder_angle, Anim, ButtonPress, Spring, TileTap, EASE_OUT, EASE_SCROLL};
+use crate::anim::{tile_reorder_angle, Anim, ButtonPress, InkFades, INK_FADE_MS, Spring, TileTap, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
 use crate::draw::{scroll_sides, DEFAULT_SCROLL_FADE, decoded, Decoded, Draw, Plate, Style};
 use crate::ffi::*;
@@ -139,7 +139,7 @@ pub enum Outcome {
     GlassLab,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Eq, Hash)]
 enum Tab {
     Apps,
     Sources,
@@ -153,7 +153,7 @@ pub struct ChannelTile {
     pub logo: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Eq, Hash)]
 enum Page {
     Root,
     Group(Group),
@@ -224,7 +224,7 @@ struct WpEntry {
     plain: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SettingButton {
     Navigation(Page),
     Option(&'static str),
@@ -249,6 +249,7 @@ fn category_button(label: &str) -> Option<SettingButton> {
 }
 
 struct Row {
+    disabled: bool,
     button: SettingButton,
     label: String,
     value: Option<String>,
@@ -452,7 +453,18 @@ enum FolderNameEdit {
     Create(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SettingsInk {
+    RowTick(SettingButton),
+    GridTick(Tab, u64),
+    WallpaperTick(u64),
+    WallpaperImage(u64),
+    WallpaperTab(usize),
+}
+
 pub struct SettingsScreen {
+    detail_ink: InkFades<SettingsInk, ()>,
+    value_ink: InkFades<SettingButton, String>,
     pointer_hits: crate::pointer::Hits<PointerTarget>,
     config: Value,
     apps: Vec<App>,
@@ -477,6 +489,7 @@ pub struct SettingsScreen {
     caps: bool,
     key_at: (usize, usize),
     live: Shared,
+    tv_jobs: Shared,
     started: bool,
     app_dir: String,
     pub online: bool,
@@ -484,7 +497,7 @@ pub struct SettingsScreen {
     cities: Vec<City>,
     pictures: Vec<Picture>,
     wallpaper_catalog: RefCell<Option<(u32, u32, Rc<WallpaperCatalog>)>>,
-    cached: Option<(u32, u32, Rc<Vec<Opt>>)>,
+    cached: Option<(u32, (u32, u32), Rc<Vec<Opt>>)>,
     generation: u32,
     enter: Anim,
     departing: Option<DepartingList>,
@@ -767,6 +780,7 @@ impl SettingsScreen {
             caps: false,
             key_at: (1, 0),
             live: Shared::default(),
+            tv_jobs: Shared::default(),
             started: false,
             app_dir: String::new(),
             online: true,
@@ -792,6 +806,8 @@ impl SettingsScreen {
             grid_scroll: Anim::still(0.0),
             grid_moves: HashMap::new(),
             grid_unwobble: None,
+            detail_ink: InkFades::default(),
+            value_ink: InkFades::default(),
             tile_tap: TileTap::new(),
             pill_x: Anim::still(-1.0),
             pill_w: Anim::still(0.0),
@@ -804,6 +820,11 @@ impl SettingsScreen {
             drop_tiles: false,
             reduce_motion,
         }
+    }
+
+    pub(crate) fn with_tv_jobs(mut self, jobs: Shared) -> Self {
+        self.tv_jobs = jobs;
+        self
     }
 
     pub(crate) fn rename_folder(config: Value, name: String, now: u32) -> Self {
@@ -851,8 +872,8 @@ impl SettingsScreen {
         // An input event may have built an empty catalogue before asset loading.
         self.wallpaper_catalog.get_mut().take();
         let tv_dir = if cfg!(feature = "webos") { NATIVE_DIR.to_string() } else { d.app_dir.clone() };
-        tv::read_tv(&self.live, &tv_dir);
-        tv::read_side(&self.live, self.online);
+        tv::read_tv(&self.tv_jobs, &tv_dir);
+        tv::read_side(&self.tv_jobs, self.online);
         tv::read_inputs(&self.live);
         tv::read_immich(&self.live);
     }
@@ -894,7 +915,7 @@ impl SettingsScreen {
         match self.page() {
             Page::Root | Page::Group(_) | Page::Choice(_) => {
                 let focus = self.focus();
-                self.list_page()?.rows.get(focus).map(|row| row.button)
+                self.list_page()?.rows.get(focus).filter(|row| !row.disabled).map(|row| row.button)
             }
             Page::Grid(tab) if self.zone == Zone::Button => Some(SettingButton::Reorder(tab)),
             Page::Wallpaper if self.zone == Zone::Chips => {
@@ -1012,17 +1033,15 @@ impl SettingsScreen {
     }
 
     fn options(&mut self) -> Rc<Vec<Opt>> {
-        let changed = self.live.lock().map_or(0, |l| l.changed);
+        let (Ok(live), Ok(jobs)) = (self.live.lock(), self.tv_jobs.lock()) else { return Rc::new(Vec::new()) };
+        let changed = (live.changed, jobs.changed);
         if let Some((generation, seen, all)) = &self.cached {
-            if *generation == self.generation && *seen == changed {
-                return all.clone();
-            }
+            if *generation == self.generation && *seen == changed { return all.clone(); }
         }
-        let all = {
-            let Ok(live) = self.live.lock() else { return Rc::new(Vec::new()) };
-            let facts = Facts { tv: live.tv.as_ref(), tv_failed: live.tv_failed, busy: &live.busy, side: live.side.as_ref(), immich: &live.immich, cities: &self.cities, dev: self.dev };
-            Rc::new(opts::options(&self.config, &facts))
-        };
+        let facts = Facts { tv: jobs.tv.as_ref(), tv_failed: jobs.tv_failed, busy: jobs.busy_row(),
+            side: jobs.side.as_ref(), side_failed: jobs.side_failed,
+            immich: &live.immich, cities: &self.cities, dev: self.dev };
+        let all = Rc::new(opts::options(&self.config, &facts));
         self.cached = Some((self.generation, changed, all.clone()));
         all
     }
@@ -1036,9 +1055,10 @@ impl SettingsScreen {
         self.generation = self.generation.wrapping_add(1);
         self.reduce_motion = self.config["reduceMotion"].as_bool() == Some(true);
         if changes.iter().any(|(key, _)| SCHEDULE_KEYS.contains(&key.as_str())) {
-            root::write_shared_file("backlight-schedule", &opts::brightness_schedule(&self.config), |written| {
+            root::write_brightness_schedule(&opts::brightness_schedule(&self.config), |written| {
                 if let Err(why) = written {
                     crate::note!("brightness schedule: {}", why);
+                    crate::toast("Couldn’t save the brightness schedule to the TV".into(), true);
                 }
             });
         }
@@ -1230,11 +1250,11 @@ impl SettingsScreen {
                 let mut rows = Vec::new();
                 let mut acts = Vec::new();
                 for (tab, label, _) in tabs {
-                    rows.push(Row { button: SettingButton::Navigation(Page::Grid(tab)), label: label.into(), value: None, chevron: true, ticked: None });
+                    rows.push(Row { disabled: false, button: SettingButton::Navigation(Page::Grid(tab)), label: label.into(), value: None, chevron: true, ticked: None });
                     acts.push(Activate::Push(Page::Grid(tab), 0));
                 }
                 for g in groups {
-                    rows.push(Row { button: SettingButton::Navigation(Page::Group(g.0)), label: g.1.into(), value: None, chevron: true, ticked: None });
+                    rows.push(Row { disabled: false, button: SettingButton::Navigation(Page::Group(g.0)), label: g.1.into(), value: None, chevron: true, ticked: None });
                     acts.push(Activate::Push(Page::Group(g.0), 0));
                 }
                 Some(ListPage { title: "Settings".into(), glyph, descriptions: vec![String::new(); rows.len()], rows, acts })
@@ -1242,14 +1262,14 @@ impl SettingsScreen {
             Page::Group(group) => {
                 let (title, glyph) = group_named(group);
                 let list: Vec<&Opt> = all.iter().filter(|o| o.group == group).collect();
-                let mut rows: Vec<Row> = list.iter().map(|o| Row { button: SettingButton::Option(o.id), label: o.label.clone(), value: Some(o.value.clone()), chevron: o.opens_a_page(), ticked: None }).collect();
+                let mut rows: Vec<Row> = list.iter().map(|o| Row { disabled: o.disabled(), button: SettingButton::Option(o.id), label: o.label.clone(), value: Some(o.value.clone()), chevron: o.opens_a_page(), ticked: None }).collect();
                 let mut descriptions: Vec<String> = list.iter().map(|o| o.description.clone()).collect();
                 let mut acts: Vec<Activate> = list.iter().map(|o| Activate::Option(o.id)).collect();
                 if group == Group::Wallpaper {
                     let catalog = self.wallpaper_catalog();
                     if !catalog.categories.is_empty() {
                         let at = list.iter().position(|o| o.id == "wp-type").map_or(0, |i| i + 1);
-                        rows.insert(at, Row { button: SettingButton::Navigation(Page::Wallpaper), label: "Choose wallpaper".into(), value: None, chevron: true, ticked: None });
+                        rows.insert(at, Row { disabled: false, button: SettingButton::Navigation(Page::Wallpaper), label: "Choose wallpaper".into(), value: None, chevron: true, ticked: None });
                         descriptions.insert(at, catalog.summary.clone());
                         acts.insert(at, Activate::Push(Page::Wallpaper, 0));
                     }
@@ -1259,7 +1279,7 @@ impl SettingsScreen {
             Page::Choice(id) => {
                 let o = all.iter().find(|o| o.id == id)?;
                 let Kind::List { labels, values, at, picks } = &o.kind else { return None };
-                let rows = labels.iter().enumerate().map(|(i, l)| Row { button: choice_button(id, values.get(i), l), label: l.clone(), value: None, chevron: false, ticked: Some(picks.as_ref().map_or(i == *at, |p| p.contains(&i))) }).collect();
+                let rows = labels.iter().enumerate().map(|(i, l)| Row { disabled: false, button: choice_button(id, values.get(i), l), label: l.clone(), value: None, chevron: false, ticked: Some(picks.as_ref().map_or(i == *at, |p| p.contains(&i))) }).collect();
                 Some(ListPage { title: o.label.clone(), glyph: group_named(o.group).1, descriptions: vec![o.description.clone(); labels.len()], rows, acts: Vec::new() })
             }
             _ => None,
@@ -1444,15 +1464,16 @@ impl SettingsScreen {
     }
 
     fn action(&mut self, id: &'static str) -> Outcome {
-        let (state, side) = match self.live.lock() {
-            Ok(l) => (l.tv.clone(), l.side.clone()),
+        let (state, side) = match self.tv_jobs.lock() {
+            Ok(l) if l.has_pending_job() && !matches!(id, "immich-test" | "glass-lab") => return Outcome::Stay,
+            Ok(l) => (l.tv.clone(), (!l.side_failed).then(|| l.side.clone()).flatten()),
             Err(_) => return Outcome::Stay,
         };
         let dir = self.tv_dir();
-        let live = self.live.clone();
+        let jobs = self.tv_jobs.clone();
         match id {
             "immich-test" => {
-                tv::test_immich(&live);
+                tv::test_immich(&self.live);
                 Outcome::Stay
             }
             "restore-backup" => Outcome::Restore,
@@ -1460,41 +1481,53 @@ impl SettingsScreen {
             "tv-scripts" => match state {
                 None => Outcome::Toast((if cfg!(feature = "webos") { "Still checking the TV" } else { "Only on the TV" }).into(), false),
                 Some(s) if s.scripts == "unshipped" => Outcome::Toast("This build has no TV scripts in it".into(), true),
-                Some(_) => {
+                // Re-check the actual status at dispatch too, including a
+                // release that was queued before the row became disabled.
+                Some(s) if s.scripts_ready() => Outcome::Stay,
+                Some(tv) => {
                     let at = dir.clone();
-                    tv::run_job(&live, id, &dir, move |done| root::install_tv_scripts(&at, move |ok| done(ok.map(|ok| (if ok { "TV scripts installed" } else { "Could not install the TV scripts" }).to_string()))));
+                    let notice = if tv.scripts == "old" { "Updating TV scripts…" } else { "Installing TV scripts…" };
+                    tv::run_job(&jobs, id, &dir, Some(notice.into()), tv::Verify::Scripts, move |done| {
+                        root::install_tv_scripts(&at, move |ok| done(ok.map(|ok| {
+                            (if ok { "TV scripts installed" } else { "Could not install the TV scripts" }).into()
+                        })));
+                    });
                     Outcome::Stay
                 }
             },
             "side-overlay" | "side-update" => {
                 let Some(side) = side else { return Outcome::Toast("Still checking the side apps".into(), false) };
-                let online = self.online;
-                let after = live.clone();
-                let reread = move |line: Result<String, String>| {
-                    tv::read_side(&after, online);
-                    line
-                };
                 if id == "side-update" {
-                    let behind = side.behind();
-                    if behind.is_empty() {
-                        return Outcome::Toast("The side apps are up to date".into(), false);
+                    if side.latest.is_none() {
+                        return Outcome::Toast("Could not check for side app updates".into(), false);
                     }
-                    tv::run_job(&live, id, &dir, move |done| install_each(side, behind, Vec::new(), Box::new(move |line| done(reread(line)))));
+                    let behind = side.behind();
+                    if behind.is_empty() { return Outcome::Toast("The side apps are up to date".into(), false); }
+                    let expected = behind.iter().filter_map(|&app| side.latest(app).map(|r| (app, Some(r.version.clone())))).collect();
+                    tv::run_job(&jobs, id, &dir, Some("Updating side apps…".into()), tv::Verify::Side(expected),
+                        move |done| install_each(side, behind, Vec::new(), done));
                     return Outcome::Stay;
                 }
                 let app = root::SIDE_APPS[opts::SIDE_OPTIONS.iter().position(|o| *o == id).unwrap_or(0)];
                 let title = tv::side_title(app);
                 if side.installed(app).is_some() {
-                    tv::run_job(&live, id, &dir, move |done| root::uninstall_side_app(app, move |gone| done(reread(gone.map(|gone| if gone { format!("{title} removed") } else { format!("Could not remove {title}") })))));
+                    tv::run_job(&jobs, id, &dir, Some(format!("Removing {title}…")), tv::Verify::Side(vec![(app, None)]),
+                        move |done| root::uninstall_side_app(app, move |gone| done(gone.map(|gone| {
+                            if gone { format!("{title} removed") } else { format!("Could not remove {title}") }
+                        }))));
                 } else {
                     let Some(next) = side.latest(app).cloned() else {
                         return Outcome::Toast(if side.offline { "Could not reach GitHub for the side apps".into() } else { format!("{title} is not in a release yet") }, false);
                     };
-                    tv::run_job(&live, id, &dir, move |done| root::install_side_app(app, &next.url, &next.sha256, move |out| done(reread(out.map(|r| if r == "installed" { format!("{title} {} installed", next.version) } else { format!("{title}: {r}") })))));
+                    let expected = vec![(app, Some(next.version.clone()))];
+                    tv::run_job(&jobs, id, &dir, Some(format!("Installing {title}…")), tv::Verify::Side(expected),
+                        move |done| root::install_side_app(app, &next.url, &next.sha256, move |out| done(out.map(|r| {
+                            if r == "installed" { format!("{title} {} installed", next.version) } else { format!("Could not install {title}: {r}") }
+                        }))));
                 }
                 Outcome::Stay
             }
-            _ => self.tv_action(id, state, &live, &dir),
+            _ => self.tv_action(id, state, &jobs, &dir),
         }
     }
 
@@ -1506,7 +1539,8 @@ impl SettingsScreen {
         let lumen = |app: &str| ["com.samrenfrew.lumen", "com.samrenfrew.lumen.dev", "com.samrenfrew.lumen.native"].contains(&app);
         let action = match id {
             "tv-restart" => {
-                tv::run_job(live, id, dir, |done| root::reboot(move |r| done(r.map(|_| "Restarting the TV".to_string()))));
+                tv::run_job(live, id, dir, Some("Requesting a TV restart…".into()), tv::Verify::None,
+                    |done| root::reboot(move |r| done(r.map(|_| "Restart requested".into()))));
                 return Outcome::Stay;
             }
             "lg-home" => "lgHome",
@@ -1546,10 +1580,12 @@ impl SettingsScreen {
             "privacy-updates" => "updatesOn",
             _ => return Outcome::Stay,
         };
+        let verify = if id == "lg-home" { tv::Verify::None } else { tv::Verify::Tv(action) };
+        let progress = tv::progress_text(action);
         if ["tv-home", opts::TV_POWER_ON, opts::TV_INPUT, "lg-home", "retire-web"].contains(&id) || id.starts_with("overlay-") {
-            tv::run_job(live, id, dir, move |done| root::home_setup(action, done));
+            tv::run_job(live, id, dir, progress, verify, move |done| root::home_setup(action, done));
         } else {
-            tv::run_job(live, id, dir, move |done| root::privacy(action, done));
+            tv::run_job(live, id, dir, progress, verify, move |done| root::privacy(action, done));
         }
         Outcome::Stay
     }
@@ -1818,11 +1854,8 @@ impl SettingsScreen {
             // their own arrows; Right does not apply a leaf value or action.
             Key::Ok | Key::Right if key == Key::Ok || (source == KeySource::Dpad
                 && list.rows.get(focus).is_some_and(|row| row.chevron)) => {
-                if key == Key::Ok {
-                    if let Some(row) = list.rows.get(focus) {
-                        self.press_button(row.button, now);
-                    }
-                }
+                let Some(row) = list.rows.get(focus).filter(|row| !row.disabled) else { return Outcome::Stay };
+                if key == Key::Ok { self.press_button(row.button, now); }
                 if let Page::Choice(id) = self.page() {
                     let all = self.options();
                     let Some(o) = all.iter().find(|o| o.id == id).cloned() else { return Outcome::Stay };
@@ -2036,6 +2069,7 @@ impl SettingsScreen {
     pub fn moving(&self, now: u32) -> bool {
         let anims = [&self.enter, &self.scroll, &self.grid_scroll, &self.pill_x, &self.pill_w];
         anims.iter().any(|a| a.busy(now))
+            || self.detail_ink.busy(now) || self.value_ink.busy(now)
             || (self.wallpaper_painting(now) && self.thumbs.has_ready())
             || self.chip_lift.busy(now) || self.button_lift.busy(now)
             || self.press_active(now)
@@ -2420,12 +2454,13 @@ impl SettingsScreen {
         let view_bottom = VIEW_TOP + VIEW_H;
         d.clip_scroll((LIST_LEFT, VIEW_TOP, DESIGN_W - LIST_LEFT, VIEW_H),
             scroll_sides(offset, n.saturating_sub(LIST_ROWS_IN_VIEW) as f32 * ROW_STEP));
+        let ms = if self.reduce_motion { 0.0 } else { INK_FADE_MS };
         let ticks = list.rows.iter().any(|r| r.ticked.is_some());
         let order: Vec<usize> = (first..last).filter(|i| *i != focus).chain((first..last).filter(|i| *i == focus)).collect();
         for i in order {
             let row = &list.rows[i];
             let y = VIEW_TOP + TRACK_TOP + i as f32 * ROW_STEP - offset;
-            let a = alpha;
+            let a = alpha * if row.disabled { 0.45 } else { 1.0 };
             if a <= 0.0 {
                 continue;
             }
@@ -2439,7 +2474,7 @@ impl SettingsScreen {
             let (cx, cy) = (x + ROW_W / 2.0, y + ROW_H / 2.0);
             // Paint a single flat face and let the shadow follow the lift.
             Self::row_plate(d, cx, cy, sx, sy, opacity, a);
-            if frozen_lift.is_none() {
+            if frozen_lift.is_none() && !row.disabled {
                 let left = (cx - ROW_W * fx / 2.0).max(LIST_LEFT);
                 let right = (cx + ROW_W * fx / 2.0).min(DESIGN_W);
                 self.pointer_hits.add(PointerTarget::Row(i), [left, cy - ROW_H * fy / 2.0, right - left, ROW_H * fy], Some([VIEW_TOP, view_bottom]));
@@ -2458,10 +2493,13 @@ impl SettingsScreen {
             };
             let mut left = x + ROW_PAD;
             if ticks {
-                if row.ticked == Some(true) {
+                let tick_alpha = if frozen_lift.is_some() { f32::from(row.ticked == Some(true)) } else {
+                    self.detail_ink.opacity(SettingsInk::RowTick(row.button), row.ticked == Some(true), ms, now)
+                };
+                if tick_alpha > 0.0 {
                     let tick = d.glyph(TICK, 30, 2.6);
                     let (tx, ty) = (at(left), cy + (cy - 15.0 - cy) * scale);
-                    d.inked_picture(tick, tx, ty, 30.0 * scale, 30.0 * scale, [ink[0], ink[1], ink[2], label_alpha]);
+                    d.inked_picture(tick, tx, ty, 30.0 * scale, 30.0 * scale, [ink[0], ink[1], ink[2], label_alpha * tick_alpha]);
                 }
                 left += 48.0;
             }
@@ -2472,14 +2510,23 @@ impl SettingsScreen {
                 d.inked_picture(chevron, at(right - 14.0 - 5.0), cy - 12.0 * scale, 24.0 * scale, 24.0 * scale, colour);
                 right -= 14.0 + 20.0;
             }
-            let value_room = if let Some(value) = &row.value {
+            let (value, value_alpha) = if frozen_lift.is_some() { (row.value.as_ref(), 1.0) } else {
+                // Pending feedback is immediate; other value changes keep their existing fade.
+                let value_ms = if row.value.as_deref() == Some(opts::WORKING) { 0.0 } else { ms };
+                self.value_ink.get(row.button, row.value.as_ref(), value_ms, now)
+            };
+            let value = value.cloned();
+            let mut value_room: f32 = 0.0;
+            if let Some(value) = value.as_ref() {
                 let shown = self.fit(d, value, &ROW_TEXT, VALUE_MAX);
                 let w = self.measure(d, &shown, &ROW_TEXT);
-                write(d, &shown, at(right) - w * scale, a * 0.55);
-                w + 24.0
-            } else {
-                0.0
-            };
+                if value_alpha > 0.0 { write(d, &shown, at(right) - w * scale, a * 0.55 * value_alpha); }
+                value_room = w + 24.0;
+            }
+            if let Some(value) = row.value.as_ref().filter(|&current| Some(current) != value.as_ref()) {
+                let shown = self.fit(d, value, &ROW_TEXT, VALUE_MAX);
+                value_room = value_room.max(self.measure(d, &shown, &ROW_TEXT) + 24.0);
+            }
             let label = self.fit(d, &row.label, &ROW_TEXT, right - value_room - left);
             write(d, &label, at(left), label_alpha);
         }
@@ -2737,7 +2784,12 @@ impl SettingsScreen {
             }
             let checked = !grid.reorder && shown.iter().any(|s| s.key == item.key);
             let f = if interactive { self.lift_of(i, now) } else { f32::from(focused == Some(i)) };
-            let tile_alpha = alpha * grid_tile_opacity(f, checked, grid.reorder);
+            let ms = if self.reduce_motion { 0.0 } else { INK_FADE_MS };
+            let mark = if interactive && !grid.reorder {
+                self.detail_ink.opacity(SettingsInk::GridTick(grid.tab, tile_key(&item.key)), checked, ms, now)
+            } else { f32::from(checked) };
+            let idle_alpha = grid_tile_opacity(f, false, grid.reorder);
+            let tile_alpha = alpha * (idle_alpha + (1.0 - idle_alpha) * mark);
             let picked = lifted == Some(i);
             let f = if picked { 1.0 } else { f };
             let scale = if interactive { self.tile_press_scale(TilePressTarget::Grid(grid.tab, tile_key(&item.key)), now) } else { 1.0 };
@@ -2765,7 +2817,8 @@ impl SettingsScreen {
                 d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
                 d.p.tile.set1(c"u_turn", 0.0);
             }
-            if checked {
+            if mark > 0.0 {
+                let alpha = alpha * mark;
                 let s = w / TILE_W;
                 let (kx, ky) = (bx + w - (12.0 + 34.0) * s, by + 12.0 * s);
                 Self::control_plate(d, [kx, ky, 34.0 * s, 34.0 * s], [34.0; 2], 17.0, [0.933, 0.933, 0.933, 1.0], 0.0, [0.0; 3], alpha);
@@ -2852,10 +2905,16 @@ impl SettingsScreen {
                 self.pointer_hits.add(PointerTarget::Chip(i), [cx + dx, chips_y, cw, chips_h], None);
             }
             let on = i == self.wp_cat;
-            let style = if on { &CHIP_ON } else { &CHIP };
-            let w = self.measure(d, name, style);
-            Self::write_control(d, name, style, cx + cw / 2.0 - w / 2.0 + dx,
-                baseline(chips_y, chips_h, 22.0), 1.0, alpha * if on { 1.0 } else { 0.75 }, if on { lift } else { 0.0 });
+            let ms = if self.reduce_motion { 0.0 } else { INK_FADE_MS };
+            let ink = if interactive {
+                self.detail_ink.opacity(SettingsInk::WallpaperTab(i), on, ms, now)
+            } else { f32::from(on) };
+            for (style, weight, focused) in [(&CHIP, 0.75 * (1.0 - ink), 0.0), (&CHIP_ON, ink, lift)] {
+                if weight <= 0.0 { continue; }
+                let w = self.measure(d, name, style);
+                Self::write_control(d, name, style, cx + cw / 2.0 - w / 2.0 + dx,
+                    baseline(chips_y, chips_h, 22.0), 1.0, alpha * weight, focused);
+            }
         }
     }
 
@@ -2905,19 +2964,33 @@ impl SettingsScreen {
                 }
                 found
             });
-            match thumb {
-                Some(t) => d.rounded_art(t, [tx, ty, w, h], 22.0 * scale, alpha),
-                None => {
-                    Self::control_plate(d, [tx, ty, w, h], [WP_THUMB_W, WP_THUMB_H], 22.0, [1.0, 1.0, 1.0, 0.1], 0.0, [0.0; 3], alpha);
-                    if let Some(plain) = &entry.plain {
-                        let pw = self.measure(d, plain, &WP_PLAIN);
-                        let (bx, by, bw, bh) = wallpaper_tile_box(x, y, f, 1.0);
-                        let ink_scale = 1.0 + 0.1 * f;
-                        Self::write_scaled(d, plain, &WP_PLAIN, bx + bw / 2.0 - pw * ink_scale / 2.0, by + bh / 2.0 + 9.0 * ink_scale, ink_scale, alpha);
-                    }
+            let ms = if self.reduce_motion { 0.0 } else { INK_FADE_MS };
+            let id = tile_key(&entry.key);
+            let ready = if interactive && thumb.is_some() {
+                self.detail_ink.opacity(SettingsInk::WallpaperImage(id), true, ms, now)
+            } else if thumb.is_none() {
+                // An evicted texture cannot be painted during a fade-out.
+                if interactive { self.detail_ink.opacity(SettingsInk::WallpaperImage(id), false, 0.0, now); }
+                0.0
+            } else { 1.0 };
+            if ready < 1.0 {
+                let alpha = alpha * (1.0 - ready);
+                Self::control_plate(d, [tx, ty, w, h], [WP_THUMB_W, WP_THUMB_H], 22.0, [1.0, 1.0, 1.0, 0.1], 0.0, [0.0; 3], alpha);
+                if let Some(plain) = &entry.plain {
+                    let pw = self.measure(d, plain, &WP_PLAIN);
+                    let (bx, by, bw, bh) = wallpaper_tile_box(x, y, f, 1.0);
+                    let ink_scale = 1.0 + 0.1 * f;
+                    Self::write_scaled(d, plain, &WP_PLAIN, bx + bw / 2.0 - pw * ink_scale / 2.0, by + bh / 2.0 + 9.0 * ink_scale, ink_scale, alpha);
                 }
             }
-            if entry.on {
+            if let Some(t) = thumb.filter(|_| ready > 0.0) {
+                d.rounded_art(t, [tx, ty, w, h], 22.0 * scale, alpha * ready);
+            }
+            let mark = if interactive {
+                self.detail_ink.opacity(SettingsInk::WallpaperTick(id), entry.on, ms, now)
+            } else { f32::from(entry.on) };
+            if mark > 0.0 {
+                let alpha = alpha * mark;
                 let (kx, ky) = (tx + w - (12.0 + 38.0) * scale, ty + 12.0 * scale);
                 Self::control_plate(d, [kx, ky, 38.0 * scale, 38.0 * scale], [38.0; 2], 19.0, [1.0; 4], 0.0, [0.0; 3], alpha);
                 let mark = d.glyph(TICK, 26, 2.8);
@@ -2934,7 +3007,10 @@ impl SettingsScreen {
 fn install_each(side: tv::SideApps, mut left: Vec<&'static str>, mut lines: Vec<String>, done: Box<dyn FnOnce(Result<String, String>) + Send>) {
     if left.is_empty() {
         let failed: Vec<&String> = lines.iter().filter(|l| !l.ends_with(" installed")).collect();
-        let summary = if !failed.is_empty() { failed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(". ") } else if lines.len() == 1 { lines[0].clone() } else { format!("{} side apps updated", lines.len()) };
+        if !failed.is_empty() {
+            return done(Err(failed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(". ")));
+        }
+        let summary = if lines.len() == 1 { lines[0].clone() } else { format!("{} side apps updated", lines.len()) };
         return done(Ok(summary));
     }
     let app = left.remove(0);
@@ -2961,6 +3037,59 @@ mod tests {
     fn focus_row(screen: &mut SettingsScreen, label: &str, now: u32) {
         let index = screen.list_page().unwrap().rows.iter().position(|row| row.label == label).unwrap();
         screen.set_focus(index, now);
+    }
+
+    #[test]
+    fn side_app_buttons_stay_visible_without_an_online_release_catalogue() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        let app = root::SIDE_APPS[0];
+        screen.tv_jobs.lock().unwrap().side = Some(tv::SideApps {
+            installed: vec![(app.into(), "3.2.0".into())], latest: None, offline: true,
+        });
+        let options = screen.options();
+        let find = |id| options.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(find("side-overlay").value, "On, 3.2.0");
+        assert_eq!(find("side-update").value, "Could not check");
+        assert!(!find("side-update").disabled());
+        assert_eq!(screen.action("side-update"), Outcome::Toast("Could not check for side app updates".into(), false));
+        {
+            let mut jobs = screen.tv_jobs.lock().unwrap();
+            assert!(!jobs.has_pending_job());
+            jobs.side.as_mut().unwrap().installed.clear();
+            jobs.changed += 1;
+        }
+        let options = screen.options();
+        let overlay = options.iter().find(|item| item.id == "side-overlay").unwrap();
+        assert_eq!(overlay.value, "Needs installation");
+        assert!(!overlay.disabled());
+    }
+
+    #[test]
+    fn up_to_date_tv_scripts_is_visible_but_never_activates_or_presses() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.tv_jobs.lock().unwrap().tv = Some(tv::parse_tv_state("scripts=ok"));
+        screen.push(Page::Group(Group::System), 0, 100);
+        focus_row(&mut screen, "TV scripts", 100);
+        let row = &screen.list_page().unwrap().rows[screen.focus()];
+        assert_eq!(row.value.as_deref(), Some("Up to date"));
+        assert!(row.disabled);
+        assert!(screen.selected_button().is_none());
+        for source in [KeySource::Dpad, KeySource::Animated] {
+            assert_eq!(screen.list_key(Key::Ok, source, 200), Outcome::Stay);
+            assert!(!screen.press_active(201));
+        }
+        assert_eq!(screen.action("tv-scripts"), Outcome::Stay);
+        assert!(!screen.tv_jobs.lock().unwrap().has_pending_job());
+        for (status, word) in [("old", "Update"), ("missing", "Install")] {
+            let mut jobs = screen.tv_jobs.lock().unwrap();
+            jobs.tv = Some(tv::parse_tv_state(&format!("scripts={status}")));
+            jobs.changed += 1;
+            drop(jobs);
+            let row = &screen.list_page().unwrap().rows[screen.focus()];
+            assert_eq!(row.value.as_deref(), Some(word));
+            assert!(!row.disabled);
+            assert_eq!(screen.selected_button(), Some(SettingButton::Option("tv-scripts")));
+        }
     }
 
     #[test]

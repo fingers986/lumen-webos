@@ -1,5 +1,5 @@
 use crate::liquid::{focus_row, FocusSet, PressShape};
-use crate::anim::{tile_release_scale, tile_reorder_angle, Anim, ButtonPress, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL, TILE_DIP, TILE_RELEASE_MS};
+use crate::anim::{tile_release_scale, tile_reorder_angle, Anim, ButtonPress, InkFade, InkFades, INK_FADE_MS, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL, TILE_DIP, TILE_RELEASE_MS};
 use crate::tile_motion::{Axis, TileMotion};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
@@ -97,7 +97,6 @@ const CAST_COL: f32 = 72.0;
 const CAST_GAP: f32 = 6.0;
 const CAST_ICON: f32 = 30.0;
 const CAST_HOURS: usize = 6;
-const RAIN_LIKELY: i32 = 50;
 const MENU_W: f32 = 400.0;
 const MENU_ITEM_H: f32 = 58.0;
 const MENU_ITEM_STEP: f32 = 58.0;
@@ -139,7 +138,8 @@ const TIME_SHADOW: [Shadow; 1] = [Shadow { drop: 4, blur: 24, strength: 0.28 }];
 const STATUS_SHADOW: [Shadow; 2] = [Shadow { drop: 1, blur: 16, strength: 0.5 }, Shadow { drop: 0, blur: 2, strength: 0.22 }];
 const LABEL_SHADOW: [Shadow; 2] = [Shadow { drop: 2, blur: 14, strength: 0.55 }, Shadow { drop: 0, blur: 2, strength: 0.25 }];
 const TEXT_SHADOW: [Shadow; 1] = [Shadow { drop: 2, blur: 10, strength: 0.8 }];
-const CAPTION_SHADOW: [Shadow; 1] = [Shadow { drop: 2, blur: 14, strength: 0.6 }];
+// Preserve the previous visible shadow when removing the caption's 0.7 group opacity.
+const CAPTION_SHADOW: [Shadow; 1] = [Shadow { drop: 2, blur: 14, strength: 0.6 * 0.7 }];
 const GLASS_INK_SHADOW: [Shadow; 1] = [Shadow { drop: 1, blur: 8, strength: 0.35 }];
 const ROW_TITLE_SHADOW: [Shadow; 1] = [Shadow { drop: 2, blur: 12, strength: 0.45 }];
 const INFO_SHADOW: [Shadow; 1] = [Shadow { drop: 2, blur: 12, strength: 0.5 }];
@@ -152,7 +152,6 @@ const WEATHER_LINE: Style = Style { px: 26, weight: "500", spacing_em: -0.005, f
 const TILE_LABEL: Style = Style { px: 18, weight: "600", spacing_em: -0.015, feature: "", ink: INK_ON_PHOTO, shadows: &LABEL_SHADOW };
 const PILL_LABEL: Style = Style { px: 22, weight: "500", spacing_em: 0.0, feature: "", ink: INK_ON_PHOTO, shadows: &TEXT_SHADOW };
 const CAST_TEMP: Style = Style { px: 26, weight: "600", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
-const CAST_TIME: Style = Style { px: 18, weight: "400", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
 const CAPTION_TITLE: Style = Style { px: 18, weight: "500", spacing_em: 0.01, feature: "", ink: WHITE, shadows: &CAPTION_SHADOW };
 const CAPTION_CREDIT: Style = Style { px: 15, weight: "400", spacing_em: 0.0, feature: "", ink: [0.86, 0.86, 0.86], shadows: &CAPTION_SHADOW };
 const MENU_NAME: Style = Style { px: 22, weight: "600", spacing_em: 0.0, feature: "", ink: WHITE, shadows: &GLASS_INK_SHADOW };
@@ -599,6 +598,7 @@ struct DirectionalTilt {
     started: u32,
     edge_key: Option<Key>,
     departing: bool,
+    overlay_rebound: bool,
     from: [f32; 2],
     from_light: f32,
 }
@@ -613,7 +613,7 @@ impl DirectionalTilt {
             Key::Down => (limit, 0.0),
             _ => return None,
         };
-        Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, departing: false, from: [0.0; 2], from_light: 0.0 })
+        Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, departing: false, overlay_rebound: false, from: [0.0; 2], from_light: 0.0 })
     }
 
     fn leaving(tile: usize, key: Key, now: u32) -> Option<Self> {
@@ -623,11 +623,17 @@ impl DirectionalTilt {
     }
 
     fn phase_times(&self) -> (u32, u32, u32) {
-        if self.departing {
+        let (attack, release, settle) = if self.departing {
             (DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS, DEPARTING_TILT_SETTLE_MS)
         } else {
             (KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS)
-        }
+        };
+        (attack, release, if self.overlay_rebound { settle } else { 0 })
+    }
+
+    fn for_dock_overlay(mut self, overlay: bool) -> Self {
+        self.overlay_rebound = overlay;
+        self
     }
 
     fn opposite(key: Key) -> Key {
@@ -667,11 +673,13 @@ impl DirectionalTilt {
         let elapsed = now.wrapping_sub(self.started);
         let (attack, rebound, settle) = self.phase_times();
         let ease = |elapsed, span| directional_tilt_ease(elapsed as f32 / span as f32, false);
-        // Reach the cursor light during the initial lean and keep tracking
-        // both the forward and reverse tilts. Blend back from the rebound.
+        // Reach cursor lighting during the lean, then return to the static
+        // light while the tile straightens. The detached Dock keeps its curve.
         if elapsed < attack / 2 {
             let t = ease(elapsed, attack / 2);
             self.from_light + (1.0 - self.from_light) * t
+        } else if !self.overlay_rebound {
+            1.0 - ease(elapsed.saturating_sub(attack), rebound)
         } else if elapsed < attack + rebound {
             1.0
         } else {
@@ -701,12 +709,14 @@ impl DirectionalTilt {
             let angle = |from: f32, goal: f32| (from.asin() * (1.0 - n) + goal.asin() * n).sin();
             return tilt_from_sines(angle(self.from[0], self.target[2]), angle(self.from[1], self.target[3]));
         }
-        let amount = if t <= attack_ms + rebound_ms {
+        let amount = if !self.overlay_rebound {
+            1.0 - ease(t - attack_ms, rebound_ms)
+        } else if t <= attack_ms + rebound_ms {
             1.0 - (1.0 + KEY_TILT_REBOUND) * ease(t - attack_ms, rebound_ms)
         } else {
             -KEY_TILT_REBOUND * (1.0 - ease(t - attack_ms - rebound_ms, settle_ms))
         };
-        // Scale the angle, not its sine, so the rebound is exactly 30%.
+        // Scale the angle, not its sine. Home never leans past flat.
         tilt_from_sines((self.target[2].asin() * amount).sin(), (self.target[3].asin() * amount).sin())
     }
 }
@@ -998,6 +1008,13 @@ pub struct Home {
     pub hide_names: bool,
     pub open_apps: Vec<String>,
     pub app_badges: crate::apps::AppBadges,
+    // Separate from tile/focus reveal; these track live data while the UI stays put.
+    open_dot_ink: InkFades<u64, ()>,
+    app_badge_ink: InkFades<u64, ()>,
+    notice_ink: InkFades<(), u64>,
+    photo_caption_ink: InkFades<(), (String, String)>,
+    reorder_hint_ink: InkFade<()>,
+    live_readout_ink: InkFades<u64, LiveShown>,
     pub unix_now: u64,
     toast: Option<crate::message::Message>,
     notice_backdrop: crate::draw::NoticeBackdrop,
@@ -1146,6 +1163,13 @@ fn centred_tile_box((cx, cy): (f32, f32), (w, h): (f32, f32)) -> (f32, f32, f32,
     (cx - w / 2.0, cy - h / 2.0, w, h)
 }
 
+fn ink_key(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut key);
+    key.finish()
+}
+
 fn tile_key(id: &str) -> String {
     format!("tile:{id}")
 }
@@ -1187,12 +1211,27 @@ fn shortcut_reveal_rect() -> [f32; 4] {
         SHORTCUT_BUTTON, SHORTCUT_BUTTON]
 }
 
-fn shortcut_icon_pose(at: usize, open: f32) -> (f32, f32) {
+fn shortcut_pose(at: usize, open: f32) -> (f32, f32) {
     let open = open.clamp(0.0, 1.0);
     let fade = open * open * (3.0 - 2.0 * open);
     let start = shortcut_centre(SETTINGS_BUTTON);
     let x = start + (shortcut_centre(at) - start) * open;
+    // Preserve the original plate and caption reveal, independent of the icon ink.
     (x, if at == CONTROLS_BUTTON { 0.5 + 0.5 * fade } else { fade })
+}
+
+fn shortcut_label_alpha(focus: f32, open: f32, opacity: f32, panel_gate: f32) -> f32 {
+    (focus * open * opacity) * panel_gate
+}
+
+fn shortcut_ink(at: usize, screen_alpha: f32, shown: f32, focus: f32, open: f32) -> [f32; 4] {
+    if at == CONTROLS_BUTTON {
+        // Use opaque mid-gray instead of letting the wallpaper through white ink.
+        // Reuse the reveal tone to reach full white at the expanded endpoint.
+        [shown, shown, shown, screen_alpha]
+    } else {
+        [1.0, 1.0, 1.0, (0.90 + 0.10 * focus * open) * (screen_alpha * shown)]
+    }
 }
 
 fn shortcut_rect(cx: f32, cy: f32, size: f32) -> [f32; 4] {
@@ -1443,6 +1482,12 @@ impl Home {
             hide_names: false,
             open_apps: Vec::new(),
             app_badges: crate::apps::AppBadges::default(),
+            open_dot_ink: InkFades::default(),
+            app_badge_ink: InkFades::default(),
+            notice_ink: InkFades::default(),
+            photo_caption_ink: InkFades::default(),
+            reorder_hint_ink: InkFade::steady(None),
+            live_readout_ink: InkFades::default(),
             unix_now: 0,
             toast: None,
             notice_backdrop: crate::draw::NoticeBackdrop::default(),
@@ -2283,9 +2328,9 @@ impl Home {
                     self.release_directional_tilt(now);
                     self.returning_tilts.retain(|r| r.tile != self.focus && r.tile != from);
                     self.departing_tilts.retain(|p| p.tile != from && p.tile != self.focus && p.active(now));
-                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.starting_at(prior).continuing_light(prior_light));
+                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.for_dock_overlay(self.dock).starting_at(prior).continuing_light(prior_light));
                     if let Some(pulse) = DirectionalTilt::leaving(from, key, now) {
-                        self.departing_tilts.push(pulse.starting_at(departing).continuing_light(departing_light));
+                        self.departing_tilts.push(pulse.for_dock_overlay(self.dock).starting_at(departing).continuing_light(departing_light));
                     }
                 } else if !self.directional_tilt.as_ref().is_some_and(|p| p.tile == self.focus && p.edge_key == Some(key)) {
                     self.release_directional_tilt(now);
@@ -3125,6 +3170,9 @@ impl Home {
     pub fn moving(&self, now: u32) -> bool {
         let anims = [&self.wallpaper_fade, &self.shift, &self.sleep, &self.idle_wallpaper, &self.veil_fade, &self.drop, &self.shine_x, &self.shine_alpha, &self.status_alpha];
         anims.iter().any(|a| a.busy(now))
+            || self.open_dot_ink.busy(now) || self.app_badge_ink.busy(now)
+            || self.notice_ink.busy(now) || self.photo_caption_ink.busy(now)
+            || self.reorder_hint_ink.busy(now) || self.live_readout_ink.busy(now)
             || self.folder_scroll.busy(now)
             || self.rows_at.iter().any(|a| a.busy(now))
             || self.tiles.iter().any(|t| t.motion.busy(now))
@@ -3532,8 +3580,8 @@ impl Home {
         let scale = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
             .map_or(1.0, |press| press.painted_scale(LaunchTile::Home, self.shows_tile_focus() && at == self.focus, f, now));
         let (x, y, w, h) = centred_tile_box((x + w / 2.0, y + h / 2.0), (w * scale, h * scale));
-        // Keep the shader active when the rebound passes exactly through flat:
-        // the blend is still live even though there is no geometric tilt then.
+        // During a rapid handoff the angle can pass through flat while the
+        // light is still in motion. Keep the shader active for that blend.
         let directional_light = if matches!(self.zone, Zone::Rows | Zone::Top) {
             self.directional_light_at(at, now) * (1.0 - carry)
         } else { 0.0 };
@@ -3629,14 +3677,14 @@ impl Home {
         }
     }
 
-    fn draw_open_dots(&self, d: &Draw, row: usize, now: u32) {
-        for at in (0..self.tiles.len()).filter(|&at| self.place_of(at).0 == row) {
+    fn draw_open_dots(&mut self, d: &Draw, row: usize, now: u32) {
+        let (bar_count, cols) = (self.bar_count, self.cols);
+        for at in (0..self.tiles.len()).filter(|&at| place(at, bar_count, cols).0 == row) {
             let app = &self.tiles[at].app;
             let open = |id: &String| self.open_apps.contains(id);
-            if !(open(&app.id) || app.inside.as_ref().is_some_and(|inside| inside.iter().any(|a| open(&a.id)))) {
-                continue;
-            }
-            let shown = 1.0 - self.tile_focus(at, now);
+            let open = open(&app.id) || app.inside.as_ref().is_some_and(|inside| inside.iter().any(|a| open(&a.id)));
+            let shown = self.open_dot_ink.opacity(ink_key(&app.id), open,
+                if self.reduce_motion { 0.0 } else { INK_FADE_MS }, now) * (1.0 - self.tile_focus(at, now));
             if shown <= 0.0 {
                 continue;
             }
@@ -3647,14 +3695,14 @@ impl Home {
         }
     }
 
-    fn app_label(d: &mut Draw, title: &str, style: &Style, (cx, baseline): (f32, f32), scale: f32, alpha: f32, badge: bool) {
+    fn app_label(d: &mut Draw, title: &str, style: &Style, (cx, baseline): (f32, f32), scale: f32, alpha: f32, badge: f32) {
         let Some(text) = d.text(title, style) else { return };
-        let extra = if badge { 15.0 * scale } else { 0.0 };
+        let extra = 15.0 * scale * badge;
         let x = cx - (text.advance * scale + extra) / 2.0;
-        if badge {
+        if badge > 0.0 {
             let dot = 7.0 * scale;
             let y = baseline - style.px as f32 * 0.34 * scale - dot / 2.0;
-            d.fill(x, y, dot, dot, dot / 2.0, [0.21, 0.62, 1.0, alpha]);
+            d.fill(x, y, dot, dot, dot / 2.0, [0.21, 0.62, 1.0, alpha * badge]);
         }
         text.draw_scaled(d, x + extra, baseline, scale, alpha);
     }
@@ -3676,7 +3724,9 @@ impl Home {
             let baseline = top + GRID_LABEL_BELOW - GRID_LABEL_RISE * f;
             let app = &self.tiles[at].app;
             let cx = left + TILE_W / 2.0;
-            Self::app_label(d, &app.title, &TILE_LABEL, (cx, baseline), 1.0, f * label, self.app_badges.contains(&app.id));
+            let badge = self.app_badge_ink.opacity(ink_key(&app.id), self.app_badges.contains(&app.id),
+                    if self.reduce_motion { 0.0 } else { INK_FADE_MS }, now);
+                Self::app_label(d, &app.title, &TILE_LABEL, (cx, baseline), 1.0, f * label, badge);
         }
     }
 
@@ -3775,14 +3825,14 @@ impl Home {
                 if let Some(temp) = d.text(&format!("{}°", hour.temp), &CAST_TEMP) {
                     temp.draw(d, centre - temp.advance / 2.0, top + 57.4, alpha);
                 }
-                if let Some(time) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &CAST_TIME) {
-                    time.draw(d, centre - time.advance / 2.0, top + 85.8, alpha * 0.6);
+                if let Some(time) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &crate::saver::FORECAST_HOUR) {
+                    time.draw(d, centre - time.advance / 2.0, top + 85.8, alpha);
                 }
                 let pill_y = CAST_BOTTOM - 5.0;
-                let fill = if hour.rain >= RAIN_LIKELY { [0.486, 0.769, 1.0, 1.0] } else { [0.486, 0.769, 1.0, 0.6] };
                 self.round_bar(d, centre - 22.0, pill_y, 44.0, [1.0, 1.0, 1.0, 0.24 * alpha]);
                 if hour.rain > 0 {
-                    self.round_bar(d, centre - 22.0, pill_y, 44.0 * hour.rain.min(100) as f32 / 100.0, [fill[0], fill[1], fill[2], fill[3] * alpha]);
+                    let [r, g, b] = crate::saver::small_rain_ink(hour.rain);
+                    self.round_bar(d, centre - 22.0, pill_y, 44.0 * hour.rain.min(100) as f32 / 100.0, [r, g, b, alpha]);
                 }
             }
         });
@@ -3817,17 +3867,19 @@ impl Home {
         piece(d, 1.0 - ends / 64.0, 1.0, x + w - ends, ends);
     }
 
-    fn draw_caption(&mut self, d: &mut Draw, alpha: f32) {
+    fn draw_caption(&mut self, d: &mut Draw, alpha: f32, now: u32) {
+        let (caption, ink) = self.photo_caption_ink.get((), self.caption.as_ref(), if self.reduce_motion { 0.0 } else { 240.0 }, now);
+        let alpha = alpha * ink;
         d.photo_readout(|d| {
-            let Some((title, credit)) = self.caption.clone() else { return };
+            let Some((title, credit)) = caption else { return };
             if alpha <= 0.0 {
                 return;
             }
-            if let Some(t) = d.text(&title, &CAPTION_TITLE) {
-                t.draw(d, CAPTION_RIGHT - t.advance, CAPTION_TITLE_BASELINE, 0.7 * alpha);
+            if let Some(t) = d.text(title, &CAPTION_TITLE) {
+                t.draw(d, CAPTION_RIGHT - t.advance, CAPTION_TITLE_BASELINE, alpha);
             }
-            if let Some(c) = d.text(&credit, &CAPTION_CREDIT) {
-                c.draw(d, CAPTION_RIGHT - c.advance, CAPTION_CREDIT_BASELINE, 0.7 * alpha);
+            if let Some(c) = d.text(credit, &CAPTION_CREDIT) {
+                c.draw(d, CAPTION_RIGHT - c.advance, CAPTION_CREDIT_BASELINE, alpha);
             }
         });
     }
@@ -3866,6 +3918,11 @@ impl Home {
             }
         }
         let focus_lifts = std::array::from_fn(|at| self.pill_focus(at, now).clamp(0.0, 1.0));
+        let active: [f32; TOP_ITEMS.len()] = std::array::from_fn(|at| self.top_active[at].at(now).clamp(0.0, 1.0));
+        let label_gate = if self.lab.is_some() { 0.0 } else { 1.0 - active.iter().copied().fold(0.0, f32::max) };
+        let (notice_count, notice_alpha) = self.notice_ink.get((), self.notification_count.as_ref().filter(|&&count| count > 0),
+            if self.reduce_motion { 0.0 } else { INK_FADE_MS }, now);
+        let notice_count = notice_count.copied();
         let hit_enabled = alpha > 0.5 && !self.dock && self.resting_zone();
         if hit_enabled && !expanded {
             self.pointer_areas.push(PointerArea { region: PointerRegion::TopReveal,
@@ -3873,16 +3930,15 @@ impl Home {
         }
         // Paint the bell and badge above Control Center while they separate.
         for at in [SETTINGS_BUTTON, CONTROLS_BUTTON, NOTIFICATIONS_BUTTON] {
-            let (_, text, glyph) = TOP_ITEMS[at];
-            let (cx, shown) = shortcut_icon_pose(at, open);
+            let (_, _, glyph) = TOP_ITEMS[at];
+            let (cx, shown) = shortcut_pose(at, open);
             let opacity = alpha * shown;
             if opacity <= 0.004 { continue; }
             let focus = focus_lifts[at];
             let (focus_x, _) = PressShape::Circle.focus_axes(SHORTCUT_BUTTON, SHORTCUT_BUTTON, focus);
             let press = self.pointer_region(PointerRegion::Top(at)).filter(|_| !self.reduce_motion)
                 .map_or(1.0, |target| PressShape::Circle.axes(self.button_press.sample_for(target, now) * d.look.row_press_depth).0);
-            let focus_alpha = focus * open * opacity;
-            let plate = shortcut_plate_alpha(open, at, focus_lifts, self.top_active[at].at(now).clamp(0.0, 1.0)) * opacity;
+            let plate = shortcut_plate_alpha(open, at, focus_lifts, active[at]) * opacity;
             if plate > 0.004 {
                 let r = SHORTCUT_BUTTON / 2.0 * focus_x * press;
                 let shape = Shape { cx, cy, hw: r, hh: r, radius: r, alpha: plate, ..Shape::default() };
@@ -3891,14 +3947,14 @@ impl Home {
             }
             let g = (if at == SETTINGS_BUTTON { 34.0 } else { 32.0 + 2.0 * open }) * focus_x;
             let rect = shortcut_rect(cx, cy, g);
-            // The centre icon is always present; its resting 50% ink must
-            // not dim its shadow. Hidden siblings still fade as a whole.
+            // The centre icon and its shadow stay visible throughout the
+            // reveal. The other shortcuts follow their own reveal opacity.
             let shadow_alpha = if at == CONTROLS_BUTTON { alpha } else { opacity };
             d.shortcut_glyph_shadow(glyph, rect, shadow_alpha);
             let icon = d.glyph(glyph, 34, 1.8);
-            let ink = if at == CONTROLS_BUTTON { opacity } else { (0.90 + 0.10 * focus * open) * opacity };
+            let ink = shortcut_ink(at, alpha, shown, focus, open);
             d.photo_readout(|d| {
-                d.inked_picture(icon, rect[0], rect[1], rect[2], rect[3], [1.0, 1.0, 1.0, ink]);
+                d.inked_picture(icon, rect[0], rect[1], rect[2], rect[3], ink);
             });
             if hit_enabled && expanded && open >= 0.94 {
                 // An icon-only shortcut owns its full circular button area.
@@ -3907,7 +3963,8 @@ impl Home {
                     rect: shortcut_rect(cx, cy, size), radius: size / 2.0, tilt: None, turn: 0.0 });
             }
             if at == NOTIFICATIONS_BUTTON {
-                if let Some(count) = self.notification_count.filter(|&count| count > 0) {
+                if let Some(count) = notice_count.filter(|_| notice_alpha > 0.0) {
+                    let opacity = opacity * notice_alpha;
                     if let Some(badge) = d.text(&count.to_string(), &NOTIFICATION_BADGE) {
                         let centre = cx + 14.0;
                         let wide = (badge.advance + 9.0).max(20.0);
@@ -3918,10 +3975,16 @@ impl Home {
                     }
                 }
             }
-            if focus_alpha > 0.004 && self.lab.is_none() && self.active_shortcut.is_none() {
-                if let Some(text) = d.text(text, &PILL_LABEL) {
+        }
+        // Names use the very same focus and reveal values as their buttons.
+        // The only extra fade hides the names when a shortcut opens a panel.
+        for (at, focus) in focus_lifts.into_iter().enumerate() {
+            let (cx, shown) = shortcut_pose(at, open);
+            let opacity = shortcut_label_alpha(focus, open, alpha * shown, label_gate);
+            if opacity > 0.004 {
+                if let Some(text) = d.text(TOP_ITEMS[at].1, &PILL_LABEL) {
                     let left = (cx - text.advance / 2.0).min(PILLS_RIGHT - text.advance);
-                    text.draw(d, left, PILL_LABEL_BASELINE, focus_alpha);
+                    text.draw(d, left, PILL_LABEL_BASELINE, opacity);
                 }
             }
         }
@@ -4186,7 +4249,9 @@ impl Home {
             d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
             if !self.hide_names {
                 let centre = map(x + FOLDER_TILE_W / 2.0, y + FOLDER_TILE_H + 12.0 + 21.0);
-                Self::app_label(d, &tile.app.title, &FOLDER_LABEL, centre, arrive * ink_scale, seen, self.app_badges.contains(&tile.app.id));
+                let badge = self.app_badge_ink.opacity(ink_key(&tile.app.id), self.app_badges.contains(&tile.app.id),
+                    if self.reduce_motion { 0.0 } else { INK_FADE_MS }, now);
+                Self::app_label(d, &tile.app.title, &FOLDER_LABEL, centre, arrive * ink_scale, seen, badge);
             }
         }
         if clipped {
@@ -4208,6 +4273,23 @@ impl Home {
 
     pub fn toast_showing(&self) -> bool {
         self.toast.is_some()
+    }
+
+    /// This notice is driven by the job, not a toast timer. At rest there
+    /// is nothing to animate; its completion wakes the renderer.
+    pub(crate) fn settings_job_wait(&mut self, d: &mut Draw, text: &str, overlay: bool) {
+        self.toast = None;
+        self.look_for_toast = d.look.clone();
+        let Some(t) = d.text(text, &TOAST) else { return };
+        let frame = crate::message::Frame::steady((t.advance + 56.0) / 2.0);
+        let (from, kept) = if overlay { (GL_ONE, GL_ONE_MINUS_SRC_ALPHA) } else { (GL_ZERO, GL_ONE) };
+        d.blend_over(from, kept);
+        d.liquid_notice(&frame.shapes(1.0), &mut self.notice_backdrop, overlay);
+        t.draw(d, crate::message::CX - t.advance / 2.0, crate::message::CY + 9.0, 1.0);
+    }
+
+    pub(crate) fn settings_job_result(&mut self, text: &str, error: bool, now: u32) {
+        self.toast = Some(crate::message::Message::already_visible(text, error, &self.look_for_toast, now));
     }
 
     pub fn toast_over(&mut self, d: &mut Draw, now: u32, overlay: bool) {
@@ -4345,7 +4427,7 @@ impl Home {
         let in_lab = self.lab.is_some();
         if !in_lab {
             self.draw_forecast(d, chrome_alpha);
-            self.draw_caption(d, chrome_alpha);
+            self.draw_caption(d, chrome_alpha, now);
         }
         let focus_row = self.place_of(self.focus).0;
         let lifted = self.moving.as_ref().and_then(|id| self.tiles.iter().position(|t| &t.app.id == id));
@@ -4390,10 +4472,13 @@ impl Home {
         if in_lab {
             return;
         }
-        if self.moving.is_some() && self.zone == Zone::Rows {
+        let hint_on = self.moving.is_some() && self.zone == Zone::Rows;
+        self.reorder_hint_ink.update(hint_on.then_some(&()), if self.reduce_motion { 0.0 } else { INK_FADE_MS }, now);
+        let (hint_ink, hint_alpha) = self.reorder_hint_ink.seen(now);
+        if hint_ink.is_some() && hint_alpha > 0.0 {
             let hint = Style { px: 26, weight: "500", spacing_em: 0.0, feature: "", ink: INK_ON_PHOTO, shadows: &TEXT_SHADOW };
             if let Some(text) = d.text("Move with the arrows · OK to drop", &hint) {
-                text.draw(d, DESIGN_W / 2.0 - text.advance / 2.0, 120.0 + 26.0, 1.0);
+                text.draw(d, DESIGN_W / 2.0 - text.advance / 2.0, 120.0 + 26.0, hint_alpha * chrome_alpha);
             }
         }
         self.draw_folder(d, now);
@@ -4554,7 +4639,12 @@ impl Home {
                 d.plate(&BAR_FILL, bx, by, (bw * done).max(6.0 * scale), 6.0 * scale, 1.0);
             }
             if f > 0.0 {
-                self.draw_live_info(d, &shown, left, top + TILE_H + LIVE_INFO_GAP, f);
+                let (reading, ink) = self.live_readout_ink.get(ink_key(&shown.id), Some(&shown),
+                    if self.reduce_motion { 0.0 } else { INK_FADE_MS }, now);
+                if let Some(reading) = reading.filter(|_| ink > 0.0) {
+                    Self::draw_live_info(d, reading, left, top + TILE_H + LIVE_INFO_GAP, f * ink,
+                        self.twenty_four_hour, self.unix_now);
+                }
             }
         }
         if !guide_drawn {
@@ -4562,8 +4652,8 @@ impl Home {
         }
     }
 
-    fn draw_live_info(&self, d: &mut Draw, shown: &LiveShown, left: f32, top: f32, alpha: f32) {
-        let clock = |t: u64| crate::clock::clock_text(t, self.twenty_four_hour);
+    fn draw_live_info(d: &mut Draw, shown: &LiveShown, left: f32, top: f32, alpha: f32, twenty_four_hour: bool, unix_now: u64) {
+        let clock = |t: u64| crate::clock::clock_text(t, twenty_four_hour);
         if let Some(line) = d.text_fit(&format!("{} · {}", shown.number, shown.name), &INFO_LINE, LIVE_INFO_W) {
             line.draw(d, left, top + 21.0, 0.78 * alpha);
         }
@@ -4586,9 +4676,9 @@ impl Home {
                 }
                 let meter_y = times_baseline - 7.7 - 2.5;
                 d.plate(&METER, x, meter_y, 160.0, 5.0, 0.9 * alpha);
-                d.plate(&METER_FILL, x, meter_y, (160.0 * livetv::progress(now, self.unix_now)).max(5.0), 5.0, 0.9 * alpha);
+                d.plate(&METER_FILL, x, meter_y, (160.0 * livetv::progress(now, unix_now)).max(5.0), 5.0, 0.9 * alpha);
                 x += 160.0 + 16.0;
-                if let Some(left_text) = d.text(&livetv::time_left(now, self.unix_now), &INFO_LINE) {
+                if let Some(left_text) = d.text(&livetv::time_left(now, unix_now), &INFO_LINE) {
                     left_text.draw(d, x, times_baseline, 0.9 * alpha);
                 }
                 if let Some(next) = next {
@@ -5741,13 +5831,13 @@ mod tests {
             assert!(pulse.at(10).is_none());
             let peak = pulse.at(10 + KEY_TILT_ATTACK_MS).unwrap();
             assert!((peak[axis].asin().to_degrees() - degrees).abs() < 0.01);
-            let rebound = pulse.at(10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS).unwrap()[axis];
-            assert_eq!(rebound.signum(), -peak[axis].signum());
-            assert!((rebound.asin().to_degrees().abs() - 3.0).abs() < 0.001);
-            let settling = pulse.at(10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + 40).unwrap()[axis];
-            assert_eq!(settling.signum(), rebound.signum());
-            assert!(settling.abs() < rebound.abs());
-            assert!(pulse.at(10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + KEY_TILT_SETTLE_MS).is_none());
+            let mut previous = peak[axis].abs();
+            for elapsed in 1..KEY_TILT_REBOUND_MS {
+                let angle = pulse.at(10 + KEY_TILT_ATTACK_MS + elapsed).map_or(0.0, |t| t[axis]);
+                assert!(angle * peak[axis] >= 0.0 && angle.abs() <= previous + 1e-6);
+                previous = angle.abs();
+            }
+            assert!(pulse.at(10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS).is_none());
             assert!(!pulse.active(500));
         }
     }
@@ -5767,10 +5857,20 @@ mod tests {
             let new = angle(to, KEY_TILT_ATTACK_MS);
             assert!((old + new).abs() < 0.001);
             assert!((new.abs() - 10.0).abs() < 0.001);
-            assert!((angle(to, KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS) + 0.30 * new).abs() < 0.001);
-            assert!((angle(from, DEPARTING_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS) + 0.30 * old).abs() < 0.001);
-            let new_done = 100 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS + KEY_TILT_SETTLE_MS;
-            let old_done = 100 + DEPARTING_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS + DEPARTING_TILT_SETTLE_MS;
+            let new_done = 100 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS;
+            let old_done = 100 + DEPARTING_TILT_ATTACK_MS + DEPARTING_TILT_REBOUND_MS;
+            for (tile, attack, release, peak) in [
+                (to, KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS, new),
+                (from, DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS, old),
+            ] {
+                let mut prior = peak.abs();
+                for ms in 1..release {
+                    let current = home.tile_tilt_uniform(tile, 100 + attack + ms).map_or(0.0, |t| t[axis]);
+                    let current = current.asin().to_degrees();
+                    assert!(current * peak >= 0.0 && current.abs() <= prior + 1e-5);
+                    prior = current.abs();
+                }
+            }
             assert!(home.tile_tilt_uniform(to, new_done).is_none());
             assert!(home.tile_tilt_uniform(from, new_done).is_some());
             assert!(home.tile_tilt_uniform(from, old_done).is_none());
@@ -5784,23 +5884,31 @@ mod tests {
             let start = 1000;
             assert_eq!(home.react(key), None);
             home.directional_tile_feedback(Some(from), key, KeySource::Dpad, start);
-            for (tile, attack, rebound, settle) in [
-                (to, KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS),
-                (from, DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS, DEPARTING_TILT_SETTLE_MS),
+            for (tile, attack, release) in [
+                (to, KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS),
+                (from, DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS),
             ] {
                 let at = |elapsed| home.directional_light_at(tile, start + elapsed);
                 assert_eq!(at(0), 0.0);
                 assert!(at(attack / 4) > 0.0 && at(attack / 4) < 1.0);
                 assert_eq!(at(attack), 1.0);
-                assert_eq!(at(attack + rebound), 1.0);
-                assert!((at(attack + rebound + settle / 2) - 0.5).abs() < 0.001);
-                assert_eq!(at(attack + rebound + settle), 0.0);
+                assert!((at(attack + release / 2) - 0.5).abs() < 0.012);
+                assert_eq!(at(attack + release), 0.0);
             }
             home.reduce_motion = true;
             assert_eq!(home.directional_light_at(from, start + 200), 0.0);
         }
         let edge = DirectionalTilt::at_edge(0, Key::Left, 1000).unwrap();
         assert_eq!(edge.light_blend(1250), 0.0);
+    }
+
+    #[test]
+    fn detached_dock_preserves_its_previous_directional_rebound() {
+        let tilt = DirectionalTilt::new(0, Key::Right, 10).unwrap().for_dock_overlay(true);
+        let at = 10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS;
+        assert!((tilt.at(at).unwrap()[3].asin().to_degrees() - 3.0).abs() < 0.001);
+        assert_eq!(tilt.light_blend(at), 1.0);
+        assert!(tilt.at(at + KEY_TILT_SETTLE_MS).is_none());
     }
 
     #[test]
@@ -6193,17 +6301,17 @@ mod tests {
     #[test]
     fn the_shortcut_slides_left_and_reveals_settings_at_its_original_right_anchor() {
         let start = shortcut_centre(SETTINGS_BUTTON);
-        assert_eq!(shortcut_icon_pose(CONTROLS_BUTTON, 0.0).0, start);
-        let middle = shortcut_icon_pose(CONTROLS_BUTTON, 0.5).0;
+        assert_eq!(shortcut_pose(CONTROLS_BUTTON, 0.0).0, start);
+        let middle = shortcut_pose(CONTROLS_BUTTON, 0.5).0;
         assert!(middle < start && middle > shortcut_centre(CONTROLS_BUTTON));
-        assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 0.43).0, start);
-        assert!(shortcut_icon_pose(SETTINGS_BUTTON, 0.5).1 > 0.0);
-        assert!(shortcut_icon_pose(SETTINGS_BUTTON, 0.7).1 > shortcut_icon_pose(SETTINGS_BUTTON, 0.5).1);
-        assert_eq!(shortcut_icon_pose(SETTINGS_BUTTON, 1.0).0, start);
+        assert_eq!(shortcut_pose(SETTINGS_BUTTON, 0.43).0, start);
+        assert!(shortcut_pose(SETTINGS_BUTTON, 0.5).1 > 0.0);
+        assert!(shortcut_pose(SETTINGS_BUTTON, 0.7).1 > shortcut_pose(SETTINGS_BUTTON, 0.5).1);
+        assert_eq!(shortcut_pose(SETTINGS_BUTTON, 1.0).0, start);
         assert_eq!(TOP_ITEMS.map(|t| t.0), ["notifications", "controls", "settings"]);
         for at in 0..TOP_ITEMS.len() {
-            assert_eq!(shortcut_icon_pose(at, 0.0).1, if at == CONTROLS_BUTTON { 0.5 } else { 0.0 });
-            assert_eq!(shortcut_icon_pose(at, 1.0), (pill_left(at) + PILL / 2.0, 1.0));
+            assert_eq!(shortcut_pose(at, 0.0).1, if at == CONTROLS_BUTTON { 0.5 } else { 0.0 });
+            assert_eq!(shortcut_pose(at, 1.0), (pill_left(at) + PILL / 2.0, 1.0));
         }
         let mut home = Home::new();
         home.engaged = true;
@@ -6219,12 +6327,39 @@ mod tests {
     }
 
     #[test]
+    fn home_shortcut_labels_follow_the_same_values_as_the_focused_plates() {
+        for (open, focus) in [(1.0, [0.3, 0.7, 0.0]), (0.8, [0.0, 0.5, 0.5]), (1.0, [0.0; 3])] {
+            for at in 0..TOP_ITEMS.len() {
+                let (_, shown) = shortcut_pose(at, open);
+                let opacity = 0.8 * shown;
+                let plate = shortcut_plate_alpha(open, at, focus, 0.0) * opacity;
+                let name = shortcut_label_alpha(focus[at], open, opacity, 1.0);
+                assert_eq!(name.to_bits(), plate.to_bits());
+            }
+        }
+        assert_eq!(shortcut_label_alpha(1.0, 1.0, 1.0, 0.5), 0.5);
+        assert_eq!(shortcut_label_alpha(1.0, 1.0, 1.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn control_center_icon_changes_tone_but_keeps_full_ink_through_the_reveal() {
+        for open in [0.0, 0.3, 0.6, 1.0] {
+            let (_, tone) = shortcut_pose(CONTROLS_BUTTON, open);
+            assert_eq!(shortcut_ink(CONTROLS_BUTTON, 1.0, tone, 0.0, open), [tone, tone, tone, 1.0]);
+            assert_eq!(shortcut_ink(CONTROLS_BUTTON, 0.4, tone, 0.0, open)[3], 0.4);
+        }
+        assert_eq!(shortcut_ink(CONTROLS_BUTTON, 1.0, shortcut_pose(CONTROLS_BUTTON, 0.0).1, 0.0, 0.0), [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(shortcut_ink(CONTROLS_BUTTON, 1.0, shortcut_pose(CONTROLS_BUTTON, 1.0).1, 0.0, 1.0), [1.0; 4]);
+        assert_eq!(shortcut_ink(NOTIFICATIONS_BUTTON, 1.0, 0.0, 0.0, 0.0)[3], 0.0);
+    }
+
+    #[test]
     fn notifications_and_control_center_split_from_the_same_origin() {
         let gap = shortcut_centre(CONTROLS_BUTTON) - shortcut_centre(NOTIFICATIONS_BUTTON);
         for frame in (0..=100).chain((0..=100).rev()) {
             let p = frame as f32 / 100.0;
-            let (cc, cc_alpha) = shortcut_icon_pose(CONTROLS_BUTTON, p);
-            let (bell, alpha) = shortcut_icon_pose(NOTIFICATIONS_BUTTON, p);
+            let (cc, cc_alpha) = shortcut_pose(CONTROLS_BUTTON, p);
+            let (bell, alpha) = shortcut_pose(NOTIFICATIONS_BUTTON, p);
             assert!((cc - bell - gap * p).abs() < 0.001);
             assert!((cc_alpha - (0.5 + alpha * 0.5)).abs() < 0.001);
             if p == 0.0 { assert_eq!(alpha, 0.0); }
@@ -6277,7 +6412,7 @@ mod tests {
         let open = home.advance_shortcut_reveal(true, 80);
         let speed = home.top_reveal.speed(80);
         assert!(open > 0.0 && open < 0.48 && speed > 0.0);
-        assert!(shortcut_icon_pose(NOTIFICATIONS_BUTTON, open).1 > 0.0);
+        assert!(shortcut_pose(NOTIFICATIONS_BUTTON, open).1 > 0.0);
         assert_eq!(home.advance_shortcut_reveal(false, 80), open);
         assert!((home.top_reveal.speed(80) - speed).abs() < 0.0001);
         assert!(home.advance_shortcut_reveal(false, 81) > open);

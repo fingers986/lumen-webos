@@ -8,8 +8,12 @@ use std::sync::{Arc, Mutex};
 const INPUT_STATUS: &str = "luna://com.webos.service.eim/getAllInputStatus";
 const APP_LOAD_STATUS: &str = "luna://com.webos.applicationManager/getAppLoadStatus";
 const LIVE_TV: &str = "com.webos.app.livetv";
-const SIDE_LISTING: &str = "https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/apps.json";
-const STILL_BUSY: &str = "Still working on the last change. Try again when it finishes.";
+// Temporarily disconnect discovery. Leave the release source here for re-enabling.
+const SIDE_LISTING: Option<&str> = None;
+// const SIDE_LISTING: Option<&str> = Some("https://raw.githubusercontent.com/samrenfrew/lumen-webos/hbc-repo/stable/apps.json");
+// Pause background version comparisons, not the explicit install readback.
+const AUTO_COMPARE_TV_SCRIPTS: bool = false;
+const VERIFY_FAILED: &str = "Couldn’t verify the change on the TV";
 
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct TvState {
@@ -64,7 +68,7 @@ pub fn parse_tv_state(text: &str) -> TvState {
 
 impl TvState {
     pub fn scripts_ready(&self) -> bool {
-        self.scripts == "ok"
+        matches!(self.scripts.as_str(), "ok" | "installed")
     }
 
     pub fn power_on_pending(&self) -> bool {
@@ -194,8 +198,10 @@ pub fn albums_in(text: &str) -> Option<Vec<(String, String)>> {
 pub struct Live {
     pub tv: Option<TvState>,
     pub tv_failed: bool,
-    pub busy: String,
+    pending: Option<PendingJob>,
+    job_epoch: u64,
     pub side: Option<SideApps>,
+    pub side_failed: bool,
     pub inputs: Option<Vec<Input>>,
     pub immich: Immich,
     pub changed: u32,
@@ -211,33 +217,61 @@ fn change(shared: &Shared, edit: impl FnOnce(&mut Live)) {
     crate::wake();
 }
 
+fn idle_epoch(shared: &Shared) -> Option<u64> {
+    let live = shared.lock().ok()?;
+    live.pending.is_none().then_some(live.job_epoch)
+}
+
+fn apply_if_idle(shared: &Shared, epoch: u64, edit: impl FnOnce(&mut Live)) {
+    if let Ok(mut live) = shared.lock() {
+        if live.job_epoch != epoch || live.pending.is_some() { return; }
+        edit(&mut live);
+        live.changed = live.changed.wrapping_add(1);
+    }
+    crate::wake();
+}
+
+fn read_tv_state(text: &str) -> Option<TvState> {
+    let state = parse_tv_state(text);
+    matches!(state.scripts.as_str(), "ok" | "installed" | "old" | "missing" | "unshipped").then_some(state)
+}
+
 pub fn read_tv(shared: &Shared, app_dir: &str) {
+    let Some(epoch) = idle_epoch(shared) else { return };
     let to = shared.clone();
-    root::tv_status(app_dir, move |out| {
-        change(&to, |live| match out {
-            Ok(text) => {
-                live.tv = Some(parse_tv_state(&text));
-                live.tv_failed = false;
-            }
-            Err(_) => live.tv_failed = true,
+    root::tv_status(app_dir, AUTO_COMPARE_TV_SCRIPTS, move |out| {
+        apply_if_idle(&to, epoch, |live| {
+            live.tv = out.ok().and_then(|text| read_tv_state(&text));
+            live.tv_failed = live.tv.is_none();
         });
     });
 }
 
 pub fn read_side(shared: &Shared, online: bool) {
-    let to = shared.clone();
-    root::side_app_versions(move |found| {
-        change(&to, |live| {
-            let side = live.side.get_or_insert_with(SideApps::default);
-            side.installed = found.unwrap_or_default();
+    if let Some(epoch) = idle_epoch(shared) {
+        let to = shared.clone();
+        root::side_app_versions(move |found| {
+            apply_if_idle(&to, epoch, |live| {
+                if let Ok(installed) = found {
+                    let side = live.side.get_or_insert_with(SideApps::default);
+                    side.installed = installed;
+                    if SIDE_LISTING.is_none() {
+                        // We know the local versions, but have no remote catalogue.
+                        side.offline = true;
+                        side.latest = None;
+                    }
+                    live.side_failed = false;
+                } else {
+                    live.side_failed = true;
+                }
+            });
         });
-    });
-    if !online {
-        return;
     }
+    let Some(url) = SIDE_LISTING else { return };
+    if !online { return; }
     let to = shared.clone();
     std::thread::spawn(move || {
-        let listing = crate::util::http_get(SIDE_LISTING).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let listing = crate::util::http_get(url).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         change(&to, |live| {
             let side = live.side.get_or_insert_with(SideApps::default);
             side.offline = listing.is_none();
@@ -323,41 +357,348 @@ pub fn test_immich(shared: &Shared) {
     });
 }
 
-pub fn run_job(shared: &Shared, id: &str, app_dir: &str, job: impl FnOnce(Box<dyn FnOnce(Result<String, String>) + Send>)) {
-    if let Ok(mut live) = shared.lock() {
-        if !live.busy.is_empty() {
-            return crate::toast(STILL_BUSY.into(), false);
-        }
-        live.busy = id.to_string();
+#[derive(Clone, Debug)]
+struct PendingJob {
+    id: &'static str,
+    notice: Option<String>,
+}
+
+impl Live {
+    pub(crate) fn has_pending_job(&self) -> bool { self.pending.is_some() }
+
+    pub(crate) fn busy_row(&self) -> &str {
+        self.pending.as_ref().filter(|job| job.notice.is_some()).map_or("", |job| job.id)
     }
-    crate::wake();
-    let (to, dir) = (shared.clone(), app_dir.to_string());
-    job(Box::new(move |out| {
-        match out {
-            Ok(text) => {
-                let last = text.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("Done").to_string();
-                let lower = last.to_lowercase();
-                let error = ["refused", "could not", "cannot", "not ours", "no node", "failed"].iter().any(|w| lower.contains(w));
-                let shown = if last.chars().count() > 160 { format!("{}...", last.chars().take(157).collect::<String>()) } else { last };
-                crate::toast(shown, error);
-            }
-            Err(why) => crate::toast(why, true),
+}
+
+pub(crate) fn pending_notice(shared: &Shared) -> Option<String> {
+    shared.lock().ok()?.pending.as_ref()?.notice.clone()
+}
+
+fn begin(live: &mut Live, id: &'static str, notice: Option<String>) -> Option<u64> {
+    if live.pending.is_some() { return None; }
+    live.job_epoch = live.job_epoch.wrapping_add(1);
+    live.pending = Some(PendingJob { id, notice });
+    live.changed = live.changed.wrapping_add(1);
+    Some(live.job_epoch)
+}
+
+pub(crate) fn begin_job(shared: &Shared, id: &'static str, notice: Option<String>) -> Option<u64> {
+    let epoch = shared.lock().ok().and_then(|mut live| begin(&mut live, id, notice));
+    if epoch.is_some() { crate::wake(); }
+    // The existing pending notice already explains why a repeated OK does nothing.
+    epoch
+}
+
+fn complete(live: &mut Live, epoch: u64, result: Option<Readback>) -> Option<bool> {
+    if live.job_epoch != epoch { return None; }
+    let had_notice = live.pending.take()?.notice.is_some();
+    match result {
+        Some(Readback::Tv(state)) => {
+            live.tv = state;
+            live.tv_failed = live.tv.is_none();
         }
-        let after = to.clone();
-        root::tv_status(&dir, move |state| {
-            change(&after, |live| {
-                if let Ok(text) = state {
-                    live.tv = Some(parse_tv_state(&text));
-                }
-                live.busy.clear();
-            });
+        Some(Readback::Side(versions)) => {
+            live.side_failed = versions.is_none();
+            if let Some(versions) = versions {
+                live.side.get_or_insert_with(SideApps::default).installed = versions;
+            }
+        }
+        None => {}
+    }
+    live.changed = live.changed.wrapping_add(1);
+    Some(had_notice)
+}
+
+pub(crate) fn finish_job(shared: &Shared, epoch: u64, text: String, error: bool) {
+    finish(shared, epoch, None, text, error);
+}
+
+fn finish(shared: &Shared, epoch: u64, result: Option<Readback>, text: String, error: bool) {
+    if let Some(had_notice) = shared.lock().ok().and_then(|mut live| complete(&mut live, epoch, result)) {
+        crate::post(move |app| {
+            let now = crate::ticks();
+            if had_notice { app.home.settings_job_result(&text, error, now); }
+            else { app.home.toast(&text, error, now); }
+            app.redraw = true;
         });
-    }));
+    }
+}
+
+enum Readback { Tv(Option<TvState>), Side(Option<Vec<(String, String)>>) }
+
+pub(crate) enum Verify {
+    None,
+    Scripts,
+    Tv(&'static str),
+    // None as the version means the app must not be installed.
+    Side(Vec<(&'static str, Option<String>)>),
+}
+
+fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().filter_map(|line| line.split_once('='))
+        .find_map(|(k, v)| (k.trim() == key).then_some(v.trim()))
+}
+
+fn tv_matches(action: &str, raw: &str, state: &TvState) -> bool {
+    let see = |key, want: &str| field(raw, key).is_some_and(|v| v.eq_ignore_ascii_case(want));
+    match action {
+        "nativeOn" => state.home == "com.samrenfrew.lumen.native",
+        "nativeOff" => state.home == "com.webos.app.home",
+        "powerOnOn" => state.power_on == "com.samrenfrew.lumen.native",
+        "powerOnOff" => state.power_on == "off",
+        "tvInputOn" => state.tv_input == Some(true),
+        "tvInputOff" => state.tv_input == Some(false),
+        "retireWeb" => matches!(state.web.as_str(), "none" | "pending"),
+        "agreementsOff" => state.agreements == Some(0),
+        "agreementsRestore" => state.agreements.is_some_and(|n| n > 0),
+        "lmtOn" => see("lmt", "on"),
+        "lmtOff" => see("lmt", "off"),
+        "livePlusOn" => see("liveplus", "on"),
+        "livePlusOff" => see("liveplus", "off"),
+        "hostsOn" => see("hosts", "on"),
+        "hostsOff" => see("hosts", "off"),
+        "servicesOn" => see("services", "on"),
+        "servicesOff" => see("services", "off"),
+        "updatesOn" => see("updates", "on"),
+        "updatesOff" => see("updates", "off"),
+        "overlayGuideOn" => see("overlay_guide", "on"),
+        "overlayGuideOff" => see("overlay_guide", "off"),
+        "overlayQuickOn" => see("overlay_quick", "on"),
+        "overlayQuickOff" => see("overlay_quick", "off"),
+        "overlaySaverOn" => see("overlay_saver", "on"),
+        "overlaySaverOff" => see("overlay_saver", "off"),
+        "overlayDockOn" => see("overlay_dock", "on"),
+        "overlayDockOff" => see("overlay_dock", "off"),
+        _ => false,
+    }
+}
+
+fn job_result(id: &str, out: Result<String, String>) -> (String, bool) {
+    let clean = |text: String| {
+        let text = if id == "lg-home" { text.strip_prefix("lg-home:").unwrap_or(&text).trim() } else { &text };
+        if text.chars().count() > 145 { format!("{}…", text.chars().take(144).collect::<String>()) }
+        else { text.to_string() }
+    };
+    match out {
+        Ok(text) => {
+            let last = text.lines().map(str::trim).filter(|l| !l.is_empty()).last()
+                .unwrap_or(if id == "lg-home" { "Could not open LG Home" } else { "Done" });
+            let lower = last.to_lowercase();
+            let error = ["refused", "could not", "cannot", "not ours", "no node", "failed", "not in a release", "timed out", "not installed"]
+                .iter().any(|w| lower.contains(w));
+            (clean(last.to_string()), error)
+        }
+        Err(why) => (clean(why), true),
+    }
+}
+
+fn verified_result(command: (String, bool), matched: bool) -> (String, bool) {
+    if matched || command.1 { command }
+    else { (VERIFY_FAILED.into(), true) }
+}
+
+fn scripts_result(acknowledged: bool, state: Option<&TvState>) -> (String, bool) {
+    // "ok" compares installed files with this build. It does not prove the
+    // restart ran, particularly when reinstalling an already-current copy.
+    let (text, error) = match state.map(|s| s.scripts.as_str()) {
+        Some("ok") if acknowledged => ("TV scripts installed", false),
+        Some("ok") => ("TV scripts are up to date; restart not verified", false),
+        Some("old" | "missing") => ("TV scripts are not up to date on the TV", true),
+        Some("unshipped") => ("This build has no TV scripts in it", true),
+        _ => ("Couldn’t verify TV script installation", true),
+    };
+    (text.into(), error)
+}
+
+fn verify_job(shared: Shared, epoch: u64, dir: String, verify: Verify, command: (String, bool), retry: bool) {
+    match verify {
+        Verify::None => finish_job(&shared, epoch, command.0, command.1),
+        Verify::Scripts => {
+            let at = dir.clone();
+            root::tv_status(&at, true, move |out| {
+                let state = out.ok().and_then(|raw| read_tv_state(&raw));
+                if retry && !state.as_ref().is_some_and(|s| s.scripts == "ok") {
+                    // A timeout only describes the reply, not the TV work.
+                    // Retry the read, never the install or watcher restart.
+                    return delay_verification(shared, epoch, dir, Verify::Scripts, command);
+                }
+                let (text, error) = scripts_result(!command.1, state.as_ref());
+                finish(&shared, epoch, Some(Readback::Tv(state)), text, error);
+            });
+        }
+        Verify::Tv(action) => {
+            let at = dir.clone();
+            root::tv_status(&at, AUTO_COMPARE_TV_SCRIPTS, move |out| {
+                let raw = out.ok();
+                let state = raw.as_deref().and_then(read_tv_state);
+                let matches = raw.as_deref().zip(state.as_ref()).is_some_and(|(r, s)| tv_matches(action, r, s));
+                if retry && !matches && !command.1 {
+                    // The TV can publish settings after the script exits. Read
+                    // once more before reporting an unconfirmed change. Never rerun the command.
+                    return delay_verification(shared, epoch, dir, Verify::Tv(action), command);
+                }
+                let (text, error) = verified_result(command, matches);
+                finish(&shared, epoch, Some(Readback::Tv(state)), text, error);
+            });
+        }
+        Verify::Side(expected) => {
+            root::side_app_versions(move |out| {
+                let installed = out.ok();
+                let matches = installed.as_ref().is_some_and(|apps| expected.iter().all(|(id, want)| {
+                    let have = apps.iter().find(|(app, _)| app == id).map(|(_, version)| version);
+                    have == want.as_ref()
+                }));
+                if retry && !matches && !command.1 {
+                    return delay_verification(shared, epoch, dir, Verify::Side(expected), command);
+                }
+                let (text, error) = verified_result(command, matches);
+                finish(&shared, epoch, Some(Readback::Side(installed)), text, error);
+            });
+        }
+    }
+}
+
+fn delay_verification(shared: Shared, epoch: u64, dir: String, verify: Verify, command: (String, bool)) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        verify_job(shared, epoch, dir, verify, command, false);
+    });
+}
+
+pub fn run_job(shared: &Shared, id: &'static str, app_dir: &str, notice: Option<String>, verify: Verify,
+    job: impl FnOnce(Box<dyn FnOnce(Result<String, String>) + Send>))
+{
+    let Some(epoch) = begin_job(shared, id, notice) else { return };
+    let (to, dir) = (shared.clone(), app_dir.to_string());
+    job(Box::new(move |out| verify_job(to, epoch, dir, verify, job_result(id, out), true)));
+}
+
+pub(crate) fn progress_text(action: &str) -> Option<String> {
+    let text = match action {
+        "nativeOn" => "Setting the Home button to open Lumen…",
+        "nativeOff" => "Setting the Home button to open LG Home…",
+        "powerOnOn" => "Setting startup to Lumen…",
+        "powerOnOff" => "Setting startup to Last Input…",
+        "tvInputOn" => "Adding Lumen to TV inputs…",
+        "tvInputOff" => "Removing Lumen from TV inputs…",
+        "retireWeb" => "Removing the old Lumen…",
+        "agreementsOff" => "Withdrawing optional LG data agreements…",
+        "agreementsRestore" => "Restoring optional LG data agreements…",
+        "lmtOn" => "Turning Limit ad tracking on…",
+        "lmtOff" => "Turning Limit ad tracking off…",
+        "livePlusOn" => "Turning Live Plus on…",
+        "livePlusOff" => "Turning Live Plus off…",
+        "hostsOn" => "Blocking LG ad servers…",
+        "hostsOff" => "Unblocking LG ad servers…",
+        "servicesOn" => "Stopping LG tracking services…",
+        "servicesOff" => "Re-enabling LG tracking services…",
+        "updatesOn" => "Blocking TV software updates…",
+        "updatesOff" => "Unblocking TV software updates…",
+        "overlayGuideOn" => "Turning Guide on…",
+        "overlayGuideOff" => "Turning Guide off…",
+        "overlayQuickOn" => "Turning Quick Settings on…",
+        "overlayQuickOff" => "Turning Quick Settings off…",
+        "overlaySaverOn" => "Turning Screensaver on…",
+        "overlaySaverOff" => "Turning Screensaver off…",
+        "overlayDockOn" => "Turning Dock on…",
+        "overlayDockOff" => "Turning Dock off…",
+        _ => return None,
+    };
+    Some(text.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_holds_one_guard_and_one_notice_until_readback_finishes() {
+        let mut live = Live::default();
+        let before = live.changed;
+        let epoch = begin(&mut live, "tv-input", progress_text("tvInputOn")).unwrap();
+        assert_ne!(live.changed, before);
+        assert_eq!(live.busy_row(), "tv-input");
+        assert_eq!(live.pending.as_ref().unwrap().notice.as_deref(), Some("Adding Lumen to TV inputs…"));
+        assert!(begin(&mut live, "tv-input", None).is_none());
+        assert!(begin(&mut live, "restore-backup", None).is_none());
+        assert_eq!(complete(&mut live, epoch.wrapping_sub(1), None), None);
+        assert_eq!(live.busy_row(), "tv-input");
+        let tv = read_tv_state("scripts=ok
+tv_input=on").unwrap();
+        assert_eq!(complete(&mut live, epoch, Some(Readback::Tv(Some(tv)))), Some(true));
+        assert_eq!(live.busy_row(), "");
+        assert_eq!(live.tv.as_ref().unwrap().tv_input, Some(true));
+        assert_eq!(complete(&mut live, epoch, None), None);
+    }
+
+    #[test]
+    fn lg_home_has_only_a_final_message_without_the_script_prefix() {
+        assert!(progress_text("lgHome").is_none());
+        let mut live = Live::default();
+        let epoch = begin(&mut live, "lg-home", None).unwrap();
+        assert!(live.has_pending_job());
+        assert_eq!(live.busy_row(), "");
+        assert_eq!(complete(&mut live, epoch, None), Some(false));
+        assert_eq!(job_result("lg-home", Ok("log
+lg-home: LG Home opened
+".into())), ("LG Home opened".into(), false));
+        assert_eq!(job_result("lg-home", Ok("lg-home: LG Home cannot open".into())), ("LG Home cannot open".into(), true));
+        assert!(job_result("lg-home", Ok("".into())).1);
+        assert_eq!(job_result("tv-restart", Ok("Restart requested".into())), ("Restart requested".into(), false));
+    }
+
+    #[test]
+    fn presence_alone_is_not_an_install_verification() {
+        let present = read_tv_state("scripts=installed").unwrap();
+        assert!(present.scripts_ready());
+        assert_eq!(scripts_result(true, Some(&present)), ("Couldn’t verify TV script installation".into(), true));
+    }
+
+    #[test]
+    fn install_notification_uses_the_confirmed_files_even_after_a_timeout() {
+        let ok = read_tv_state("scripts=ok").unwrap();
+        let old = read_tv_state("scripts=old").unwrap();
+        let missing = read_tv_state("scripts=missing").unwrap();
+        let timeout = job_result("tv-scripts", Err("The operation timed out".into()));
+        assert!(timeout.1);
+        assert_eq!(scripts_result(!timeout.1, Some(&ok)), ("TV scripts are up to date; restart not verified".into(), false));
+        assert_eq!(scripts_result(true, Some(&ok)), ("TV scripts installed".into(), false));
+        // A returned OK alone cannot override a failed or unavailable readback.
+        for state in [Some(&old), Some(&missing), None] {
+            assert!(scripts_result(false, state).1);
+            assert!(scripts_result(true, state).1);
+        }
+        assert_eq!(scripts_result(false, None), ("Couldn’t verify TV script installation".into(), true));
+    }
+
+    #[test]
+    fn a_missing_or_unchanged_readback_is_not_confirmed() {
+        let before = "scripts=ok
+tv_input=on";
+        let state = read_tv_state(before).unwrap();
+        assert!(!tv_matches("tvInputOff", before, &state));
+        assert!(tv_matches("tvInputOn", before, &state));
+        assert!(!tv_matches("hostsOff", before, &state)); // missing != off
+        assert!(read_tv_state("").is_none());
+        assert_eq!(verified_result(("Done".into(), false), false), (VERIFY_FAILED.into(), true));
+        assert_eq!(verified_result(("Denied".into(), true), false), ("Denied".into(), true));
+    }
+
+    #[test]
+    fn a_read_started_before_a_job_cannot_overwrite_the_result() {
+        let shared = Shared::default();
+        let earlier = idle_epoch(&shared).unwrap();
+        {
+            let mut live = shared.lock().unwrap();
+            let epoch = begin(&mut live, "tv-input", progress_text("tvInputOn")).unwrap();
+            assert_eq!(complete(&mut live, epoch, Some(Readback::Tv(read_tv_state("scripts=ok
+tv_input=on")))), Some(true));
+        }
+        apply_if_idle(&shared, earlier, |_| panic!("stale snapshot applied"));
+        assert_eq!(shared.lock().unwrap().tv.as_ref().unwrap().tv_input, Some(true));
+    }
+
 
     #[test]
     fn tv_input_status_is_not_inferred_from_power_on_policy() {

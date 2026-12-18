@@ -24,6 +24,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn steady(hw: f32) -> Self {
+        Self { shown: true, hw, hh: HALF_H, ink: 1.0, ..Self::default() }
+    }
+
+
     pub fn shapes(&self, alpha: f32) -> Vec<Shape> {
         let mut shapes = Vec::with_capacity(2);
         if self.shown {
@@ -108,6 +113,7 @@ pub struct Message {
     pub error: bool,
     start: u32,
     leave_at: u32,
+    already_visible: bool,
     out: Option<(u32, Vec<Frame>)>,
     next: Option<(String, bool)>,
 }
@@ -118,7 +124,14 @@ fn since(now: u32, start: u32) -> f32 {
 
 impl Message {
     pub fn new(text: &str, error: bool, look: &Look, now: u32) -> Message {
-        Message { text: text.to_string(), error, start: now, leave_at: now.wrapping_add((look.msg_fall_ms + look.msg_hold_ms) as u32), out: None, next: None }
+        Message { text: text.to_string(), error, start: now, leave_at: now.wrapping_add((look.msg_fall_ms + look.msg_hold_ms) as u32), out: None, next: None, already_visible: false }
+    }
+
+    pub(crate) fn already_visible(text: &str, error: bool, look: &Look, now: u32) -> Self {
+        let mut message = Self::new(text, error, look, now);
+        message.already_visible = true;
+        message.leave_at = now.wrapping_add(look.msg_hold_ms as u32);
+        message
     }
 
     pub fn replace(&mut self, text: &str, error: bool, now: u32) {
@@ -133,7 +146,9 @@ impl Message {
             return self.plain(half_w, look, now);
         }
         if since(now, self.leave_at) < 0.0 {
-            return Some((arriving(since(now, self.start), half_w, look), 1.0));
+            let frame = if self.already_visible { Frame::steady(half_w) }
+                else { arriving(since(now, self.start), half_w, look) };
+            return Some((frame, 1.0));
         }
         if self.out.is_none() {
             self.out = Some((self.leave_at, leaving(half_w, look)));
@@ -151,7 +166,7 @@ impl Message {
         if gone >= FADE_MS {
             return self.after(half_w, look, true, now);
         }
-        let alpha = if gone > 0.0 { 1.0 - gone / FADE_MS } else { (since(now, self.start) / FADE_MS).clamp(0.0, 1.0) };
+        let alpha = if gone > 0.0 { 1.0 - gone / FADE_MS } else if self.already_visible { 1.0 } else { (since(now, self.start) / FADE_MS).clamp(0.0, 1.0) };
         Some((Frame { shown: true, hw: half_w, hh: HALF_H, swell: 0.0, bead: None, ink: alpha }, alpha))
     }
 
@@ -165,6 +180,20 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_result_replaces_the_pending_plate_without_an_entrance_delay() {
+        let look = Look::defaults();
+        for reduce_motion in [false, true] {
+            let now = 10_000;
+            let mut msg = Message::already_visible("Restart requested", false, &look, now);
+            let (frame, alpha) = msg.frame(200.0, &look, reduce_motion, now).unwrap();
+            assert_eq!(frame, Frame::steady(200.0));
+            assert_eq!(alpha, 1.0);
+            assert!(msg.frame(200.0, &look, reduce_motion, now + 50_000).is_none());
+        }
+    }
+
 
     const HALF_W: f32 = 200.0;
 

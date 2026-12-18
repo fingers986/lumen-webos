@@ -296,18 +296,32 @@ fn uninstall_command(id: &str) -> Option<String> {
     Some(format!("{}; {}; if {present}; then echo kept; else echo gone; fi", remove("dev/remove"), remove("remove")))
 }
 
-fn tv_status_command(app_dir: &str) -> Option<String> {
+fn tv_status_command(app_dir: &str, compare_versions: bool) -> Option<String> {
     if app_dir != NATIVE_DIR {
         return None;
     }
     let scripts = format!("{app_dir}/tv");
-    let check: Vec<String> = TV_SCRIPTS.iter().map(|f| format!("if [ ! -f {HOMEHOOK}/{f} ]; then m=1; elif ! cmp -s {scripts}/{f} {HOMEHOOK}/{f}; then d=1; fi")).collect();
+    let check_file = |shipped: &str, installed: &str| {
+        if compare_versions {
+            format!("if [ ! -f {installed} ]; then m=1; elif ! cmp -s {shipped} {installed}; then d=1; fi")
+        } else {
+            format!("[ -f {installed} ] || m=1")
+        }
+    };
+    let files: Vec<String> = TV_SCRIPTS.iter()
+        .map(|f| check_file(&format!("{scripts}/{f}"), &format!("{HOMEHOOK}/{f}")))
+        .chain(std::iter::once(check_file(&format!("{scripts}/60-homehook"), BOOT_HOOK)))
+        .collect();
+    let status = if compare_versions {
+        "elif [ $d = 1 ]; then echo scripts=old; else echo scripts=ok;"
+    } else {
+        "else echo scripts=installed;"
+    };
     Some(
         [
             "m=0; d=0".to_string(),
-            check.join("; "),
-            format!("if [ ! -f {BOOT_HOOK} ]; then m=1; elif ! cmp -s {scripts}/60-homehook {BOOT_HOOK}; then d=1; fi"),
-            format!("if [ ! -d {scripts} ]; then echo scripts=unshipped; elif [ $m = 1 ]; then echo scripts=missing; elif [ $d = 1 ]; then echo scripts=old; else echo scripts=ok; fi"),
+            files.join("; "),
+            format!("if [ ! -d {scripts} ]; then echo scripts=unshipped; elif [ $m = 1 ]; then echo scripts=missing; {status} fi"),
             web_state_command(),
             format!("[ -f {HOMEHOOK}/home-setup.sh ] && sh {HOMEHOOK}/home-setup.sh state"),
             format!("[ -f {HOMEHOOK}/privacy.sh ] && sh {HOMEHOOK}/privacy.sh state"),
@@ -447,6 +461,27 @@ fn run(command: Option<String>, timeout_ms: i32, then: impl FnOnce(Result<String
 
 pub fn copy_shared_file(name: &str, into_dir: &str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
     run(copy_shared_file_command(name, into_dir), 6000, then);
+}
+
+// Require an explicit success marker; an EXEC reply can be delivered
+// successfully even if the file operation did not complete.
+fn checked_file_command(command: Option<String>) -> Option<String> {
+    command.map(|command| format!("{{ {command}; }} && printf 'lumen-file-ok\\n'"))
+}
+
+fn file_operation_result(reply: Result<String, String>) -> Result<(), String> {
+    reply.and_then(|out| if out.trim().lines().last() == Some("lumen-file-ok") { Ok(()) }
+        else { Err("TV did not confirm the file operation".into()) })
+}
+
+pub fn restore_settings_copy(into_dir: &str, then: impl FnOnce(Result<(), String>) + Send + 'static) {
+    run(checked_file_command(copy_shared_file_command("lumen-config.json", into_dir)), 6000,
+        move |out| then(file_operation_result(out)));
+}
+
+pub fn write_brightness_schedule(schedule: &str, then: impl FnOnce(Result<(), String>) + Send + 'static) {
+    run(checked_file_command(write_shared_file_command("backlight-schedule", schedule)), 8000,
+        move |out| then(file_operation_result(out)));
 }
 
 pub fn copy_immich_server(into_dir: &str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
@@ -835,12 +870,16 @@ pub fn read_shared_file(name: &str, then: impl FnOnce(Result<String, String>) + 
     copy_shared_file(name, crate::store::dir(), move |copied| then(copied.and_then(|_| crate::store::read(&kept).ok_or_else(|| "not there".to_string()))));
 }
 
-pub fn tv_status(app_dir: &str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
-    run(tv_status_command(app_dir), 25000, then);
+pub fn tv_status(app_dir: &str, compare_versions: bool, then: impl FnOnce(Result<String, String>) + Send + 'static) {
+    run(tv_status_command(app_dir, compare_versions), 25000, then);
+}
+
+fn install_scripts_acknowledged(stdout: &str) -> bool {
+    stdout.trim_end().lines().last().is_some_and(|line| line.trim() == "installed")
 }
 
 pub fn install_tv_scripts(app_dir: &str, then: impl FnOnce(Result<bool, String>) + Send + 'static) {
-    run(install_tv_scripts_command(app_dir), 20000, move |out| then(out.map(|text| text.trim_end().ends_with("installed"))));
+    run(install_tv_scripts_command(app_dir), 20000, move |out| then(out.map(|text| install_scripts_acknowledged(&text))));
 }
 
 pub fn home_setup(action: &str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
@@ -913,6 +952,33 @@ mod notification_count_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_tv_status_reads_presence_without_running_script_version_comparisons() {
+        let passive = tv_status_command(NATIVE_DIR, false).unwrap();
+        let verify = tv_status_command(NATIVE_DIR, true).unwrap();
+        assert!(!passive.contains("cmp -s"));
+        assert!(passive.contains("scripts=installed"));
+        assert!(!passive.contains("scripts=ok"));
+        assert!(passive.contains("scripts=missing"));
+        for file in TV_SCRIPTS { assert!(passive.contains(&format!("{HOMEHOOK}/{file}"))); }
+        assert!(passive.contains(BOOT_HOOK));
+        assert!(verify.contains("cmp -s"));
+        assert!(verify.contains("scripts=ok"));
+        assert!(verify.contains("scripts=old"));
+        assert!(passive.contains("home-setup.sh state"));
+        assert!(passive.contains("privacy.sh state"));
+    }
+
+
+    #[test]
+    fn only_the_exact_final_install_marker_acknowledges_the_command() {
+        assert!(install_scripts_acknowledged("Restarting watchers…\ninstalled\n"));
+        assert!(!install_scripts_acknowledged("not installed\n"));
+        assert!(!install_scripts_acknowledged("installed\nThe command failed\n"));
+        assert!(!install_scripts_acknowledged(""));
+    }
+
 
     #[test]
     fn live_picture_reads_the_complete_current_bank_or_marks_unknown_values() {
@@ -1149,11 +1215,11 @@ mod tests {
 
     #[test]
     fn the_tv_scripts_are_read_and_installed_only_from_lumen_natives_own_folder() {
-        let status = tv_status_command("/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native").unwrap();
+        let status = tv_status_command(NATIVE_DIR, true).unwrap();
         assert!(status.contains("sh /var/lib/homehook/privacy.sh state"));
         assert!(install_tv_scripts_command("/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native").unwrap().ends_with("echo installed"));
         for elsewhere in ["/tmp", "/media/developer/apps/usr/palm/applications/com.samrenfrew.lumen.native; reboot", ""] {
-            assert_eq!(tv_status_command(elsewhere), None);
+            assert_eq!(tv_status_command(elsewhere, true), None);
             assert_eq!(install_tv_scripts_command(elsewhere), None);
         }
     }

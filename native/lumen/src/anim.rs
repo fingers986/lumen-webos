@@ -733,3 +733,148 @@ mod button_press_tests {
         assert!(!press.active(start));
     }
 }
+
+/// Short opacity-only animations for optional ink. No input or layout waits
+/// on these. A replacement fades through transparent, so glyphs never overlap.
+pub(crate) const INK_FADE_MS: f32 = 165.0;
+
+pub(crate) struct InkFade<T> {
+    before: Option<T>,
+    target: Option<T>,
+    from_alpha: f32,
+    start_alpha: f32,
+    phase: Anim,
+}
+
+impl<T: Clone + PartialEq> InkFade<T> {
+    pub(crate) fn steady(target: Option<T>) -> Self {
+        Self { before: None, target, from_alpha: 0.0, start_alpha: 1.0, phase: Anim::still(1.0) }
+    }
+
+    pub(crate) fn seen(&self, now: u32) -> (Option<&T>, f32) {
+        let x = self.phase.at(now);
+        if x < 0.5 {
+            (self.before.as_ref(), self.from_alpha * (1.0 - 2.0 * x))
+        } else {
+            (self.target.as_ref(), self.start_alpha + (1.0 - self.start_alpha) * (2.0 * x - 1.0))
+        }
+    }
+
+    pub(crate) fn update(&mut self, target: Option<&T>, ms: f32, now: u32) {
+        if ms <= 0.0 {
+            if self.busy(now) || self.target.as_ref() != target {
+                *self = Self::steady(target.cloned());
+            }
+        } else if self.target.as_ref() != target {
+            let (shown, alpha) = self.seen(now);
+            if self.phase.at(now) < 0.5 && shown != target && target.is_some() {
+                self.target = target.cloned();
+                return;
+            }
+            let retained = shown == target;
+            let (start, time) = if retained || shown.is_none() { (0.5, ms) }
+                else if target.is_none() { (0.0, 2.0 * ms) } else { (0.0, ms) };
+            self.before = if start < 0.5 { shown.cloned() } else { None };
+            self.from_alpha = alpha;
+            self.start_alpha = if retained { alpha } else { 0.0 };
+            self.target = target.cloned();
+            self.phase = Anim::still(start);
+            // A disappearance has no incoming half to paint.
+            if self.target.is_none() && !retained {
+                self.phase.go(0.5, time * 0.5, &EASE_VEIL, now);
+            } else {
+                self.phase.go(1.0, time, &EASE_VEIL, now);
+            }
+        }
+    }
+
+    pub(crate) fn busy(&self, now: u32) -> bool { self.phase.busy(now) }
+}
+
+/// The identity is a tile/row key, not the slot it occupies. Keep animation
+/// history long enough for scroll reversals; stale/offscreen entries expire.
+pub(crate) struct InkFades<K, T> {
+    entries: std::collections::HashMap<K, (InkFade<T>, u32)>,
+    sweep: u32,
+    last_frame: u32,
+    active: Option<u32>,
+}
+
+impl<K, T> Default for InkFades<K, T> {
+    fn default() -> Self { Self { entries: Default::default(), sweep: 0, last_frame: 0, active: None } }
+}
+
+impl<K: Eq + std::hash::Hash, T: Clone + PartialEq> InkFades<K, T> {
+    pub(crate) fn get(&mut self, key: K, target: Option<&T>, ms: f32, now: u32) -> (Option<&T>, f32) {
+        if now.wrapping_sub(self.sweep) >= 16_000 {
+            self.sweep = now;
+            let last_frame = self.last_frame;
+            self.entries.retain(|_, (_, at)| *at == last_frame || now.wrapping_sub(*at) < 16_000);
+        }
+        self.last_frame = now;
+        let (fade, last_seen) = self.entries.entry(key).or_insert_with(|| (InkFade::steady(target.cloned()), now));
+        *last_seen = now;
+        fade.update(target, ms, now);
+        if fade.busy(now) {
+            let left = fade.phase.remaining_ms(now);
+            if !self.active.is_some_and(|end| (end.wrapping_sub(now) as i32) >= left as i32) {
+                self.active = Some(now.wrapping_add(left));
+            }
+        }
+        fade.seen(now)
+    }
+
+    pub(crate) fn busy(&self, now: u32) -> bool {
+        self.active.is_some_and(|end| (end.wrapping_sub(now) as i32) > 0)
+    }
+}
+
+impl<K: Eq + std::hash::Hash> InkFades<K, ()> {
+    pub(crate) fn opacity(&mut self, key: K, show: bool, ms: f32, now: u32) -> f32 {
+        let (ink, alpha) = self.get(key, show.then_some(&()), ms, now);
+        if ink.is_some() { alpha } else { 0.0 }
+    }
+}
+
+#[cfg(test)]
+mod ink_fade_tests {
+    use super::*;
+
+    #[test]
+    fn tick_fades_in_and_out_and_survives_a_rapid_reversal() {
+        let mut fades = InkFades::default();
+        assert_eq!(fades.opacity(5, false, INK_FADE_MS, 1), 0.0);
+        assert_eq!(fades.opacity(5, true, INK_FADE_MS, 100), 0.0);
+        let mid = fades.opacity(5, true, INK_FADE_MS, 160);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(fades.opacity(5, false, INK_FADE_MS, 160), mid);
+        assert!(fades.busy(160));
+        let darker = fades.opacity(5, false, INK_FADE_MS, 214);
+        assert!(darker > 0.0 && darker < mid);
+        assert_eq!(fades.opacity(5, true, INK_FADE_MS, 214), darker);
+        assert_eq!(fades.opacity(5, true, INK_FADE_MS, 400), 1.0);
+        assert!(!fades.busy(400));
+    }
+
+    #[test]
+    fn an_idle_screen_still_animates_the_first_change() {
+        let mut fades = InkFades::default();
+        assert_eq!(fades.opacity(1, true, INK_FADE_MS, 100), 1.0);
+        assert_eq!(fades.opacity(2, true, INK_FADE_MS, 100), 1.0);
+        assert_eq!(fades.opacity(1, false, INK_FADE_MS, 90_000), 1.0);
+        assert_eq!(fades.opacity(2, false, INK_FADE_MS, 90_000), 1.0);
+        assert_eq!(fades.opacity(1, false, INK_FADE_MS, 90_165), 0.0);
+    }
+
+    #[test]
+    fn replacement_never_paints_two_values_and_reduce_motion_snaps() {
+        let mut fade = InkFade::steady(Some("old"));
+        fade.update(Some(&"mid"), INK_FADE_MS, 100);
+        assert_eq!(fade.seen(100), (Some(&"old"), 1.0));
+        fade.update(Some(&"final"), INK_FADE_MS, 110);
+        assert_eq!(fade.seen(290), (Some(&"final"), 1.0));
+        fade.update(None, 0.0, 291);
+        assert_eq!(fade.seen(291).0, None);
+        assert!(!fade.busy(291));
+    }
+}

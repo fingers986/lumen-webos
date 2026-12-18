@@ -348,6 +348,7 @@ pub struct App {
     home: Home,
     panel: Option<control_center::ControlCenter>,
     screen: Option<settings_screen::SettingsScreen>,
+    settings_jobs: settings_tv::Shared,
     lab: Option<lab::Lab>,
     saver: Option<saver::Saver>,
     saver_at: Option<u32>,
@@ -703,7 +704,7 @@ impl App {
         // Use the saved Home order before deciding where a new app goes.
         root::copy_shared_file(SETTINGS_FILE, store::dir(), |copied| post(move |app| {
             match copied {
-                Ok(_) => app.settings_copied(),
+                Ok(_) => { app.settings_copied(); }
                 Err(why) => note!("settings: {}", why),
             }
             app.initial_settings_ready = true;
@@ -768,13 +769,13 @@ impl App {
         });
     }
 
-    fn settings_copied(&mut self) {
+    fn settings_copied(&mut self) -> bool {
         self.mark("settings");
-        let Some(text) = store::read(SETTINGS_FILE) else { return note!("settings: the copy could not be read") };
-        let Some(copied) = Settings::parse(&text) else { return note!("settings: the copy could not be read") };
+        let Some(text) = store::read(SETTINGS_FILE) else { note!("settings: the copy could not be read"); return false; };
+        let Some(copied) = Settings::parse(&text) else { note!("settings: the copy could not be read"); return false; };
         self.saved = serde_json::from_str(&text).unwrap_or(Value::Null);
         if copied == self.settings {
-            return;
+            return true;
         }
         let city_changed = copied.weather_city != self.settings.weather_city;
         if copied.app_ids != self.settings.app_ids || copied.folders != self.settings.folders {
@@ -789,6 +790,7 @@ impl App {
         self.tick_clock();
         self.fetch_a_wallpaper_if_wanted();
         self.ask_for_weather();
+        true
     }
 
     fn edit_settings(&mut self, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
@@ -984,7 +986,8 @@ impl App {
         self.home.release_shortcut_hover(&self.draw, ticks());
         let config = if self.saved.get("config").is_some_and(Value::is_object) { self.saved["config"].clone() } else { self.saved.clone() };
         let listed = apps::listed(&self.launch_points, &self.known);
-        let mut screen = settings_screen::SettingsScreen::new(config, listed, ticks());
+        let mut screen = settings_screen::SettingsScreen::new(config, listed, ticks())
+            .with_tv_jobs(self.settings_jobs.clone());
         screen.online = self.fetch_wallpapers;
         screen.channels = self.live.channels.iter().map(|c| settings_screen::ChannelTile { id: c.id.clone(), number: c.number.clone(), name: c.name.clone(), logo: c.logo_path.as_ref().and_then(|p| self.live.logos.get(p)).cloned() }).collect();
         if !self.settings.reduce_motion {
@@ -1022,17 +1025,20 @@ impl App {
     }
 
     fn restore_settings(&mut self) {
-        root::copy_shared_file(SETTINGS_FILE, store::dir(), |copied| {
+        let Some(epoch) = settings_tv::begin_job(&self.settings_jobs, "restore-backup",
+            Some("Restoring settings from the TV…".into())) else { return };
+        root::restore_settings_copy(store::dir(), move |copied| {
             post(move |app| {
-                if copied.is_err() {
-                    return app.home.toast("No settings backup found on the TV", true, ticks());
-                }
-                app.settings_copied();
-                let config = if app.saved.get("config").is_some_and(Value::is_object) { app.saved["config"].clone() } else { app.saved.clone() };
-                if let Some(screen) = app.screen.as_mut() {
-                    screen.set_config(config);
-                }
-                app.home.toast("Settings restored from the TV", false, ticks());
+                let (message, error) = if copied.is_err() {
+                    ("Couldn’t copy the settings backup from the TV", true)
+                } else if !app.settings_copied() {
+                    ("Couldn’t read the settings backup from the TV", true)
+                } else {
+                    let config = app.saved.get("config").filter(|v| v.is_object()).unwrap_or(&app.saved).clone();
+                    if let Some(screen) = app.screen.as_mut() { screen.set_config(config); }
+                    ("Settings restored from the TV", false)
+                };
+                settings_tv::finish_job(&app.settings_jobs, epoch, message.into(), error);
                 app.redraw = true;
             })
         });
@@ -2284,19 +2290,26 @@ impl App {
     fn draw_frame(&mut self, now: u32) {
         self.draw.veil_fade = self.home.cover_wallpaper_fade_at(now);
         self.draw.settings_ambient = self.home.settings_ambient_at(now);
+        let pending = settings_tv::pending_notice(&self.settings_jobs);
         if self.saver.is_some() {
-            return self.draw_saver(now);
+            self.draw_saver(now);
+            if let Some(text) = pending.as_deref() {
+                self.home.settings_job_wait(&mut self.draw, text, self.side.is_some());
+            }
+            return;
         }
-        let printed_notice = self.draw_scene(now);
+        let printed_notice = self.draw_scene(now, pending.is_none());
         // Capture only after every Native layer (including transitions and
         // panels) is composed, and never capture or paint the notice twice.
         let overlay = self.side.is_some();
-        if !printed_notice && !(self.side == Some(side_apps::Side::Guide) && self.guide.is_none()) {
+        if let Some(text) = pending.as_deref() {
+            self.home.settings_job_wait(&mut self.draw, text, overlay);
+        } else if !printed_notice && !(self.side == Some(side_apps::Side::Guide) && self.guide.is_none()) {
             self.home.toast_over(&mut self.draw, now, overlay);
         }
     }
 
-    fn draw_scene(&mut self, now: u32) -> bool {
+    fn draw_scene(&mut self, now: u32, allow_idle_notice: bool) -> bool {
         if self.side == Some(side_apps::Side::Dock) {
             self.home.draw_dock(&mut self.draw, now);
             return false;
@@ -2324,7 +2337,7 @@ impl App {
         if !covered && self.curtain.as_ref().is_some_and(|c| c.leaving.is_none()) {
             self.curtain.take().map(|c| c.free(&self.draw));
         }
-        let printed_notice = self.draw_home(now);
+        let printed_notice = self.draw_home(now, allow_idle_notice);
         self.draw_curtain(now);
         printed_notice
     }
@@ -2393,14 +2406,14 @@ impl App {
         }
     }
 
-    fn draw_home(&mut self, now: u32) -> bool {
+    fn draw_home(&mut self, now: u32, allow_idle_notice: bool) -> bool {
         self.lab_tick(now);
         self.home.active_shortcut = self.panel.as_ref().filter(|p| !p.closing() && p.is_controls())
             .map(|_| home::CONTROLS_BUTTON)
             .or_else(|| self.screen.is_some().then_some(home::SETTINGS_BUTTON))
             .or_else(|| self.opening_notifications.then_some(home::NOTIFICATIONS_BUTTON));
         let plain_home = self.panel.is_none() && self.curtain.is_none() && self.lab.is_none();
-        let printed_notice = self.home.draw(&mut self.draw, now, plain_home);
+        let printed_notice = self.home.draw(&mut self.draw, now, plain_home && allow_idle_notice);
         let liquid = self.draw.liquid;
         if let Some(lab) = self.lab.as_mut() {
             lab.draw(&mut self.draw, liquid, now);
@@ -2758,6 +2771,7 @@ fn run() -> i32 {
         home: Home::new(),
         panel: None,
         screen: None,
+        settings_jobs: settings_tv::Shared::default(),
         lab: None,
         saver: None,
         saver_at: None,

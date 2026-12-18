@@ -18,6 +18,9 @@ pub const GRID: &str = "M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.
 pub(crate) use crate::home::{GEAR, INPUTS};
 
 const LUMEN_IDS: [&str; 3] = ["com.samrenfrew.lumen", "com.samrenfrew.lumen.dev", "com.samrenfrew.lumen.native"];
+pub(crate) const WORKING: &str = "Working…";
+const SCRIPTS_UP_TO_DATE: &str = "Up to date";
+const SCRIPTS_INSTALLED: &str = "Installed";
 const NEEDS_SCRIPTS: &str = "Install the TV scripts first, in Settings > System > TV scripts. ";
 const IMMICH_SOURCES: [(&str, &str); 5] = [("immich:recent", "Recent"), ("immich:recent-people", "Recent, with people"), ("immich:memories", "On this day"), ("immich:favorites", "Favourites"), ("immich:all", "All photos")];
 const SIDE_DESCRIPTIONS: [&str; 1] = [
@@ -31,7 +34,7 @@ const OVERLAY_ROWS: [(&str, &str, &str); 4] = [
 ];
 pub const SIDE_OPTIONS: [&str; 1] = ["side-overlay"];
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Group {
     Home,
     LiveTv,
@@ -85,6 +88,10 @@ pub struct Opt {
 }
 
 impl Opt {
+    pub(crate) fn disabled(&self) -> bool {
+        self.id == "tv-scripts" && matches!(self.value.as_str(), SCRIPTS_UP_TO_DATE | SCRIPTS_INSTALLED)
+    }
+
     pub fn flips(&self) -> bool {
         matches!(&self.kind, Kind::List { labels, picks: None, .. } if labels.len() == 2)
     }
@@ -119,6 +126,7 @@ pub struct Facts<'a> {
     pub tv_failed: bool,
     pub busy: &'a str,
     pub side: Option<&'a SideApps>,
+    pub side_failed: bool,
     pub immich: &'a Immich,
     pub cities: &'a [City],
     pub dev: bool,
@@ -331,11 +339,12 @@ pub fn options(config: &Value, facts: &Facts) -> Vec<Opt> {
     side_rows(&mut r, facts);
 
     let scripts = match facts.tv {
-        _ if facts.busy == "tv-scripts" => "Working",
-        None if facts.tv_failed => "Not on a TV",
+        _ if facts.busy == "tv-scripts" => WORKING,
+        None if facts.tv_failed => if cfg!(feature = "webos") { "Could not check" } else { "Not on a TV" },
         None => "Checking",
         Some(tv) => match tv.scripts.as_str() {
-            "ok" => "Up to date",
+            "ok" => SCRIPTS_UP_TO_DATE,
+            "installed" => SCRIPTS_INSTALLED,
             "old" => "Update",
             "missing" => "Install",
             _ => "Not in this build",
@@ -343,8 +352,8 @@ pub fn options(config: &Value, facts: &Facts) -> Vec<Opt> {
     };
     r.action("tv-scripts", Group::System, "TV scripts", "The scripts Lumen runs on the TV as root: the Home button watcher, Home and Power, and Privacy. They ship inside Lumen; this copies this build's into place and restarts them. Needs the Homebrew Channel with root.".into(), scripts.into());
     let input = match facts.tv {
-        _ if facts.busy == TV_INPUT => "Working",
-        None if facts.tv_failed => "Not on a TV",
+        _ if facts.busy == TV_INPUT => WORKING,
+        None if facts.tv_failed => if cfg!(feature = "webos") { "Could not check" } else { "Not on a TV" },
         None => "Checking",
         Some(tv) if !tv.scripts_ready() => "Needs TV scripts",
         Some(tv) => match tv.tv_input { Some(true) => "On", Some(false) => "Off", None => "Not available" },
@@ -352,7 +361,7 @@ pub fn options(config: &Value, facts: &Facts) -> Vec<Opt> {
     r.action(TV_INPUT, Group::System, "Show as TV input", "On adds Lumen to LG's Inputs. Off removes only Lumen from that list. This does not change the power-on setting.".into(), input.into());
     r.action("lg-home", Group::System, "LG Home", "Opens LG's own home screen. The Home button opens Lumen again once you leave it.".into(), "Open".into());
     r.switch("show-all-apps", Group::System, "Show system apps", "Offer the TV's own apps (Live TV, LG Channels, AirPlay, Screen Share, Game Optimizer, TV Settings) in Settings > Apps, so you can add them to the home screen.", "showAllApps", false);
-    r.action("restore-backup", Group::System, "Restore settings from the TV", "Lumen keeps its settings on the TV (/var/lib/homehook/lumen-config.json), shared with the web Lumen. This reads that copy again, replacing the settings here.".into(), "Restore".into());
+    r.action("restore-backup", Group::System, "Restore settings from the TV", "Lumen keeps its settings on the TV (/var/lib/homehook/lumen-config.json), shared with the web Lumen. This reads that copy again, replacing the settings here.".into(), if facts.busy == "restore-backup" { WORKING.into() } else { "Restore".into() });
     r.out
 }
 
@@ -361,9 +370,11 @@ fn tv_rows(r: &mut Rows, facts: &Facts) {
     let ready = tv.is_some_and(TvState::scripts_ready);
     let shown = |id: &str, value: String| -> String {
         if facts.busy == id {
-            "Working".into()
+            WORKING.into()
         } else if tv.is_none() {
-            (if facts.tv_failed { "Not on a TV" } else { "Checking" }).into()
+            (if facts.tv_failed {
+                if cfg!(feature = "webos") { "Could not check" } else { "Not on a TV" }
+            } else { "Checking" }).into()
         } else if !ready {
             "Needs TV scripts".into()
         } else {
@@ -411,10 +422,11 @@ fn side_rows(r: &mut Rows, facts: &Facts) {
     for (at, id) in crate::root::SIDE_APPS.iter().enumerate() {
         let option = SIDE_OPTIONS[at];
         let value = match side.map(|s| s.installed(id)) {
-            _ if facts.busy == option => "Working".to_string(),
+            _ if facts.busy == option => WORKING.to_string(),
+            _ if facts.side_failed => "Could not check".into(),
             None => "Checking".into(),
             Some(Some(version)) => format!("On, {version}"),
-            Some(None) => "Off".into(),
+            Some(None) => "Needs installation".into(),
         };
         r.action(option, Group::SideApps, side_title(id), SIDE_DESCRIPTIONS[at].into(), value);
     }
@@ -422,7 +434,7 @@ fn side_rows(r: &mut Rows, facts: &Facts) {
         for (option, title, description) in OVERLAY_ROWS {
             let feature = &option["overlay-".len()..];
             let value = match facts.tv {
-                _ if facts.busy == option => "Working".to_string(),
+                _ if facts.busy == option => WORKING.to_string(),
                 None => "Checking".into(),
                 Some(tv) if !tv.scripts_ready() => "Needs TV scripts".into(),
                 Some(tv) => on_off(!tv.overlay_off.iter().any(|f| f == feature)),
@@ -434,7 +446,9 @@ fn side_rows(r: &mut Rows, facts: &Facts) {
     if let Some(side) = side.filter(|s| crate::root::SIDE_APPS.iter().any(|id| s.installed(id).is_some())) {
         let n = side.behind().len();
         let value = if facts.busy == "side-update" {
-            "Working".to_string()
+            WORKING.to_string()
+        } else if facts.side_failed {
+            "Could not check".into()
         } else if side.latest.is_none() {
             (if side.offline { "Could not check" } else { "Checking" }).into()
         } else if n > 0 {
@@ -571,8 +585,20 @@ pub fn moved(ids: &[String], from: usize, to: usize) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pending_rows_use_the_same_immediate_status_word() {
+        let immich = Immich::default();
+        let tv = TvState { scripts: "ok".into(), ..Default::default() };
+        for id in ["tv-scripts", TV_INPUT, TV_POWER_ON, "privacy-liveplus", "restore-backup"] {
+            let all = options(&json!({}), &Facts { tv: Some(&tv), busy: id, ..facts(&immich, &[]) });
+            assert_eq!(find(&all, id).value, WORKING, "{id}");
+            assert_eq!(find(&all, "lg-home").value, "Open");
+        }
+    }
+
+
     fn facts<'a>(immich: &'a Immich, cities: &'a [City]) -> Facts<'a> {
-        Facts { tv: None, tv_failed: true, busy: "", side: None, immich, cities, dev: false }
+        Facts { tv: None, tv_failed: true, busy: "", side: None, side_failed: false, immich, cities, dev: false }
     }
 
     fn find<'a>(all: &'a [Opt], id: &str) -> &'a Opt {
@@ -669,6 +695,17 @@ mod tests {
             assert!(!setting.opens_a_page());
             assert_eq!(setting.value, label);
         }
+    }
+
+    #[test]
+    fn installed_scripts_without_version_check_are_not_labelled_up_to_date() {
+        let immich = Immich::default();
+        let tv = TvState { scripts: "installed".into(), tv_input: Some(false), ..Default::default() };
+        let all = options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) });
+        let scripts = find(&all, "tv-scripts");
+        assert_eq!(scripts.value, "Installed");
+        assert!(scripts.disabled());
+        assert_eq!(find(&all, TV_INPUT).value, "Off");
     }
 
     #[test]

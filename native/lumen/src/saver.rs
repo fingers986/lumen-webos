@@ -1,5 +1,5 @@
 use crate::liquid::{FocusSet, PressShape};
-use crate::anim::ButtonPress;
+use crate::anim::{Anim, ButtonPress, EASE, INK_FADE_MS};
 use crate::compose::{self, Placed};
 use crate::draw::{Decoded, Draw, Style};
 use crate::ffi::*;
@@ -64,11 +64,18 @@ pub const TIME_TNUM: Style = Style { feature: "tnum", ..TIME };
 pub const PERIOD: Style = Style { px: 32, weight: "400", spacing_em: -0.012, feature: "", ink: INK, shadows: &TIME_SHADOW };
 const LINE: Style = Style { px: 32, weight: "500", spacing_em: -0.012, feature: "", ink: INK, shadows: &STATUS_SHADOW };
 const CAST_TEMP: Style = Style { px: 26, weight: "600", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
-const CAST_TIME: Style = Style { px: 18, weight: "400", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
+const CAST_SMALL_TEXT: Style = Style { px: 18, weight: "400", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
+const HOUR_SHADOW: [Shadow; 2] = [
+    Shadow { drop: 1, blur: 16, strength: 0.5 * 0.6 },
+    Shadow { drop: 0, blur: 2, strength: 0.22 * 0.6 },
+];
+// Bake the old 60%-white cue into a solid gray instead of mixing with the photo.
+pub(crate) const FORECAST_HOUR: Style = Style { ink: [0.6; 3], shadows: &HOUR_SHADOW, ..CAST_SMALL_TEXT };
+
 const CAST_BIG: Style = Style { px: 56, weight: "600", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
 const CAST_NOTE: Style = Style { px: 22, weight: "500", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
 const RAIN_NOTE: Style = Style { ink: RAIN_TEXT, ..CAST_NOTE };
-const RAIN_PERCENT: Style = Style { ink: RAIN_TEXT, ..CAST_TIME };
+const RAIN_PERCENT: Style = Style { ink: RAIN_TEXT, ..CAST_SMALL_TEXT };
 const RAIN_TEXT: [f32; 3] = [0.659, 0.847, 1.0];
 const LARGE_COL: f32 = 76.0;
 pub const LARGE_HOURS: usize = 7;
@@ -76,6 +83,14 @@ const LARGE_HOURS_H: f32 = 18.0 * 1.2 + 2.0 + 3.0 + 32.0 + 3.0 + 26.0 * 1.2 + 8.
 const DATE_LINE: f32 = 32.0 * 1.2;
 const CLOCK_BELOW: f32 = BOTTOM - CLOCK_BASELINE;
 const CLOCK_H: f32 = 130.0;
+
+fn rain_ink(strength: f32) -> [f32; 3] {
+    RAIN_BLUE.map(|channel| channel * strength)
+}
+
+pub(crate) fn small_rain_ink(chance: i32) -> [f32; 3] {
+    rain_ink(if chance >= RAIN_LIKELY { 1.0 } else { 0.6 })
+}
 
 fn line_of(px: i32) -> f32 {
     px as f32 * 1.2
@@ -137,6 +152,7 @@ pub struct Saver {
     pointer: Option<PhotoPointer>,
     arrow_press: ButtonPress<Key>,
     arrow_lift: FocusSet<Key>,
+    arrow_opacity: [Anim; 2],
     swap_at: u32,
     leaving_at: Option<u32>,
     ask_at: Option<u32>,
@@ -259,6 +275,7 @@ impl Saver {
             pointer: None,
             arrow_press: ButtonPress::default(),
             arrow_lift: FocusSet::default(),
+            arrow_opacity: [Anim::still(0.0); 2],
             swap_at: 0,
             leaving_at: None,
             ask_at: fetching.then_some(now),
@@ -526,7 +543,7 @@ impl Saver {
     pub fn moving(&self, now: u32) -> bool {
         let fading_in = self.shown_at.is_some_and(|at| now.wrapping_sub(at) < self.fade_ms(FADE_IN_MS) + 50);
         let crossfading = !self.gone_back() && self.incoming.tex != 0 && now >= self.swap_at;
-        fading_in || crossfading || self.stepped_from.is_some() || self.leaving_at.is_some() || self.arrow_press.active(now) || self.arrow_lift.busy(now)
+        fading_in || crossfading || self.stepped_from.is_some() || self.leaving_at.is_some() || self.arrow_press.active(now) || self.arrow_lift.busy(now) || self.arrow_opacity.iter().any(|a| a.busy(now))
     }
 
     #[cfg(feature = "dev")]
@@ -578,15 +595,17 @@ impl Saver {
         let pointer = self.active_pointer(now);
         let hovered = pointer.and_then(|p| self.arrow_at(p.x, p.y, now));
         self.arrow_lift.select(hovered, &d.look, self.setup.reduce_motion, now);
-        for (key, cx, path) in PHOTO_ARROWS {
+        for (i, (key, cx, path)) in PHOTO_ARROWS.into_iter().enumerate() {
             let press = self.arrow_press.sample_for(key, now);
             let normally_visible = pointer.is_some() && self.arrow_available(key, now);
-            if !normally_visible && press == 0.0 {
-                continue;
-            }
-            // Keep the pressed arrow for this pulse even when stepping the
-            // photo swapped the available direction. Hit regions are unchanged.
-            let alpha = alpha * if normally_visible { 1.0 } else { press };
+            let goal = f32::from(normally_visible);
+            if self.setup.reduce_motion { self.arrow_opacity[i].set(goal); }
+            else { self.arrow_opacity[i].go(goal, INK_FADE_MS, &EASE, now); }
+            // Keep the pressed arrow while its photo-navigation pulse finishes.
+            // Only paint opacity changes; the current photo/pointer owns hits.
+            let shown = self.arrow_opacity[i].at(now).max(press);
+            if shown <= 0.0 { continue; }
+            let alpha = alpha * shown;
             let focus = self.arrow_lift.at(key, now);
             let strength = 0.42 + 0.23 * focus.clamp(0.0, 1.0);
             let size = 2.0 * ARROW_RADIUS;
@@ -672,14 +691,13 @@ impl Saver {
                 if let Some(t) = d.text(&format!("{}°", hour.temp), &CAST_TEMP) {
                     t.draw(d, centre - t.advance / 2.0, top + 57.4, alpha);
                 }
-                if let Some(t) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &CAST_TIME) {
-                    t.draw(d, centre - t.advance / 2.0, top + 85.8, alpha * 0.6);
+                if let Some(t) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &FORECAST_HOUR) {
+                    t.draw(d, centre - t.advance / 2.0, top + 85.8, alpha);
                 }
                 let pill_y = ROW_BOTTOM - 5.0;
                 Self::pill(d, centre - 22.0, pill_y, 44.0, [1.0, 1.0, 1.0], 0.24 * alpha);
                 if hour.rain > 0 {
-                    let strength = if hour.rain >= RAIN_LIKELY { 1.0 } else { 0.6 };
-                    Self::pill(d, centre - 22.0, pill_y, (44.0 * hour.rain.min(100) as f32 / 100.0).max(5.0), RAIN_BLUE, strength * alpha);
+                    Self::pill(d, centre - 22.0, pill_y, (44.0 * hour.rain.min(100) as f32 / 100.0).max(5.0), small_rain_ink(hour.rain), alpha);
                 }
             }
         });
@@ -758,8 +776,8 @@ impl Large {
         let bars_bottom = hours_top + LARGE_HOURS_H - 2.0;
         for (i, hour) in hours.iter().enumerate() {
             let x = cols + i as f32 * LARGE_COL;
-            if let Some(t) = d.text(&hour_text(&hour.t, twenty_four_hour), &CAST_TIME) {
-                t.draw(d, x + (LARGE_COL - t.advance) / 2.0, hours_top + baseline_in(18, line_of(18)), 0.6 * alpha);
+            if let Some(t) = d.text(&hour_text(&hour.t, twenty_four_hour), &FORECAST_HOUR) {
+                t.draw(d, x + (LARGE_COL - t.advance) / 2.0, hours_top + baseline_in(18, line_of(18)), alpha);
             }
             let icon_top = hours_top + line_of(18) + 5.0;
             let icon = d.glyph(weather::icon(hour.kind, hour.day), 32, 1.8);
@@ -770,7 +788,7 @@ impl Large {
             }
             let bar_h = ((hour.rain.max(0) as f32) * 0.26).round().max(3.0);
             let wet = hour.rain >= RAIN_LIKELY;
-            Saver::rect(d, (x + 4.0, bars_bottom - bar_h, LARGE_COL - 8.0, bar_h), 3.0, RAIN_BLUE, if wet { 0.9 } else { 0.5 } * alpha);
+            Saver::rect(d, (x + 4.0, bars_bottom - bar_h, LARGE_COL - 8.0, bar_h), 3.0, rain_ink(if wet { 0.9 } else { 0.5 }), alpha);
             if hour.rain >= 20 {
                 if let Some(t) = d.text(&format!("{}%", hour.rain), &RAIN_PERCENT) {
                     let span_bottom = bars_bottom - bar_h - 3.0;

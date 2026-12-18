@@ -1,5 +1,5 @@
 use crate::liquid::{focus_row, FocusSet, PressShape};
-use crate::anim::{Anim, ButtonPress, Spring, EASE_OUT, EASE_SCROLL};
+use crate::anim::{Anim, ButtonPress, InkFades, INK_FADE_MS, Spring, EASE_OUT, EASE_SCROLL};
 use crate::card::{Card, GRID_CARD, GUIDE_CARD};
 use crate::clock::clock_text;
 use crate::draw::{scroll_sides, Draw, Plate, Style};
@@ -118,6 +118,23 @@ enum PressTarget {
     Programme(u64, u64, u64),
 }
 
+#[derive(Clone, PartialEq)]
+enum GuideDetails {
+    Loading,
+    Missing(ScheduleState),
+    Programme(livetv::Programme),
+}
+
+#[derive(Clone, PartialEq)]
+struct RowReading {
+    waiting: bool,
+    now: Option<livetv::Programme>,
+    next: Option<livetv::Programme>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GridReading { Loading, Empty, Scheduled }
+
 pub struct Guide {
     over_live_tv: bool,
     view: View,
@@ -129,6 +146,12 @@ pub struct Guide {
     rail: Anim,
     rail_exit: Anim,
     typed: String,
+    typed_ink: InkFades<(), ()>,
+    typed_display: String,
+    full_detail_ink: InkFades<(), GuideDetails>,
+    row_detail_ink: InkFades<(u64, bool), RowReading>,
+    schedule_ink: InkFades<u64, GridReading>,
+    time_left_ink: InkFades<u64, ()>,
     typed_until: u32,
     scroll: Anim,
     lift: Spring,
@@ -217,6 +240,12 @@ impl Guide {
             rail: Anim::still(0.0),
             rail_exit: Anim::still(0.0),
             typed: String::new(),
+            typed_ink: InkFades::default(),
+            typed_display: String::new(),
+            full_detail_ink: InkFades::default(),
+            row_detail_ink: InkFades::default(),
+            schedule_ink: InkFades::default(),
+            time_left_ink: InkFades::default(),
             typed_until: 0,
             scroll: Anim::still(0.0),
             lift: Spring::still(1.0),
@@ -713,6 +742,8 @@ impl Guide {
 
     pub fn moving(&self, now: u32) -> bool {
         self.scroll.busy(now) || self.lift.busy(now) || self.dropping.busy(now) || self.rail.busy(now) || self.rail_exit.busy(now) || self.button_press.active(now) || self.programme_lift.busy(now) || self.rail_lift.busy(now) || self.preview_loading
+            || self.typed_ink.busy(now) || self.full_detail_ink.busy(now) || self.row_detail_ink.busy(now)
+            || self.schedule_ink.busy(now) || self.time_left_ink.busy(now)
     }
 
     #[cfg(feature = "dev")]
@@ -808,7 +839,7 @@ impl Guide {
         if show_rail || self.rail_exit.at(now) > 0.0 {
             self.draw_rail(d, now, show_rail);
         }
-        self.draw_typed(d, live);
+        self.draw_typed(d, live, now);
     }
 
     fn tint(d: &mut Draw, name: &str, solid: usize, fade: f32, strength: f32) -> crate::gfx::Tex {
@@ -887,19 +918,25 @@ impl Guide {
         let list = live.listings.get(&c.signal).map(Vec::as_slice);
         let nn = livetv::now_next_at(list, t);
         let waiting = nn.now.is_none() && nn.next.is_none() && live.pending.contains(&c.signal);
-        let off_alpha = if nn.now.is_some() || (over && self.view == View::Next && nn.next.is_some()) { 1.0 } else if focused { 0.8 } else { 0.55 };
+        let reading = RowReading { waiting, now: nn.now.cloned(), next: nn.next.cloned() };
+        let ms = if self.reduce_motion { 0.0 } else { INK_FADE_MS };
+        let (drawn, detail_alpha) = self.row_detail_ink.get((channel_key(&c.id), over && self.view == View::Next), Some(&reading), ms, now);
+        let Some(drawn) = drawn.filter(|_| detail_alpha > 0.0) else { return hit };
+        let nn = livetv::NowNext { now: drawn.now.as_ref(), next: drawn.next.as_ref() };
+        let waiting = drawn.waiting;
+        let off_alpha = detail_alpha * if nn.now.is_some() || (over && self.view == View::Next && nn.next.is_some()) { 1.0 } else if focused { 0.8 } else { 0.55 };
         let block_x = card_x + 132.0 + if over { 28.0 } else { 82.0 };
         let block_w = if over { w - 28.0 - (block_x - x) } else { 750.0 };
         let title_style = style(32, "600", -0.015, ink);
         let meta = style(22, "500", 0.0, ink);
         if waiting {
             let ph = if focused { PH_FOCUS } else { PH };
-            d.plate(&ph, at_x(block_x), at_y(y + 29.0), block_w * 0.7 * s, 28.0 * s, 1.0);
-            d.plate(&ph, at_x(block_x), at_y(y + 75.0), 150.0 * s, 18.0 * s, 1.0);
-            d.plate(&ph, at_x(block_x + 166.0), at_y(y + 81.5), 220.0 * s, 5.0 * s, 1.0);
+            d.plate(&ph, at_x(block_x), at_y(y + 29.0), block_w * 0.7 * s, 28.0 * s, detail_alpha);
+            d.plate(&ph, at_x(block_x), at_y(y + 75.0), 150.0 * s, 18.0 * s, detail_alpha);
+            d.plate(&ph, at_x(block_x + 166.0), at_y(y + 81.5), 220.0 * s, 5.0 * s, detail_alpha);
             if !over {
-                d.plate(&ph, at_x(x + 1160.0), at_y(y + 31.5), 474.0 * 0.6 * s, 22.0 * s, 1.0);
-                d.plate(&ph, at_x(x + 1160.0), at_y(y + 70.5), 70.0 * s, 18.0 * s, 1.0);
+                d.plate(&ph, at_x(x + 1160.0), at_y(y + 31.5), 474.0 * 0.6 * s, 22.0 * s, detail_alpha);
+                d.plate(&ph, at_x(x + 1160.0), at_y(y + 70.5), 70.0 * s, 18.0 * s, detail_alpha);
             }
             return hit;
         }
@@ -933,9 +970,10 @@ impl Guide {
                 d.plate(&bg, at_x(mx), at_y(meta_y - 10.2), meter_w * s, 5.0 * s, meta_alpha);
                 d.plate(&fill, at_x(mx), at_y(meta_y - 10.2), (meter_w * livetv::progress(on, t)).max(5.0) * s, 5.0 * s, meta_alpha);
                 mx += meter_w + 16.0;
-                if i == self.at {
+                let time_alpha = self.time_left_ink.opacity(channel_key(&c.id), i == self.at, ms, now);
+                if time_alpha > 0.0 {
                     if let Some(text) = d.text(&livetv::time_left(on, t), &meta) {
-                        text.draw_scaled(d, at_x(mx), at_y(meta_y), s, meta_alpha);
+                        text.draw_scaled(d, at_x(mx), at_y(meta_y), s, meta_alpha * time_alpha);
                     }
                 }
             }
@@ -977,37 +1015,44 @@ impl Guide {
                 text.draw(d, EDGE, 175.0, 0.8);
             }
         }
-        match focused {
-            None if loading => {
-                d.plate(&Plate { h: 50.0, radius: 12.0, ..PH }, EDGE, 201.0, 520.0, 50.0, 1.0);
-                d.plate(&PH, EDGE, 269.0, 300.0, 22.0, 1.0);
+        let current = match focused {
+            Some(programme) => GuideDetails::Programme(programme.clone()),
+            None if loading => GuideDetails::Loading,
+            None => GuideDetails::Missing(live.state),
+        };
+        let ms = if self.reduce_motion { 0.0 } else { INK_FADE_MS };
+        let (reading, opacity) = self.full_detail_ink.get((), Some(&current), ms, now);
+        match reading.cloned().filter(|_| opacity > 0.0) {
+            Some(GuideDetails::Loading) => {
+                d.plate(&Plate { h: 50.0, radius: 12.0, ..PH }, EDGE, 201.0, 520.0, 50.0, opacity);
+                d.plate(&PH, EDGE, 269.0, 300.0, 22.0, opacity);
             }
-            None => {
-                let says = if live.state == ScheduleState::NowNextOnly { "Only now and next in the guide data" } else { "No guide data" };
+            Some(GuideDetails::Missing(state)) => {
+                let says = if state == ScheduleState::NowNextOnly { "Only now and next in the guide data" } else { "No guide data" };
                 if let Some(text) = d.text_fit(says, &style(56, "700", -0.02, WHITE), 1300.0) {
-                    text.draw(d, EDGE, 237.0, 1.0);
+                    text.draw(d, EDGE, 237.0, opacity);
                 }
             }
-            Some(p) => {
+            Some(GuideDetails::Programme(p)) => {
                 if let Some(text) = d.text_fit(&p.title, &style(56, "700", -0.02, WHITE), 1300.0) {
-                    text.draw(d, EDGE, 237.0, 1.0);
+                    text.draw(d, EDGE, 237.0, opacity);
                 }
                 let meta = white(26, "500");
                 let mut mx = EDGE;
                 if let Some(span) = d.text(&format!("{} – {}", clock(p.start), clock(p.end)), &meta) {
-                    span.draw(d, mx, 287.0, 0.9);
+                    span.draw(d, mx, 287.0, 0.9 * opacity);
                     mx += span.advance;
                 }
                 if p.start <= t {
-                    d.plate(&METER, mx + 16.0, 276.5, 200.0, 5.0, 0.9);
-                    d.plate(&METER_FILL, mx + 16.0, 276.5, (200.0 * livetv::progress(p, t)).max(5.0), 5.0, 0.9);
+                    d.plate(&METER, mx + 16.0, 276.5, 200.0, 5.0, 0.9 * opacity);
+                    d.plate(&METER_FILL, mx + 16.0, 276.5, (200.0 * livetv::progress(&p, t)).max(5.0), 5.0, 0.9 * opacity);
                     mx += 232.0;
-                    if let Some(text) = d.text(&livetv::time_left(p, t), &meta) {
-                        text.draw(d, mx, 287.0, 0.9);
+                    if let Some(text) = d.text(&livetv::time_left(&p, t), &meta) {
+                        text.draw(d, mx, 287.0, 0.9 * opacity);
                         mx += text.advance;
                     }
-                } else if let Some(text) = d.text(&starts_in(p, t), &meta) {
-                    text.draw(d, mx + 16.0, 287.0, 0.9);
+                } else if let Some(text) = d.text(&starts_in(&p, t), &meta) {
+                    text.draw(d, mx + 16.0, 287.0, 0.9 * opacity);
                     mx += 16.0 + text.advance;
                 }
                 for (on, flag) in [(p.subs, "S"), (p.ad, "AD")] {
@@ -1016,8 +1061,8 @@ impl Guide {
                     }
                     if let Some(text) = d.text(flag, &white(18, "600")) {
                         let fw = text.advance + 22.0;
-                        d.plate(&FLAG, mx + 14.0, 287.0 - 20.0, fw, 26.0, 0.85);
-                        text.draw(d, mx + 14.0 + 11.0, 287.0 - 1.0, 0.85);
+                        d.plate(&FLAG, mx + 14.0, 287.0 - 20.0, fw, 26.0, 0.85 * opacity);
+                        text.draw(d, mx + 14.0 + 11.0, 287.0 - 1.0, 0.85 * opacity);
                         mx += 14.0 + fw;
                     }
                 }
@@ -1026,11 +1071,12 @@ impl Guide {
                     let (one, two) = self.wrap(d, &p.desc, desc_w);
                     for (k, line) in [one, two].iter().enumerate() {
                         if let Some(text) = d.text_fit(line, &white(26, "500"), desc_w) {
-                            text.draw(d, EDGE, 334.0 + k as f32 * 35.1, 0.8);
+                            text.draw(d, EDGE, 334.0 + k as f32 * 35.1, 0.8 * opacity);
                         }
                     }
                 }
             }
+            None => {}
         }
         for k in 0..4u64 {
             if let Some(text) = d.text(&clock(win + k * HALF_HOUR), &white(22, "500")) {
@@ -1071,23 +1117,37 @@ impl Guide {
             let list = list_of(c);
             let shown = in_window(list, win, win_end);
             let row_focus = is_at && !self.on_rail;
-            if shown.is_empty() {
-                let cells: &[(f32, f32)] = if loading { &[(0.0, 0.3), (0.3, 0.72), (0.72, 1.0)] } else { &[(0.0, 1.0)] };
+            let target = if !shown.is_empty() { GridReading::Scheduled }
+                else if loading { GridReading::Loading } else { GridReading::Empty };
+            let (painted, ink) = self.schedule_ink.get(channel_key(&c.id), Some(&target), ms, now);
+            let painted = painted.copied();
+            let placeholders = painted.filter(|state| *state != GridReading::Scheduled && ink > 0.0);
+            if placeholders.is_some() || shown.is_empty() {
+                if shown.is_empty() {
+                    let hit_cells: &[(f32, f32)] = if loading { &[(0.0, 0.3), (0.3, 0.72), (0.72, 1.0)] } else { &[(0.0, 1.0)] };
+                    for &(a,b) in hit_cells {
+                        let x = FG_LINE + (a * GRID_W).round();
+                        let width = ((b - a) * GRID_W).round() - 8.0;
+                        self.pointer_hits.add(PointerTarget::SchedulePlaceholder(i), [x, y, width, FG_ROW_H], clip_y);
+                    }
+                }
+                let visual_loading = placeholders.unwrap_or(target) == GridReading::Loading;
+                let cells: &[(f32, f32)] = if visual_loading { &[(0.0, 0.3), (0.3, 0.72), (0.72, 1.0)] } else { &[(0.0, 1.0)] };
                 for (k, (a, b)) in cells.iter().enumerate() {
                     let left = FG_LINE + (a * GRID_W).round();
                     let width = ((b - a) * GRID_W).round() - 8.0;
                     let lit = row_focus && k == 0;
-                    d.plate(if lit { &CELL_FOCUS } else { &CELL }, left, y, width, FG_ROW_H, if loading || lit { 1.0 } else { 0.6 });
-                    self.pointer_hits.add(PointerTarget::SchedulePlaceholder(i), [left, y, width, FG_ROW_H], clip_y);
-                    if loading {
+                    if placeholders.is_none() { continue; }
+                    d.plate(if lit { &CELL_FOCUS } else { &CELL }, left, y, width, FG_ROW_H, ink * if visual_loading || lit { 1.0 } else { 0.6 });
+                    if visual_loading {
                         let ph = if lit { PH_FOCUS } else { PH };
-                        d.plate(&ph, left + 18.0, y + 15.0, (width - 36.0) * 0.7, 22.0, 1.0);
-                        d.plate(&ph, left + 18.0, y + 43.0, 60.0, 14.0, 1.0);
+                        d.plate(&ph, left + 18.0, y + 15.0, (width - 36.0) * 0.7, 22.0, ink);
+                        d.plate(&ph, left + 18.0, y + 43.0, 60.0, 14.0, ink);
                     } else if let Some(text) = d.text("No guide data", &style(26, "600", -0.01, if lit { FOCUS_INK } else { WHITE })) {
-                        text.draw(d, left + 18.0, y + 44.0, if lit { 1.0 } else { 0.6 });
+                        text.draw(d, left + 18.0, y + 44.0, ink * if lit { 1.0 } else { 0.6 });
                     }
                 }
-                continue;
+                if shown.is_empty() { continue; }
             }
             for p in shown {
                 let left = x_of(p.start);
@@ -1096,7 +1156,8 @@ impl Guide {
                     continue;
                 }
                 let lit = row_focus && focused.is_some_and(|f| std::ptr::eq(f, p));
-                let alpha = if lit { 1.0 } else if p.end <= t { 0.55 } else { 1.0 };
+                let alpha = if painted == Some(GridReading::Scheduled) { ink } else { 0.0 }
+                    * if lit { 1.0 } else if p.end <= t { 0.55 } else { 1.0 };
                 let target = PressTarget::Programme(channel_key(&c.id), p.start, p.end);
                 let depth = self.button_press.sample_for(target, now) * d.look.row_press_depth;
                 let shape = PressShape::for_button(width, FG_ROW_H);
@@ -1108,7 +1169,7 @@ impl Guide {
                 d.plate(if lit { &CELL_FOCUS } else { &CELL }, dx, dy, width * sx, FG_ROW_H * sy, alpha);
                 let target = if p.end <= t { PointerTarget::Block } else { PointerTarget::Programme { row: i, start: p.start, end: p.end } };
                 self.pointer_hits.add(target, [FG_LINE + left, y, width, FG_ROW_H], clip_y);
-                if width > 60.0 {
+                if width > 60.0 && alpha > 0.0 {
                     let scale = PressShape::focus_ink_scale(fx, fy);
                     let ix = FG_LINE + centered_press(left, width, fx);
                     let iy = centered_press(y, FG_ROW_H, fy);
@@ -1215,16 +1276,27 @@ impl Guide {
         }
     }
 
-    fn draw_typed(&mut self, d: &mut Draw, live: &Live) {
-        if self.typed.is_empty() {
+    fn draw_typed(&mut self, d: &mut Draw, live: &Live, now: u32) {
+        let ms = if self.reduce_motion { 0.0 } else { INK_FADE_MS };
+        let visible = !self.typed.is_empty();
+        if visible && self.typed_display.is_empty() {
+            self.typed_ink.opacity((), false, 0.0, now);
+        }
+        if visible && self.typed != self.typed_display {
+            // Digits follow remote input immediately. The field itself fades.
+            self.typed_display.clone_from(&self.typed);
+        }
+        let alpha = self.typed_ink.opacity((), visible, ms, now);
+        if alpha <= 0.0 {
+            if !visible { self.typed_display.clear(); }
             return;
         }
-        let hit = live.channels.iter().any(|c| c.number == self.typed);
-        let Some(text) = d.text(&self.typed, &style(56, "600", 0.04, WHITE)) else { return };
+        let hit = live.channels.iter().any(|c| c.number == self.typed_display);
+        let Some(text) = d.text(&self.typed_display, &style(56, "600", 0.04, WHITE)) else { return };
         let w = (text.advance + 68.0).max(150.0);
         let (x, y) = (DESIGN_W / 2.0 - w / 2.0, 50.0);
-        d.plate(&TYPED, x, y, w, 84.0, 1.0);
-        text.draw(d, DESIGN_W / 2.0 - text.advance / 2.0, y + 42.0 + 20.0, if hit { 1.0 } else { 0.55 });
+        d.plate(&TYPED, x, y, w, 84.0, alpha);
+        text.draw(d, DESIGN_W / 2.0 - text.advance / 2.0, y + 42.0 + 20.0, alpha * if hit { 1.0 } else { 0.55 });
     }
 }
 
