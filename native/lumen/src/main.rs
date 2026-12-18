@@ -1900,8 +1900,14 @@ impl App {
                 self.pointer_moved(x, y);
                 self.dock_key(Key::Ok);
             }
-            PointerClick::Settings(_) => {
+            PointerClick::Settings(target) => {
                 self.pointer_moved(x, y);
+                if let settings_screen::PointerTarget::Row(row) = target {
+                    if !self.screen.as_mut().is_some_and(|screen| screen.pointer_row_is_current(row)) {
+                        self.release_confirmation_feedback(now);
+                        return;
+                    }
+                }
                 self.screen_key(Key::Ok, KeySource::Animated);
             }
             PointerClick::Panel(_) => {
@@ -2290,21 +2296,19 @@ impl App {
     fn draw_frame(&mut self, now: u32) {
         self.draw.veil_fade = self.home.cover_wallpaper_fade_at(now);
         self.draw.settings_ambient = self.home.settings_ambient_at(now);
-        let pending = settings_tv::pending_notice(&self.settings_jobs);
+        let settings_notice = self.home.settings_notice_showing();
         if self.saver.is_some() {
             self.draw_saver(now);
-            if let Some(text) = pending.as_deref() {
-                self.home.settings_job_wait(&mut self.draw, text, self.side.is_some());
+            if settings_notice {
+                self.home.toast_over(&mut self.draw, now, self.side.is_some());
             }
             return;
         }
-        let printed_notice = self.draw_scene(now, pending.is_none());
+        let printed_notice = self.draw_scene(now, !settings_notice);
         // Capture only after every Native layer (including transitions and
         // panels) is composed, and never capture or paint the notice twice.
         let overlay = self.side.is_some();
-        if let Some(text) = pending.as_deref() {
-            self.home.settings_job_wait(&mut self.draw, text, overlay);
-        } else if !printed_notice && !(self.side == Some(side_apps::Side::Guide) && self.guide.is_none()) {
+        if settings_notice || (!printed_notice && !(self.side == Some(side_apps::Side::Guide) && self.guide.is_none())) {
             self.home.toast_over(&mut self.draw, now, overlay);
         }
     }
@@ -2412,8 +2416,11 @@ impl App {
             .map(|_| home::CONTROLS_BUTTON)
             .or_else(|| self.screen.is_some().then_some(home::SETTINGS_BUTTON))
             .or_else(|| self.opening_notifications.then_some(home::NOTIFICATIONS_BUTTON));
+        let controls_alpha = self.panel.as_ref().filter(|p| p.is_controls()).map_or(0.0, |panel| {
+            if self.settings.reduce_motion { f32::from(!panel.closing()) } else { panel.opened(now) }
+        });
         let plain_home = self.panel.is_none() && self.curtain.is_none() && self.lab.is_none();
-        let printed_notice = self.home.draw(&mut self.draw, now, plain_home && allow_idle_notice);
+        let printed_notice = self.home.draw(&mut self.draw, now, plain_home && allow_idle_notice, controls_alpha);
         let liquid = self.draw.liquid;
         if let Some(lab) = self.lab.as_mut() {
             lab.draw(&mut self.draw, liquid, now);
@@ -2442,6 +2449,7 @@ impl App {
     }
 
     fn moving(&self, now: u32) -> bool {
+        if self.home.settings_notice_moving() { return true; }
         if let Some(moving) = self.saver_moving(now) {
             return moving;
         }

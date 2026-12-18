@@ -113,7 +113,9 @@ pub struct Message {
     pub error: bool,
     start: u32,
     leave_at: u32,
-    already_visible: bool,
+    waiting: bool,
+    settle_ms: Option<u32>,
+    settled: bool,
     out: Option<(u32, Vec<Frame>)>,
     next: Option<(String, bool)>,
 }
@@ -124,14 +126,21 @@ fn since(now: u32, start: u32) -> f32 {
 
 impl Message {
     pub fn new(text: &str, error: bool, look: &Look, now: u32) -> Message {
-        Message { text: text.to_string(), error, start: now, leave_at: now.wrapping_add((look.msg_fall_ms + look.msg_hold_ms) as u32), out: None, next: None, already_visible: false }
+        Message { text: text.to_string(), error, start: now, leave_at: now.wrapping_add((look.msg_fall_ms + look.msg_hold_ms) as u32), out: None, next: None, waiting: false, settle_ms: None, settled: false }
     }
 
-    pub(crate) fn already_visible(text: &str, error: bool, look: &Look, now: u32) -> Self {
-        let mut message = Self::new(text, error, look, now);
-        message.already_visible = true;
-        message.leave_at = now.wrapping_add(look.msg_hold_ms as u32);
+    pub(crate) fn waiting(text: &str, look: &Look, now: u32) -> Self {
+        let mut message = Self::new(text, false, look, now);
+        message.waiting = true;
         message
+    }
+
+    pub(crate) fn finish_wait(&mut self, text: &str, error: bool) {
+        self.next = Some((text.into(), error));
+    }
+
+    pub(crate) fn moving(&self) -> bool {
+        !self.waiting || !self.settled || self.next.is_some()
     }
 
     pub fn replace(&mut self, text: &str, error: bool, now: u32) {
@@ -142,12 +151,27 @@ impl Message {
     }
 
     pub fn frame(&mut self, half_w: f32, look: &Look, reduce_motion: bool, now: u32) -> Option<(Frame, f32)> {
+        if self.waiting {
+            let settle_ms = if reduce_motion { FADE_MS as u32 } else {
+                *self.settle_ms.get_or_insert_with(|| (leaving(half_w, look).len() as f32 * STEP_MS) as u32)
+            };
+            self.settled = since(now, self.start) >= settle_ms as f32;
+            if self.settled && self.next.is_some() {
+                self.waiting = false;
+                self.leave_at = now;
+            } else if self.settled {
+                return Some((Frame::steady(half_w), 1.0));
+            } else if reduce_motion {
+                return Some(Self::faded(half_w, since(now, self.start) / FADE_MS));
+            } else {
+                return Some((arriving(since(now, self.start), half_w, look), 1.0));
+            }
+        }
         if reduce_motion {
             return self.plain(half_w, look, now);
         }
         if since(now, self.leave_at) < 0.0 {
-            let frame = if self.already_visible { Frame::steady(half_w) }
-                else { arriving(since(now, self.start), half_w, look) };
+            let frame = arriving(since(now, self.start), half_w, look);
             return Some((frame, 1.0));
         }
         if self.out.is_none() {
@@ -166,8 +190,13 @@ impl Message {
         if gone >= FADE_MS {
             return self.after(half_w, look, true, now);
         }
-        let alpha = if gone > 0.0 { 1.0 - gone / FADE_MS } else if self.already_visible { 1.0 } else { (since(now, self.start) / FADE_MS).clamp(0.0, 1.0) };
-        Some((Frame { shown: true, hw: half_w, hh: HALF_H, swell: 0.0, bead: None, ink: alpha }, alpha))
+        let alpha = if gone > 0.0 { 1.0 - gone / FADE_MS } else { since(now, self.start) / FADE_MS };
+        Some(Self::faded(half_w, alpha))
+    }
+
+    fn faded(half_w: f32, alpha: f32) -> (Frame, f32) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        (Frame { ink: alpha, ..Frame::steady(half_w) }, alpha)
     }
 
     fn after(&mut self, half_w: f32, look: &Look, reduce_motion: bool, now: u32) -> Option<(Frame, f32)> {
@@ -182,18 +211,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_job_result_replaces_the_pending_plate_without_an_entrance_delay() {
+    fn a_wait_notice_uses_toast_motion_but_stays_until_the_result() {
         let look = Look::defaults();
         for reduce_motion in [false, true] {
-            let now = 10_000;
-            let mut msg = Message::already_visible("Restart requested", false, &look, now);
-            let (frame, alpha) = msg.frame(200.0, &look, reduce_motion, now).unwrap();
-            assert_eq!(frame, Frame::steady(200.0));
-            assert_eq!(alpha, 1.0);
-            assert!(msg.frame(200.0, &look, reduce_motion, now + 50_000).is_none());
+            let mut msg = Message::waiting("Installing TV scripts…", &look, 0);
+            let mut normal = Message::new(&msg.text, false, &look, 0);
+            assert_eq!(msg.frame(HALF_W, &look, reduce_motion, 80),
+                normal.frame(HALF_W, &look, reduce_motion, 80));
+            assert_eq!(msg.frame(HALF_W, &look, reduce_motion, 50_000),
+                Some((Frame::steady(HALF_W), 1.0)));
+            assert!(!msg.moving());
+            msg.finish_wait("TV scripts installed", false);
+            assert!(msg.moving());
+            let at = 50_001;
+            msg.frame(HALF_W, &look, reduce_motion, at);
+            let (exiting, alpha) = msg.frame(HALF_W, &look, reduce_motion, at + 100).unwrap();
+            assert!(if reduce_motion { alpha < 1.0 } else { exiting.hw < HALF_W || exiting.ink < 1.0 });
+            assert_eq!(msg.text, "Installing TV scripts…");
+            let (arriving, alpha) = msg.frame(HALF_W, &look, reduce_motion, at + 5_000).unwrap();
+            assert_eq!(msg.text, "TV scripts installed");
+            assert!(if reduce_motion { alpha == 0.0 } else { !arriving.shown && arriving.bead.is_some() });
+            assert!(msg.frame(HALF_W, &look, reduce_motion, at + 50_000).is_none());
         }
     }
 
+    #[test]
+    fn a_fast_job_does_not_snap_the_wait_notice_to_full_size() {
+        let look = Look::defaults();
+        let mut msg = Message::waiting("Working…", &look, 10);
+        msg.finish_wait("Done", false);
+        assert_eq!(msg.frame(HALF_W, &look, false, 50).unwrap().0, arriving(40.0, HALF_W, &look));
+        assert_eq!(msg.text, "Working…");
+    }
 
     const HALF_W: f32 = 200.0;
 

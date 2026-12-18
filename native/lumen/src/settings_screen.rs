@@ -35,6 +35,7 @@ const ROW_PAD: f32 = 34.0;
 const SHADOW_ROOM: f32 = 48.0;
 const LIST_ROWS_IN_VIEW: usize = ((VIEW_H - SHADOW_ROOM) / ROW_STEP) as usize;
 const TILE_VIEW_TOP_ROOM: f32 = 20.0;
+const UNINSTALL_CONFIRM: &str = "Press OK again to uninstall";
 const VALUE_MAX: f32 = 380.0;
 const SIDE_W: f32 = 640.0;
 const CARD: f32 = 480.0;
@@ -270,6 +271,17 @@ struct ListPage {
     acts: Vec<Activate>,
 }
 
+impl ListPage {
+    fn enabled(&self, index: usize) -> bool {
+        self.rows.get(index).is_some_and(|row| !row.disabled)
+    }
+
+    fn enabled_at_or_near(&self, index: usize) -> Option<usize> {
+        (index..self.rows.len()).find(|&i| self.enabled(i))
+            .or_else(|| (0..index.min(self.rows.len())).rev().find(|&i| self.enabled(i)))
+    }
+}
+
 // Sidebar descriptions and icon keys change in place, with at most one
 // value visible. Preserve the painted alpha on rapid navigation.
 struct DescriptionFade {
@@ -490,6 +502,7 @@ pub struct SettingsScreen {
     key_at: (usize, usize),
     live: Shared,
     tv_jobs: Shared,
+    side_remove_confirm: Option<(&'static str, String)>,
     started: bool,
     app_dir: String,
     pub online: bool,
@@ -795,6 +808,7 @@ impl SettingsScreen {
             departing_key: None,
             press: ButtonPress::settings(),
             pressed_button: None,
+            side_remove_confirm: None,
             description: Some(DescriptionFade::steady("")),
             sidebar_icon: None,
             scroll: Anim::still(0.0),
@@ -1263,6 +1277,16 @@ impl SettingsScreen {
                 let (title, glyph) = group_named(group);
                 let list: Vec<&Opt> = all.iter().filter(|o| o.group == group).collect();
                 let mut rows: Vec<Row> = list.iter().map(|o| Row { disabled: o.disabled(), button: SettingButton::Option(o.id), label: o.label.clone(), value: Some(o.value.clone()), chevron: o.opens_a_page(), ticked: None }).collect();
+                if let Some((id, version)) = self.side_remove_confirm.as_ref() {
+                    let installed = format!("Installed, {version}");
+                    if let Some(row) = rows.get_mut(self.focus()).filter(|r| r.button == SettingButton::Option(id)
+                        && r.value.as_deref() == Some(installed.as_str()))
+                    {
+                        row.value = Some(UNINSTALL_CONFIRM.into());
+                    } else {
+                        self.side_remove_confirm = None;
+                    }
+                }
                 let mut descriptions: Vec<String> = list.iter().map(|o| o.description.clone()).collect();
                 let mut acts: Vec<Activate> = list.iter().map(|o| Activate::Option(o.id)).collect();
                 if group == Group::Wallpaper {
@@ -1287,6 +1311,7 @@ impl SettingsScreen {
     }
 
     fn push(&mut self, page: Page, focus: usize, now: u32) {
+        self.side_remove_confirm = None;
         self.entered(page, 1.0, now);
         self.stack.push(Entry { page, focus, scroll_top: 0 });
         match page {
@@ -1307,6 +1332,7 @@ impl SettingsScreen {
     }
 
     fn pop(&mut self, now: u32) -> Outcome {
+        self.side_remove_confirm = None;
         if self.stack.len() == 1 {
             return Outcome::Close;
         }
@@ -1367,6 +1393,7 @@ impl SettingsScreen {
     }
 
     fn set_focus(&mut self, focus: usize, now: u32) {
+        if focus != self.focus() { self.side_remove_confirm = None; }
         if let Some(top) = self.stack.last_mut() {
             top.focus = focus;
         }
@@ -1381,7 +1408,17 @@ impl SettingsScreen {
 
     fn settle_scroll(&mut self, now: u32, at_once: bool) {
         let Some(list) = self.list_page() else { return };
-        self.track_description(&list, now);
+        self.settle_list_scroll(&list, now, at_once);
+    }
+
+    fn settle_list_scroll(&mut self, list: &ListPage, now: u32, at_once: bool) {
+        if let Some(focus) = list.enabled_at_or_near(self.focus()) {
+            if let Some(entry) = self.stack.last_mut() { entry.focus = focus; }
+        }
+        if self.side_remove_confirm.as_ref().is_some_and(|(id, _)| {
+            !list.rows.get(self.focus()).is_some_and(|row| row.button == SettingButton::Option(id) && !row.disabled)
+        }) { self.side_remove_confirm = None; }
+        self.track_description(list, now);
         let count = list.rows.len();
         let Some(entry) = self.stack.last_mut() else { return };
         // Keep one row ahead during navigation; returning to a page restores its viewport.
@@ -1463,6 +1500,13 @@ impl SettingsScreen {
         }
     }
 
+    fn confirm_side_remove(&mut self, id: &'static str, version: &str) -> bool {
+        let previous = self.side_remove_confirm.take();
+        if previous.as_ref().is_some_and(|(row, old)| *row == id && old == version) { return true; }
+        self.side_remove_confirm = Some((id, version.into()));
+        false
+    }
+
     fn action(&mut self, id: &'static str) -> Outcome {
         let (state, side) = match self.tv_jobs.lock() {
             Ok(l) if l.has_pending_job() && !matches!(id, "immich-test" | "glass-lab") => return Outcome::Stay,
@@ -1510,12 +1554,14 @@ impl SettingsScreen {
                 }
                 let app = root::SIDE_APPS[opts::SIDE_OPTIONS.iter().position(|o| *o == id).unwrap_or(0)];
                 let title = tv::side_title(app);
-                if side.installed(app).is_some() {
+                if let Some(version) = side.installed(app) {
+                    if !self.confirm_side_remove(id, version) { return Outcome::Stay; }
                     tv::run_job(&jobs, id, &dir, Some(format!("Removing {title}…")), tv::Verify::Side(vec![(app, None)]),
                         move |done| root::uninstall_side_app(app, move |gone| done(gone.map(|gone| {
                             if gone { format!("{title} removed") } else { format!("Could not remove {title}") }
                         }))));
                 } else {
+                    self.side_remove_confirm = None;
                     let Some(next) = side.latest(app).cloned() else {
                         return Outcome::Toast(if side.offline { "Could not reach GitHub for the side apps".into() } else { format!("{title} is not in a release yet") }, false);
                     };
@@ -1554,8 +1600,10 @@ impl SettingsScreen {
             "overlay-saver" => "overlaySaverOn",
             "overlay-dock" if !s.overlay_off.iter().any(|f| f == "dock") => "overlayDockOff",
             "overlay-dock" => "overlayDockOn",
-            "tv-home" if lumen(&s.home) => "nativeOff",
-            "tv-home" => "nativeOn",
+            "tv-home" => {
+                if let Some(why) = s.home_restore_block() { return Outcome::Toast(why.into(), false); }
+                if lumen(&s.home) { "nativeOff" } else { "nativeOn" }
+            },
             opts::TV_POWER_ON if lumen(&s.power_on) => "powerOnOff",
             opts::TV_POWER_ON if !s.power_on_why().is_empty() => return Outcome::Toast(s.power_on_why().into(), false),
             opts::TV_POWER_ON => "powerOnOn",
@@ -1754,12 +1802,17 @@ impl SettingsScreen {
         Some(hit)
     }
 
+    pub(crate) fn pointer_row_is_current(&mut self, row: usize) -> bool {
+        self.focus() == row && self.list_page().is_some_and(|list| list.enabled(row))
+    }
+
     pub fn point(&mut self, x: f32, y: f32, now: u32) -> bool {
         let Some(target) = self.pointer_hit(x, y) else { return false };
         let before = (self.zone, self.focus(), self.grid_index, self.wp_cat, self.wp_index, self.key_at);
         match target {
-            PointerTarget::Row(at) if at != self.focus() && matches!(self.page(), Page::Root | Page::Group(_) | Page::Choice(_)) => {
-                self.set_focus(at, now);
+            PointerTarget::Row(at) if at != self.focus() => {
+                // A result can disable a painted row before its next redraw.
+                if self.list_page().is_some_and(|list| list.enabled(at)) { self.set_focus(at, now); }
             }
             PointerTarget::Row(_) => {}
             PointerTarget::Grid(at) => {
@@ -1821,6 +1874,7 @@ impl SettingsScreen {
     fn react_from(&mut self, key: Key, source: KeySource, now: u32) -> Outcome {
         let page = self.page();
         if key == Key::Back {
+            if self.side_remove_confirm.take().is_some() { return Outcome::Stay; }
             if let (true, Page::Grid(tab)) = (self.held.is_some(), page) {
                 let before: Vec<_> = self.grid_list(tab).0.into_iter().map(|item| item.key).collect();
                 let held = self.held.take().expect("held reorder");
@@ -1845,10 +1899,18 @@ impl SettingsScreen {
 
     fn list_key(&mut self, key: Key, source: KeySource, now: u32) -> Outcome {
         let Some(list) = self.list_page() else { return Outcome::Stay };
-        let (focus, last) = (self.focus(), list.rows.len().saturating_sub(1));
+        let focus = self.focus();
         match key {
-            Key::Up if focus > 0 => self.set_focus(focus - 1, now),
-            Key::Down if focus < last => self.set_focus(focus + 1, now),
+            Key::Up => {
+                if let Some(at) = (0..focus.min(list.rows.len())).rev().find(|&i| list.enabled(i)) {
+                    self.set_focus(at, now);
+                }
+            }
+            Key::Down => {
+                if let Some(at) = (focus.saturating_add(1)..list.rows.len()).find(|&i| list.enabled(i)) {
+                    self.set_focus(at, now);
+                }
+            }
             Key::Left if source == KeySource::Dpad && matches!(self.page(), Page::Group(_) | Page::Choice(_)) => return self.pop(now),
             // Right follows any navigation row. Destination pages handle
             // their own arrows; Right does not apply a leaf value or action.
@@ -2411,7 +2473,17 @@ impl SettingsScreen {
         }
     }
 
+    fn repair_disabled_list_focus(&mut self, list: &ListPage, now: u32) {
+        if !list.enabled(self.focus()) && list.enabled_at_or_near(self.focus()).is_some() {
+            self.settle_list_scroll(list, now, false);
+            self.lift_to(self.focus_code(), now);
+        }
+    }
+
     fn draw_list(&mut self, d: &mut Draw, list: &ListPage, alpha: f32, now: u32) {
+        // A service reply can disable a row after focus reached it, e.g.
+        // when installing TV scripts completes while System stays open.
+        self.repair_disabled_list_focus(list, now);
         let focus = self.focus();
         // Also track live text changes that don't go through row navigation.
         self.track_description(list, now);
@@ -2465,10 +2537,14 @@ impl SettingsScreen {
                 continue;
             }
             let focused = i == focus;
-            let lift = frozen_lift.map_or_else(|| self.lift_of(i, now), |lift| if focused { lift } else { 0.0 });
+            let lift = if row.disabled { 0.0 } else {
+                frozen_lift.map_or_else(|| self.lift_of(i, now), |lift| if focused { lift } else { 0.0 })
+            };
             let (fx, fy) = PressShape::Bar.focus_axes(ROW_W, ROW_H, lift);
             let opacity = lift.clamp(0.0, 1.0);
-            let (px, py) = self.button_axes(row.button, PressShape::Bar, d.look.row_press_depth, now);
+            let (px, py) = if row.disabled { (1.0, 1.0) } else {
+                self.button_axes(row.button, PressShape::Bar, d.look.row_press_depth, now)
+            };
             let (sx, sy) = (fx * px, fy * py);
             let x = ROW_X + dx;
             let (cx, cy) = (x + ROW_W / 2.0, y + ROW_H / 2.0);
@@ -2485,7 +2561,7 @@ impl SettingsScreen {
             let base = cy + (baseline(y, ROW_H, 32.0) - cy) * scale;
             let ink = FOCUS_INK.map(|ink| 1.0 + (ink - 1.0) * opacity);
             let label_alpha = a * (0.94 + 0.06 * opacity);
-            let write = |d: &mut Draw, text: &str, x: f32, alpha: f32| {
+            let write = |d: &mut Draw, text: &str, x: f32, alpha: f32, ink: [f32; 3]| {
                 if let Some(t) = d.text(text, &ROW_TEXT) {
                     d.inked_picture(t.picture, x - t.left * scale, base - t.baseline * scale,
                         t.picture.w as f32 * scale, t.picture.h as f32 * scale, [ink[0], ink[1], ink[2], alpha]);
@@ -2512,15 +2588,22 @@ impl SettingsScreen {
             }
             let (value, value_alpha) = if frozen_lift.is_some() { (row.value.as_ref(), 1.0) } else {
                 // Pending feedback is immediate; other value changes keep their existing fade.
-                let value_ms = if row.value.as_deref() == Some(opts::WORKING) { 0.0 } else { ms };
+                let immediate = |value: &str| matches!(value, opts::WORKING | UNINSTALL_CONFIRM);
+                let value_ms = if row.value.as_deref().is_some_and(immediate) { 0.0 } else { ms };
                 self.value_ink.get(row.button, row.value.as_ref(), value_ms, now)
             };
             let value = value.cloned();
             let mut value_room: f32 = 0.0;
             if let Some(value) = value.as_ref() {
-                let shown = self.fit(d, value, &ROW_TEXT, VALUE_MAX);
+                let warn = value == UNINSTALL_CONFIRM;
+                let shown = self.fit(d, value, &ROW_TEXT, if warn { 520.0 } else { VALUE_MAX });
                 let w = self.measure(d, &shown, &ROW_TEXT);
-                if value_alpha > 0.0 { write(d, &shown, at(right) - w * scale, a * 0.55 * value_alpha); }
+                let (color, strength) = if warn {
+                    let red = [1.0, 0.36, 0.40];
+                    let dark = [0.72, 0.05, 0.12];
+                    (std::array::from_fn(|i| red[i] + (dark[i] - red[i]) * opacity), 1.0)
+                } else { (ink, 0.55) };
+                if value_alpha > 0.0 { write(d, &shown, at(right) - w * scale, a * strength * value_alpha, color); }
                 value_room = w + 24.0;
             }
             if let Some(value) = row.value.as_ref().filter(|&current| Some(current) != value.as_ref()) {
@@ -2528,7 +2611,7 @@ impl SettingsScreen {
                 value_room = value_room.max(self.measure(d, &shown, &ROW_TEXT) + 24.0);
             }
             let label = self.fit(d, &row.label, &ROW_TEXT, right - value_room - left);
-            write(d, &label, at(left), label_alpha);
+            write(d, &label, at(left), label_alpha, ink);
         }
         d.clip(None);
     }
@@ -3048,7 +3131,7 @@ mod tests {
         });
         let options = screen.options();
         let find = |id| options.iter().find(|item| item.id == id).unwrap();
-        assert_eq!(find("side-overlay").value, "On, 3.2.0");
+        assert_eq!(find("side-overlay").value, "Installed, 3.2.0");
         assert_eq!(find("side-update").value, "Could not check");
         assert!(!find("side-update").disabled());
         assert_eq!(screen.action("side-update"), Outcome::Toast("Could not check for side app updates".into(), false));
@@ -3065,31 +3148,96 @@ mod tests {
     }
 
     #[test]
-    fn up_to_date_tv_scripts_is_visible_but_never_activates_or_presses() {
+    fn removing_an_installed_side_app_arms_the_row_and_back_or_focus_change_cancels() {
         let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
-        screen.tv_jobs.lock().unwrap().tv = Some(tv::parse_tv_state("scripts=ok"));
+        screen.tv_jobs.lock().unwrap().side = Some(tv::SideApps {
+            installed: vec![(root::SIDE_APPS[0].into(), "3.2.0".into())],
+            latest: None, offline: true,
+        });
+        screen.push(Page::Group(Group::SideApps), 0, 1);
+        let value = |s: &mut SettingsScreen| s.list_page().unwrap().rows[0].value.clone().unwrap();
+        assert_eq!(value(&mut screen), "Installed, 3.2.0");
+        assert_eq!(screen.react(Key::Ok, 2), Outcome::Stay);
+        assert_eq!(value(&mut screen), UNINSTALL_CONFIRM);
+        assert!(!screen.tv_jobs.lock().unwrap().has_pending_job(), "first press must not start removal");
+        assert_eq!(screen.react(Key::Back, 3), Outcome::Stay);
+        assert_eq!(screen.page(), Page::Group(Group::SideApps));
+        assert_eq!(value(&mut screen), "Installed, 3.2.0");
+        screen.react(Key::Ok, 4);
+        screen.react(Key::Down, 5);
+        screen.react(Key::Up, 6);
+        assert_eq!(value(&mut screen), "Installed, 3.2.0");
+        screen.react_from(Key::Ok, KeySource::Animated, 7);
+        assert_eq!(value(&mut screen), UNINSTALL_CONFIRM);
+        assert!(!screen.confirm_side_remove("side-overlay", "3.3.0"), "changed version needs a fresh confirmation");
+        assert!(screen.confirm_side_remove("side-overlay", "3.3.0"));
+        assert!(screen.side_remove_confirm.is_none(), "confirmation is consumed");
+    }
+
+    #[test]
+    fn home_button_action_asks_to_release_the_dock_before_starting_a_script() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        for (status, message) in [
+            ("home_dock=on\nhome_key=dock", "Turn off Dock over apps in Settings > Side Apps before switching to LG Home."),
+            ("home_dock=off\nhome_key=dock", "Lumen Overlay is still releasing the Home button. Try again in a moment."),
+        ] {
+            screen.tv_jobs.lock().unwrap().tv = Some(tv::parse_tv_state(&format!(
+                "scripts=installed\nhome=com.samrenfrew.lumen.native\nnative=ok\n{status}")));
+            assert_eq!(screen.action("tv-home"), Outcome::Toast(message.into(), false));
+            assert!(!screen.tv_jobs.lock().unwrap().has_pending_job());
+        }
+    }
+
+    #[test]
+    fn system_focus_skips_inactive_scripts_with_both_installed_states() {
+        for status in ["ok", "installed"] {
+            let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+            screen.tv_jobs.lock().unwrap().tv = Some(tv::parse_tv_state(&format!("scripts={status}")));
+            screen.push(Page::Group(Group::System), 0, 100);
+            let list = screen.list_page().unwrap();
+            let first = list.rows.iter().position(|row| row.button == SettingButton::Option("tv-scripts")).unwrap();
+            assert!(list.rows[first].disabled);
+            assert_eq!(screen.selected_button(), Some(SettingButton::Option(opts::TV_INPUT)));
+            for key in [Key::Down, Key::Up, Key::Up] {
+                assert_eq!(screen.list_key(key, KeySource::Dpad, 200), Outcome::Stay);
+                assert_ne!(screen.focus(), first);
+            }
+            assert_eq!(screen.selected_button(), Some(SettingButton::Option(opts::TV_INPUT)));
+            assert_eq!(screen.action("tv-scripts"), Outcome::Stay);
+            assert!(!screen.tv_jobs.lock().unwrap().has_pending_job());
+        }
+    }
+
+    #[test]
+    fn a_live_status_change_moves_focus_but_cannot_retarget_a_stale_confirmation() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        screen.tv_jobs.lock().unwrap().tv = Some(tv::parse_tv_state("scripts=missing"));
         screen.push(Page::Group(Group::System), 0, 100);
-        focus_row(&mut screen, "TV scripts", 100);
-        let row = &screen.list_page().unwrap().rows[screen.focus()];
-        assert_eq!(row.value.as_deref(), Some("Up to date"));
-        assert!(row.disabled);
-        assert!(screen.selected_button().is_none());
+        let installed_row = screen.focus();
+        assert_eq!(screen.selected_button(), Some(SettingButton::Option("tv-scripts")));
+        assert!(screen.pointer_row_is_current(installed_row));
+        {
+            let mut jobs = screen.tv_jobs.lock().unwrap();
+            jobs.tv = Some(tv::parse_tv_state("scripts=ok"));
+            jobs.changed += 1;
+        }
+        assert!(!screen.pointer_row_is_current(installed_row));
         for source in [KeySource::Dpad, KeySource::Animated] {
             assert_eq!(screen.list_key(Key::Ok, source, 200), Outcome::Stay);
             assert!(!screen.press_active(201));
         }
-        assert_eq!(screen.action("tv-scripts"), Outcome::Stay);
-        assert!(!screen.tv_jobs.lock().unwrap().has_pending_job());
-        for (status, word) in [("old", "Update"), ("missing", "Install")] {
+        let list = screen.list_page().unwrap();
+        screen.repair_disabled_list_focus(&list, 210);
+        assert_eq!(screen.selected_button(), Some(SettingButton::Option(opts::TV_INPUT)));
+        assert!(!screen.pointer_row_is_current(installed_row));
+        {
             let mut jobs = screen.tv_jobs.lock().unwrap();
-            jobs.tv = Some(tv::parse_tv_state(&format!("scripts={status}")));
+            jobs.tv = Some(tv::parse_tv_state("scripts=old"));
             jobs.changed += 1;
-            drop(jobs);
-            let row = &screen.list_page().unwrap().rows[screen.focus()];
-            assert_eq!(row.value.as_deref(), Some(word));
-            assert!(!row.disabled);
-            assert_eq!(screen.selected_button(), Some(SettingButton::Option("tv-scripts")));
         }
+        screen.list_key(Key::Up, KeySource::Dpad, 250);
+        assert_eq!(screen.selected_button(), Some(SettingButton::Option("tv-scripts")));
+        assert_eq!(screen.list_page().unwrap().rows[screen.focus()].value.as_deref(), Some("Update"));
     }
 
     #[test]

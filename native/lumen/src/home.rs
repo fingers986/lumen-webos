@@ -97,6 +97,7 @@ const CAST_COL: f32 = 72.0;
 const CAST_GAP: f32 = 6.0;
 const CAST_ICON: f32 = 30.0;
 const CAST_HOURS: usize = 6;
+const RAIN_LIKELY: i32 = 50;
 const MENU_W: f32 = 400.0;
 const MENU_ITEM_H: f32 = 58.0;
 const MENU_ITEM_STEP: f32 = 58.0;
@@ -152,6 +153,7 @@ const WEATHER_LINE: Style = Style { px: 26, weight: "500", spacing_em: -0.005, f
 const TILE_LABEL: Style = Style { px: 18, weight: "600", spacing_em: -0.015, feature: "", ink: INK_ON_PHOTO, shadows: &LABEL_SHADOW };
 const PILL_LABEL: Style = Style { px: 22, weight: "500", spacing_em: 0.0, feature: "", ink: INK_ON_PHOTO, shadows: &TEXT_SHADOW };
 const CAST_TEMP: Style = Style { px: 26, weight: "600", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
+const CAST_TIME: Style = Style { px: 18, weight: "400", spacing_em: -0.011, feature: "", ink: WHITE, shadows: &STATUS_SHADOW };
 const CAPTION_TITLE: Style = Style { px: 18, weight: "500", spacing_em: 0.01, feature: "", ink: WHITE, shadows: &CAPTION_SHADOW };
 const CAPTION_CREDIT: Style = Style { px: 15, weight: "400", spacing_em: 0.0, feature: "", ink: [0.86, 0.86, 0.86], shadows: &CAPTION_SHADOW };
 const MENU_NAME: Style = Style { px: 22, weight: "600", spacing_em: 0.0, feature: "", ink: WHITE, shadows: &GLASS_INK_SHADOW };
@@ -1017,6 +1019,7 @@ pub struct Home {
     live_readout_ink: InkFades<u64, LiveShown>,
     pub unix_now: u64,
     toast: Option<crate::message::Message>,
+    settings_notice: Option<(u64, crate::message::Message)>,
     notice_backdrop: crate::draw::NoticeBackdrop,
     pub look_for_toast: crate::look::Look,
     focus_changed: bool,
@@ -1224,11 +1227,18 @@ fn shortcut_label_alpha(focus: f32, open: f32, opacity: f32, panel_gate: f32) ->
     (focus * open * opacity) * panel_gate
 }
 
+fn shortcut_label_gate(at: usize, active: [f32; TOP_ITEMS.len()], controls_panel_alpha: f32) -> f32 {
+    let occlusion = active.into_iter().enumerate().map(|(i, alpha)| {
+        if at == CONTROLS_BUTTON && i == CONTROLS_BUTTON { controls_panel_alpha } else { alpha }
+    }).fold(0.0, f32::max);
+    1.0 - occlusion.clamp(0.0, 1.0)
+}
+
 fn shortcut_ink(at: usize, screen_alpha: f32, shown: f32, focus: f32, open: f32) -> [f32; 4] {
     if at == CONTROLS_BUTTON {
-        // Use opaque mid-gray instead of letting the wallpaper through white ink.
-        // Reuse the reveal tone to reach full white at the expanded endpoint.
-        [shown, shown, shown, screen_alpha]
+        // White ink fades from 50% at rest to fully opaque when expanded.
+        // The independently drawn icon shadow keeps its original strength.
+        [1.0, 1.0, 1.0, screen_alpha * shown]
     } else {
         [1.0, 1.0, 1.0, (0.90 + 0.10 * focus * open) * (screen_alpha * shown)]
     }
@@ -1490,6 +1500,7 @@ impl Home {
             live_readout_ink: InkFades::default(),
             unix_now: 0,
             toast: None,
+            settings_notice: None,
             notice_backdrop: crate::draw::NoticeBackdrop::default(),
             look_for_toast: crate::look::Look::defaults(),
             focus_changed: false,
@@ -3825,14 +3836,14 @@ impl Home {
                 if let Some(temp) = d.text(&format!("{}°", hour.temp), &CAST_TEMP) {
                     temp.draw(d, centre - temp.advance / 2.0, top + 57.4, alpha);
                 }
-                if let Some(time) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &crate::saver::FORECAST_HOUR) {
-                    time.draw(d, centre - time.advance / 2.0, top + 85.8, alpha);
+                if let Some(time) = d.text(&hour_text(&hour.t, self.twenty_four_hour), &CAST_TIME) {
+                    time.draw(d, centre - time.advance / 2.0, top + 85.8, alpha * 0.6);
                 }
                 let pill_y = CAST_BOTTOM - 5.0;
+                let fill = if hour.rain >= RAIN_LIKELY { [0.486, 0.769, 1.0, 1.0] } else { [0.486, 0.769, 1.0, 0.6] };
                 self.round_bar(d, centre - 22.0, pill_y, 44.0, [1.0, 1.0, 1.0, 0.24 * alpha]);
                 if hour.rain > 0 {
-                    let [r, g, b] = crate::saver::small_rain_ink(hour.rain);
-                    self.round_bar(d, centre - 22.0, pill_y, 44.0 * hour.rain.min(100) as f32 / 100.0, [r, g, b, alpha]);
+                    self.round_bar(d, centre - 22.0, pill_y, 44.0 * hour.rain.min(100) as f32 / 100.0, [fill[0], fill[1], fill[2], fill[3] * alpha]);
                 }
             }
         });
@@ -3903,7 +3914,7 @@ impl Home {
         self.top_reveal.at(now).clamp(0.0, 1.0)
     }
 
-    fn draw_top(&mut self, d: &mut Draw, alpha: f32, now: u32) {
+    fn draw_top(&mut self, d: &mut Draw, alpha: f32, now: u32, controls_panel_alpha: f32) {
         if alpha <= 0.0 { return; }
         let expanded = self.top_shortcuts_expanded();
         let open = self.advance_shortcut_reveal(expanded, now);
@@ -3919,7 +3930,6 @@ impl Home {
         }
         let focus_lifts = std::array::from_fn(|at| self.pill_focus(at, now).clamp(0.0, 1.0));
         let active: [f32; TOP_ITEMS.len()] = std::array::from_fn(|at| self.top_active[at].at(now).clamp(0.0, 1.0));
-        let label_gate = if self.lab.is_some() { 0.0 } else { 1.0 - active.iter().copied().fold(0.0, f32::max) };
         let (notice_count, notice_alpha) = self.notice_ink.get((), self.notification_count.as_ref().filter(|&&count| count > 0),
             if self.reduce_motion { 0.0 } else { INK_FADE_MS }, now);
         let notice_count = notice_count.copied();
@@ -3977,10 +3987,12 @@ impl Home {
             }
         }
         // Names use the very same focus and reveal values as their buttons.
-        // The only extra fade hides the names when a shortcut opens a panel.
+        // The Control Center name waits for the actual panel fade in both
+        // directions. Leave shortcut plates and other captions unchanged.
         for (at, focus) in focus_lifts.into_iter().enumerate() {
             let (cx, shown) = shortcut_pose(at, open);
-            let opacity = shortcut_label_alpha(focus, open, alpha * shown, label_gate);
+            let gate = if self.lab.is_some() { 0.0 } else { shortcut_label_gate(at, active, controls_panel_alpha) };
+            let opacity = shortcut_label_alpha(focus, open, alpha * shown, gate);
             if opacity > 0.004 {
                 if let Some(text) = d.text(TOP_ITEMS[at].1, &PILL_LABEL) {
                     let left = (cx - text.advance / 2.0).min(PILLS_RIGHT - text.advance);
@@ -4275,33 +4287,40 @@ impl Home {
         self.toast.is_some()
     }
 
-    /// This notice is driven by the job, not a toast timer. At rest there
-    /// is nothing to animate; its completion wakes the renderer.
-    pub(crate) fn settings_job_wait(&mut self, d: &mut Draw, text: &str, overlay: bool) {
-        self.toast = None;
-        self.look_for_toast = d.look.clone();
-        let Some(t) = d.text(text, &TOAST) else { return };
-        let frame = crate::message::Frame::steady((t.advance + 56.0) / 2.0);
-        let (from, kept) = if overlay { (GL_ONE, GL_ONE_MINUS_SRC_ALPHA) } else { (GL_ZERO, GL_ONE) };
-        d.blend_over(from, kept);
-        d.liquid_notice(&frame.shapes(1.0), &mut self.notice_backdrop, overlay);
-        t.draw(d, crate::message::CX - t.advance / 2.0, crate::message::CY + 9.0, 1.0);
+    pub(crate) fn settings_notice_showing(&self) -> bool {
+        self.settings_notice.is_some()
     }
 
-    pub(crate) fn settings_job_result(&mut self, text: &str, error: bool, now: u32) {
-        self.toast = Some(crate::message::Message::already_visible(text, error, &self.look_for_toast, now));
+    pub(crate) fn settings_notice_moving(&self) -> bool {
+        self.settings_notice.as_ref().is_some_and(|(_, message)| message.moving())
+    }
+
+    pub(crate) fn settings_job_wait(&mut self, epoch: u64, text: &str, now: u32) {
+        self.toast = None;
+        self.settings_notice = Some((epoch, crate::message::Message::waiting(text, &self.look_for_toast, now)));
+    }
+
+    pub(crate) fn settings_job_result(&mut self, epoch: u64, text: &str, error: bool, now: u32) {
+        match self.settings_notice.as_mut() {
+            Some((current, message)) if *current == epoch => message.finish_wait(text, error),
+            None => self.toast(text, error, now),
+            _ => {} // A newer job already owns the visible notice.
+        }
     }
 
     pub fn toast_over(&mut self, d: &mut Draw, now: u32, overlay: bool) {
         self.look_for_toast = d.look.clone();
-        let Some(message) = self.toast.as_mut() else {
+        let is_job = self.settings_notice.is_some();
+        let message = if let Some((_, message)) = self.settings_notice.as_mut() { Some(message) }
+            else { self.toast.as_mut() };
+        let Some(message) = message else {
             self.notice_backdrop.clear(d);
             return;
         };
         let style = if message.error { &TOAST_ERROR } else { &TOAST };
         let Some(t) = d.text(&message.text, style) else { return };
         let Some((frame, alpha)) = message.frame((t.advance + 56.0) / 2.0, &d.look, self.reduce_motion, now) else {
-            self.toast = None;
+            if is_job { self.settings_notice = None; } else { self.toast = None; }
             self.notice_backdrop.clear(d);
             return;
         };
@@ -4314,25 +4333,25 @@ impl Home {
         }
     }
 
-    pub fn draw(&mut self, d: &mut Draw, now: u32, toast_in_idle: bool) -> bool {
+    pub fn draw(&mut self, d: &mut Draw, now: u32, toast_in_idle: bool, controls_panel_alpha: f32) -> bool {
         let idle = self.idle_wallpaper.at(now).clamp(0.0, 1.0);
         if idle == 0.0 {
             d.gfx.free(&mut self.idle_print_scene);
-            self.draw_home_scene(d, now, false);
+            self.draw_home_scene(d, now, false, controls_panel_alpha);
             return false;
         }
         if self.idle_print_scene.tex == 0 {
             self.idle_print_scene = d.gfx.blank(DESIGN_W as i32, DESIGN_H as i32);
         }
         if self.idle_print_scene.tex == 0 {
-            self.draw_home_scene(d, now, false);
+            self.draw_home_scene(d, now, false, controls_panel_alpha);
             return false;
         }
 
         // Render the familiar scene (so glass still samples its background),
         // but track how much RGB belongs to the foreground in the alpha channel.
         d.gfx.screen_is(Some(self.idle_print_scene));
-        d.with_ambient_print(idle, |d| self.draw_home_scene(d, now, true));
+        d.with_ambient_print(idle, |d| self.draw_home_scene(d, now, true, controls_panel_alpha));
         // Like the clock and weather, notices shown on plain Idle are part of
         // its Print Look; cover and panel notices instead use the final frame.
         if toast_in_idle {
@@ -4352,7 +4371,7 @@ impl Home {
         toast_in_idle
     }
 
-    fn draw_home_scene(&mut self, d: &mut Draw, now: u32, track_foreground: bool) {
+    fn draw_home_scene(&mut self, d: &mut Draw, now: u32, track_foreground: bool, controls_panel_alpha: f32) {
         self.pointer_areas.clear();
         d.pictures.next_frame();
         let idle = self.idle_wallpaper.at(now);
@@ -4468,7 +4487,7 @@ impl Home {
         if !in_lab {
             self.draw_status(d, home_alpha, clock_alpha + (1.0 - clock_alpha) * asleep, asleep, idle);
         }
-        self.draw_top(d, chrome_alpha, now);
+        self.draw_top(d, chrome_alpha, now, controls_panel_alpha);
         if in_lab {
             return;
         }
@@ -6342,13 +6361,39 @@ mod tests {
     }
 
     #[test]
-    fn control_center_icon_changes_tone_but_keeps_full_ink_through_the_reveal() {
+    fn home_controls_name_crossfades_with_actual_panel_opacity() {
+        use crate::control_center::{ControlCenter, Kind};
+        let look = crate::look::Look::defaults();
+        let mut panel = ControlCenter::new(Kind::Controls, "auto", &look, 80.0, 1750.0, 1000);
+        let name = |at, plate, pane: &ControlCenter, now| {
+            let gate = shortcut_label_gate(at, plate, pane.opened(now));
+            shortcut_label_alpha(1.0, 1.0, 1.0, gate)
+        };
+        let mut active = [0.0; TOP_ITEMS.len()];
+        active[CONTROLS_BUTTON] = 1.0;
+        assert_eq!(name(CONTROLS_BUTTON, active, &panel, 1050), 1.0, "the name stays during the opening wait");
+        let opening = name(CONTROLS_BUTTON, active, &panel, 1150);
+        assert!(opening > 0.0 && opening < 1.0);
+        assert_eq!(name(CONTROLS_BUTTON, active, &panel, 1900), 0.0);
+        assert_eq!(name(SETTINGS_BUTTON, active, &panel, 1050), 0.0, "other labels keep the previous gating");
+        panel.close(2000, &look);
+        let released = [0.0; TOP_ITEMS.len()];
+        let fade_start = 2000 + (look.cc_close_ms * 0.55) as u32;
+        assert_eq!(name(CONTROLS_BUTTON, released, &panel, fade_start), 0.0, "panel is still opaque while shrinking");
+        let closing = name(CONTROLS_BUTTON, released, &panel, fade_start + 60);
+        assert!(closing > 0.0 && closing < 1.0);
+        assert_eq!(name(CONTROLS_BUTTON, released, &panel, fade_start + 1000), 1.0);
+        assert_eq!(shortcut_label_alpha(0.0, 1.0, 1.0, 1.0), 0.0, "no label without focus");
+    }
+
+    #[test]
+    fn control_center_icon_fades_white_ink_from_half_to_full_alpha() {
         for open in [0.0, 0.3, 0.6, 1.0] {
-            let (_, tone) = shortcut_pose(CONTROLS_BUTTON, open);
-            assert_eq!(shortcut_ink(CONTROLS_BUTTON, 1.0, tone, 0.0, open), [tone, tone, tone, 1.0]);
-            assert_eq!(shortcut_ink(CONTROLS_BUTTON, 0.4, tone, 0.0, open)[3], 0.4);
+            let (_, shown) = shortcut_pose(CONTROLS_BUTTON, open);
+            assert_eq!(shortcut_ink(CONTROLS_BUTTON, 1.0, shown, 0.0, open), [1.0, 1.0, 1.0, shown]);
+            assert_eq!(shortcut_ink(CONTROLS_BUTTON, 0.4, shown, 0.0, open)[3], 0.4 * shown);
         }
-        assert_eq!(shortcut_ink(CONTROLS_BUTTON, 1.0, shortcut_pose(CONTROLS_BUTTON, 0.0).1, 0.0, 0.0), [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(shortcut_ink(CONTROLS_BUTTON, 1.0, shortcut_pose(CONTROLS_BUTTON, 0.0).1, 0.0, 0.0), [1.0, 1.0, 1.0, 0.5]);
         assert_eq!(shortcut_ink(CONTROLS_BUTTON, 1.0, shortcut_pose(CONTROLS_BUTTON, 1.0).1, 0.0, 1.0), [1.0; 4]);
         assert_eq!(shortcut_ink(NOTIFICATIONS_BUTTON, 1.0, 0.0, 0.0, 0.0)[3], 0.0);
     }

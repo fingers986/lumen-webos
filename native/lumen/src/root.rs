@@ -296,6 +296,34 @@ fn uninstall_command(id: &str) -> Option<String> {
     Some(format!("{}; {}; if {present}; then echo kept; else echo gone; fi", remove("dev/remove"), remove("remove")))
 }
 
+fn home_readback_command() -> String {
+    // Stock webOS does not always populate general.defaultApps.home. Read
+    // the running app manager and just the ownership of the physical key.
+    let info = luna_command("luna://com.webos.service.applicationmanager/getAppInfo",
+        json!({"id":"com.webos.app.home", "properties":["id","vendor","type"]}));
+    let overlay = SIDE_APPS[0];
+    let key = r#"const fs = require('fs'); let kind = 'unknown';
+try {
+    const map = JSON.parse(fs.readFileSync('/home/root/.config/lginputhook/keybinds.json', 'utf8'));
+    if (map && typeof map === 'object' && !Array.isArray(map)) {
+        const row = map['773'];
+        if (row == null) kind = 'none';
+        else if ((row.action === 'exec' && row.command === 'sh /var/lib/homehook/home.sh') ||
+            (row.action === 'launch' && row.id === 'com.fingers986.lumen.shortcut.home')) kind = 'dock';
+        else kind = 'remapped';
+    }
+} catch (e) { if (e.code === 'ENOENT') kind = 'none'; }
+console.log('home_key=' + kind);"#;
+    format!(
+        "if [ -f {HOMEHOOK}/home-mount ] || [ -f {HOMEHOOK}/home-takeover ]; then echo home_route=override; \
+         elif [ -r /proc/mounts ]; then if grep -q ' /usr/palm/applications/com.webos.app.home ' /proc/mounts; then \
+         echo home_route=override; else echo home_route=unmounted; fi; fi; \
+         if [ -d {DEV_APPS}/{overlay} ] && [ ! -f {HOMEHOOK}/overlay-dock-off ]; then echo home_dock=on; else echo home_dock=off; fi; \
+         printf 'home_appinfo='; {info} </dev/null 2>/dev/null | tr -d '\\n'; printf '\\n'; \
+         if command -v node >/dev/null 2>&1; then node -e {}; fi", shell_quote(key),
+    )
+}
+
 fn tv_status_command(app_dir: &str, compare_versions: bool) -> Option<String> {
     if app_dir != NATIVE_DIR {
         return None;
@@ -324,6 +352,7 @@ fn tv_status_command(app_dir: &str, compare_versions: bool) -> Option<String> {
             format!("if [ ! -d {scripts} ]; then echo scripts=unshipped; elif [ $m = 1 ]; then echo scripts=missing; {status} fi"),
             web_state_command(),
             format!("[ -f {HOMEHOOK}/home-setup.sh ] && sh {HOMEHOOK}/home-setup.sh state"),
+            home_readback_command(),
             format!("[ -f {HOMEHOOK}/privacy.sh ] && sh {HOMEHOOK}/privacy.sh state"),
             "true".to_string(),
         ]

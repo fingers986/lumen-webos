@@ -19,6 +19,9 @@ const VERIFY_FAILED: &str = "Couldn’t verify the change on the TV";
 pub struct TvState {
     pub scripts: String,
     pub home: String,
+    pub(crate) home_dock: bool,
+    pub(crate) home_key: String,
+    pub(crate) stock_home: bool,
     pub native: String,
     pub power_on: String,
     pub power_on_support: String,
@@ -43,9 +46,20 @@ pub const OVERLAY_FEATURES: [&str; 4] = ["guide", "quick", "saver", "dock"];
 pub fn parse_tv_state(text: &str) -> TvState {
     let field = |name: &str| text.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| key.trim() == name).map_or(String::new(), |(_, value)| value.trim().to_string());
     let number = |name: &str| field(name).parse::<i64>().ok();
+    let stock_home = field("home_route") == "unmounted" && serde_json::from_str::<Value>(&field("home_appinfo"))
+        .ok().is_some_and(|reply| {
+            let app = &reply["appInfo"];
+            reply["returnValue"].as_bool() == Some(true)
+                && app["id"].as_str() == Some("com.webos.app.home")
+                && app["vendor"].as_str().is_some_and(|name| ["LG Electronics", "LG", "LGE"]
+                    .iter().any(|vendor| name.eq_ignore_ascii_case(vendor)))
+        });
     TvState {
         scripts: field("scripts"),
         home: field("home"),
+        home_dock: field("home_dock") == "on",
+        home_key: field("home_key"),
+        stock_home,
         native: field("native"),
         power_on: field("poweron"),
         power_on_support: field("poweron_support"),
@@ -67,6 +81,25 @@ pub fn parse_tv_state(text: &str) -> TvState {
 }
 
 impl TvState {
+    pub(crate) fn dock_uses_home(&self) -> bool {
+        self.home_dock || self.home_key == "dock"
+    }
+
+    pub(crate) fn home_restore_block(&self) -> Option<&'static str> {
+        if self.home_dock {
+            Some("Turn off Dock over apps in Settings > Side Apps before switching to LG Home.")
+        } else if self.home_key == "dock" {
+            Some("Lumen Overlay is still releasing the Home button. Try again in a moment.")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn lg_home_restored(&self) -> bool {
+        self.stock_home && (self.home.is_empty() || self.home == "com.webos.app.home")
+            && self.home_key == "none" && !self.home_dock
+    }
+
     pub fn scripts_ready(&self) -> bool {
         matches!(self.scripts.as_str(), "ok" | "installed")
     }
@@ -371,10 +404,6 @@ impl Live {
     }
 }
 
-pub(crate) fn pending_notice(shared: &Shared) -> Option<String> {
-    shared.lock().ok()?.pending.as_ref()?.notice.clone()
-}
-
 fn begin(live: &mut Live, id: &'static str, notice: Option<String>) -> Option<u64> {
     if live.pending.is_some() { return None; }
     live.job_epoch = live.job_epoch.wrapping_add(1);
@@ -384,8 +413,13 @@ fn begin(live: &mut Live, id: &'static str, notice: Option<String>) -> Option<u6
 }
 
 pub(crate) fn begin_job(shared: &Shared, id: &'static str, notice: Option<String>) -> Option<u64> {
-    let epoch = shared.lock().ok().and_then(|mut live| begin(&mut live, id, notice));
-    if epoch.is_some() { crate::wake(); }
+    let epoch = shared.lock().ok().and_then(|mut live| begin(&mut live, id, notice.clone()));
+    if let Some(epoch) = epoch {
+        crate::post(move |app| {
+            if let Some(text) = notice.as_deref() { app.home.settings_job_wait(epoch, text, crate::ticks()); }
+            app.redraw = true;
+        });
+    }
     // The existing pending notice already explains why a repeated OK does nothing.
     epoch
 }
@@ -418,7 +452,7 @@ fn finish(shared: &Shared, epoch: u64, result: Option<Readback>, text: String, e
     if let Some(had_notice) = shared.lock().ok().and_then(|mut live| complete(&mut live, epoch, result)) {
         crate::post(move |app| {
             let now = crate::ticks();
-            if had_notice { app.home.settings_job_result(&text, error, now); }
+            if had_notice { app.home.settings_job_result(epoch, &text, error, now); }
             else { app.home.toast(&text, error, now); }
             app.redraw = true;
         });
@@ -444,7 +478,7 @@ fn tv_matches(action: &str, raw: &str, state: &TvState) -> bool {
     let see = |key, want: &str| field(raw, key).is_some_and(|v| v.eq_ignore_ascii_case(want));
     match action {
         "nativeOn" => state.home == "com.samrenfrew.lumen.native",
-        "nativeOff" => state.home == "com.webos.app.home",
+        "nativeOff" => state.lg_home_restored(),
         "powerOnOn" => state.power_on == "com.samrenfrew.lumen.native",
         "powerOnOff" => state.power_on == "off",
         "tvInputOn" => state.tv_input == Some(true),
@@ -474,14 +508,63 @@ fn tv_matches(action: &str, raw: &str, state: &TvState) -> bool {
     }
 }
 
+// Script tags are useful in the TV log, not in the toast. Match whole
+// recognized tags so ordinary sentences, titles and URLs keep their colons.
+fn job_notice_text(line: &str) -> String {
+    let line = line.trim();
+    let Some((tag, body)) = line.split_once(':') else { return line.into() };
+    let base = tag.split_once(" (").map_or(tag, |(name, _)| name);
+    let body = body.trim();
+    let named = match base {
+        "lmt" => "Limit ad tracking",
+        "liveplus" => "Live Plus",
+        "overlay guide" => "Guide",
+        "overlay quick" => "Quick Settings",
+        "overlay saver" => "Screensaver",
+        "overlay dock" => "Dock",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return match body {
+            "on" | "off" => format!("{named} turned {body}"),
+            _ => format!("{named}: {body}"),
+        };
+    }
+    let friendly = match (base, body) {
+        ("agreements", "withdrawn") => "Optional LG data agreements withdrawn",
+        ("agreements", "already withdrawn") => "Optional LG data agreements already withdrawn",
+        ("hosts", "unblocked") => "LG ad servers unblocked",
+        ("updates", "blocked from the next restart") => "TV software updates will be blocked after the next restart",
+        ("updates", "allowed from the next restart") => "TV software updates will be allowed after the next restart",
+        ("native-home on", body) if body.starts_with("Home, Exit and Back out of an app open ") => "Home button now opens Lumen",
+        ("native-home off", body) if body.starts_with("LG Home is back") => "Home button now opens LG Home",
+        ("power-on on", body) if body.starts_with("written to ") => "Lumen will open at startup after the next TV restart",
+        ("power-on off", body) if body.starts_with("copy removed;") => "The TV will open its last input after the next restart",
+        _ if !body.is_empty() && matches!(base, "lg-home" | "native-home" | "native-home on" | "native-home off"
+            | "power-on" | "power-on on" | "power-on off" | "tv-input" | "retire-web" | "retire-side"
+            | "saver-mount" | "saver-mount on" | "saver-mount off" | "agreements" | "agreements restore"
+            | "hosts" | "services" | "updates") => body,
+        _ => return line.into(),
+    };
+    let mut chars = friendly.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
 fn job_result(id: &str, out: Result<String, String>) -> (String, bool) {
     let clean = |text: String| {
-        let text = if id == "lg-home" { text.strip_prefix("lg-home:").unwrap_or(&text).trim() } else { &text };
+        let text = job_notice_text(&text);
         if text.chars().count() > 145 { format!("{}…", text.chars().take(144).collect::<String>()) }
         else { text.to_string() }
     };
     match out {
         Ok(text) => {
+            if let Some(reply) = text.lines().find_map(|line| line.trim().strip_prefix("agreements restore:")) {
+                // The legacy script prints a service reply, not user-facing text.
+                let acknowledged = serde_json::from_str::<Value>(reply.trim()).ok()
+                    .is_some_and(|v| v["returnValue"].as_bool() == Some(true));
+                return if acknowledged { ("Optional LG data agreements restored".into(), false) }
+                    else { ("Could not restore optional LG data agreements".into(), true) };
+            }
             let last = text.lines().map(str::trim).filter(|l| !l.is_empty()).last()
                 .unwrap_or(if id == "lg-home" { "Could not open LG Home" } else { "Done" });
             let lower = last.to_lowercase();
@@ -538,7 +621,13 @@ fn verify_job(shared: Shared, epoch: u64, dir: String, verify: Verify, command: 
                     // once more before reporting an unconfirmed change. Never rerun the command.
                     return delay_verification(shared, epoch, dir, Verify::Tv(action), command);
                 }
-                let (text, error) = verified_result(command, matches);
+                let (text, error) = if action == "nativeOff" && !command.1 {
+                    if matches { ("LG Home restored".into(), false) }
+                    else if let Some(why) = state.as_ref().and_then(TvState::home_restore_block) { (why.into(), true) }
+                    else if state.as_ref().is_some_and(|s| s.stock_home && s.home_key == "remapped") {
+                        ("LG Home is back, but LG Input Hook still remaps the Home button.".into(), true)
+                    } else { verified_result(command, matches) }
+                } else { verified_result(command, matches) };
                 finish(&shared, epoch, Some(Readback::Tv(state)), text, error);
             });
         }
@@ -649,6 +738,30 @@ lg-home: LG Home opened
     }
 
     #[test]
+    fn script_notices_hide_tags_without_losing_outcomes() {
+        for (raw, expected, error) in [
+            ("overlay quick: off", "Quick Settings turned off", false),
+            ("lmt: on", "Limit ad tracking turned on", false),
+            ("liveplus: the TV refused", "Live Plus: the TV refused", true),
+            ("native-home off: LG Home is back (native)", "Home button now opens LG Home", false),
+            ("native-home: the mount failed", "The mount failed", true),
+            ("agreements: withdrawn", "Optional LG data agreements withdrawn", false),
+            ("retire-web: could not uninstall", "Could not uninstall", true),
+            ("Could not register Lumen: install a Native package", "Could not register Lumen: install a Native package", true),
+        ] {
+            assert_eq!(job_result("setting", Ok(format!("debug\n{raw}"))), (expected.into(), error), "{raw}");
+        }
+        for (raw, expected, error) in [
+            (r#"agreements restore: {"returnValue":true}"#, "Optional LG data agreements restored", false),
+            (r#"agreements restore: {"returnValue":false,"errorCode":42}"#, "Could not restore optional LG data agreements", true),
+        ] {
+            assert_eq!(job_result("privacy-agreements", Ok(raw.into())), (expected.into(), error));
+        }
+        assert_eq!(job_result("setting", Err("privacy transport: timed out".into())),
+            ("privacy transport: timed out".into(), true));
+    }
+
+    #[test]
     fn presence_alone_is_not_an_install_verification() {
         let present = read_tv_state("scripts=installed").unwrap();
         assert!(present.scripts_ready());
@@ -670,6 +783,25 @@ lg-home: LG Home opened
             assert!(scripts_result(true, state).1);
         }
         assert_eq!(scripts_result(false, None), ("Couldn’t verify TV script installation".into(), true));
+    }
+
+    #[test]
+    fn lg_home_verification_uses_stock_app_and_free_key_even_when_default_app_is_blank() {
+        let stock = concat!("scripts=installed\nhome=\nhome_route=unmounted\n",
+            "home_appinfo={\"returnValue\":true,\"appInfo\":{\"id\":\"com.webos.app.home\",",
+            "\"type\":\"flutter\",\"vendor\":\"LG Electronics\"}}\n");
+        let raw = format!("{stock}home_key=none\nhome_dock=off\n");
+        assert!(tv_matches("nativeOff", &raw, &parse_tv_state(&raw)));
+        for raw in [
+            stock.to_string(), format!("{stock}home_key=dock\n"), format!("{stock}home_key=remapped\n"),
+            raw.replace("home_dock=off", "home_dock=on"),
+            raw.replace("home_route=unmounted", "home_route=override"),
+            raw.replace("LG Electronics", "Lumen"),
+            raw.replace("home=\n", "home=com.samrenfrew.lumen.native\n"),
+            "scripts=installed\nhome=com.webos.app.home\n".into(),
+        ] {
+            assert!(!tv_matches("nativeOff", &raw, &parse_tv_state(&raw)), "{raw}");
+        }
     }
 
     #[test]

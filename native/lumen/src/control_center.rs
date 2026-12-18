@@ -354,7 +354,23 @@ struct Menu {
     tile_ink: Spring,
     recede: Vec<Spring>,
     return_focus: Option<Anim>,
+    landing: Option<MenuLanding>,
     ends_at: Option<u32>,
+}
+
+struct MenuLanding {
+    start: u32,
+    size: [Spring; 2],
+}
+
+impl MenuLanding {
+    fn started(&self, now: u32) -> bool { now.wrapping_sub(self.start) as i32 >= 0 }
+
+    fn at(&self, now: u32) -> Option<[f32; 2]> {
+        self.started(now).then(|| self.size.map(|s| {
+            if s.busy(now) { s.at(now) } else { s.target() }
+        }))
+    }
 }
 
 impl Menu {
@@ -364,9 +380,20 @@ impl Menu {
             return (1.0 + (OPTION_LIFT - 1.0) * f, f);
         }
         let tile = self.tile_ink.at(now).clamp(0.0, 1.0);
-        let focus = self.return_focus.as_ref().map_or(f, |focus| focus.at(now));
+        let focus = if self.landing.as_ref().is_some_and(|landing| landing.started(now)) {
+            self.return_focus.as_ref().map_or(f, |focus| focus.at(now))
+        } else { f };
         let lift = OPTION_LIFT + (FOCUS_LIFT - OPTION_LIFT) * tile;
         (1.0 + (lift - 1.0) * focus, focus)
+    }
+
+    fn row_extent(&self, index: usize, hw: f32, hh: f32, place: &Place, lift: f32, now: u32) -> (f32, f32) {
+        if index == self.chosen {
+            if let Some([w, h]) = self.landing.as_ref().and_then(|landing| landing.at(now)) {
+                return (w * place.sx, h * place.sy);
+            }
+        }
+        focused_extent(2.0 * hw * place.sx, 2.0 * hh * place.sy, lift, PressShape::Bar)
     }
 }
 
@@ -1333,7 +1360,7 @@ impl ControlCenter {
         let mut ink = Spring::still(0.0);
         ink.to_after(140.0 + l.cc_menu_stagger * 2.0, 1.0, 220.0, 0.0, now);
         let beads = (0..n).map(|i| Bead::still(if i == chosen { 1.0 } else { 0.0 })).collect();
-        self.menu = Some(Menu { cell, options: list, picture_signal, option_scale, width, input_icons: Vec::new(), index: chosen, chosen, beads, arrive, tile, home, ink, tile_ink, recede, return_focus: None, ends_at: None });
+        self.menu = Some(Menu { cell, options: list, picture_signal, option_scale, width, input_icons: Vec::new(), index: chosen, chosen, beads, arrive, tile, home, ink, tile_ink, recede, return_focus: None, landing: None, ends_at: None });
     }
 
     fn close_menu(&mut self, pick: bool, now: u32) -> Outcome {
@@ -1373,12 +1400,30 @@ impl ControlCenter {
             s.to_after(start, 0.0, ms, 0.0, now);
             rows_done = rows_done.max(start + ms);
         }
+        // Animate the painted size, not an unfocused box with focus added
+        // later. The destination already includes the actual parent's focus.
+        let start = now.wrapping_add(wait as u32);
+        let (from_lift, from_focus) = menu.lift_and_focus(menu.chosen, start);
+        let (from_w, from_h) = focused_extent(2.0 * menu.tile[2].at(start), 2.0 * menu.tile[3].at(start),
+            from_lift, PressShape::Bar);
+        let [w, h] = [2.0 * menu.home[2], 2.0 * menu.home[3]];
+        let (to_w, to_h) = focused_extent(w, h, control_focus_lift(w, h, parent_focus), PressShape::for_button(w, h));
+        // Fold any remaining confirm press into the starting size, so its
+        // release spring can't add a second bounce during the landing.
+        let p = menu.beads[menu.chosen].press.at(start)
+            .max(self.physical_press.sample_for((1, menu.chosen), start) * l.row_press_depth);
+        let (px, py) = PressShape::Bar.axes(p);
+        let mut size = [Spring::still(from_w * px), Spring::still(from_h * py)];
+        size[0].to(to_w, l.cc_return_ms, l.cc_menu_bounce, start);
+        size[1].to(to_h, l.cc_return_ms, l.cc_menu_bounce, start);
+        menu.landing = Some(MenuLanding { start, size });
+        // The other rows keep their original return anchor and timing.
         for (s, to) in menu.tile.iter_mut().zip(menu.home) {
             s.to_after(wait, to, l.cc_return_ms, l.cc_menu_bounce, now);
         }
         menu.tile_ink.to_after(wait + 120.0, 1.0, 200.0, 0.0, now);
-        let mut focus = Anim::still(menu.beads[menu.chosen].lift.at(now));
-        focus.go(parent_focus, (wait + l.cc_return_ms * 0.65).max(1.0), &EASE, now);
+        let mut focus = Anim::still(from_focus);
+        focus.go(parent_focus, (l.cc_return_ms * 0.65).max(1.0), &EASE, start);
         menu.return_focus = Some(focus);
         for (i, s) in menu.recede.iter_mut().enumerate() {
             s.to_after(wait + 40.0 + i as f32 * 14.0, 0.0, 320.0, l.cc_cell_wobble, now);
@@ -1761,11 +1806,12 @@ impl ControlCenter {
             .enumerate()
             .map(|(j, &(cx, cy, hw, hh, a))| {
                 let bead = &menu.beads[j];
-                let p = bead.press.at(now).max(self.physical_depth((1, j), now));
+                let landing = j == menu.chosen && menu.landing.as_ref().is_some_and(|landing| landing.started(now));
+                let p = if landing { 0.0 } else { bead.press.at(now).max(self.physical_depth((1, j), now)) };
                 let (lift, f) = menu.lift_and_focus(j, now);
                 let (x, y) = place.at(left + cx, top + cy);
                 let (sx, sy) = PressShape::Bar.axes(p);
-                let (w, h) = focused_extent(2.0 * hw * place.sx, 2.0 * hh * place.sy, lift, PressShape::Bar);
+                let (w, h) = menu.row_extent(j, hw, hh, place, lift, now);
                 let content = [w / 2.0, h / 2.0];
                 (Shape { cx: x, cy: y, hw: content[0] * sx, hh: content[1] * sy, radius: 0.0, focus: f.clamp(0.0, 1.0), alpha: a * shown, list: false, tail: (0.0, 0.0), swell: (0.0, 0.0) }, content)
             })
@@ -2642,14 +2688,49 @@ mod tests {
                 let menu = p.menu.as_ref().unwrap();
                 let end = menu.ends_at.unwrap();
                 let (lift, focus) = menu.lift_and_focus(menu.chosen, end);
-                assert!((lift - FOCUS_LIFT).abs() < 0.001);
+                let [w, h] = [2.0 * menu.home[2], 2.0 * menu.home[3]];
+                let parent_lift = control_focus_lift(w, h, 1.0);
                 assert!((focus - 1.0).abs() < 0.001);
+                let expected = focused_extent(w, h, parent_lift, PressShape::for_button(w, h));
+                let unit = Place { ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0 };
+                assert_eq!(menu.row_extent(menu.chosen, w / 2.0, h / 2.0, &unit, lift, end), expected);
                 p.settle(end);
                 let focused = cell_index(p.grid, Cell::Picture);
                 assert_eq!(p.focused_bead(), (0, focused));
                 assert_eq!(p.beads[focused].lift.at(end), 1.0);
             }
         }
+    }
+
+    #[test]
+    fn the_return_spring_targets_the_focused_size_without_replaying_panel_open() {
+        let mut p = panel();
+        let look = p.look.clone();
+        let close = 2000;
+        p.open_menu(Cell::Picture, 10);
+        let menu = p.menu.as_ref().unwrap();
+        let old = menu.tile;
+        let [w, h] = [2.0 * menu.home[2], 2.0 * menu.home[3]];
+        let from_lift = menu.lift_and_focus(menu.chosen, close).0;
+        let from = focused_extent(2.0 * old[2].at(close), 2.0 * old[3].at(close), from_lift, PressShape::Bar);
+        let to = focused_extent(w, h, control_focus_lift(w, h, 1.0), PressShape::Bar);
+        p.close_menu(false, close);
+        let m = p.menu.as_ref().unwrap();
+        let landing = m.landing.as_ref().unwrap();
+        assert_eq!(landing.at(close), Some([from.0, from.1]));
+        assert_eq!(landing.at(close + 1000), Some([to.0, to.1]));
+        for axis in 0..2 {
+            let mut expected = Spring::still([from.0, from.1][axis]);
+            expected.to([to.0, to.1][axis], look.cc_return_ms, look.cc_menu_bounce, close);
+            let mut original = old[axis + 2];
+            original.to(m.home[axis + 2], look.cc_return_ms, look.cc_menu_bounce, close);
+            for delay in [0, 70, 170, 280, 500] {
+                assert_eq!(landing.size[axis].at(close + delay), expected.at(close + delay));
+                assert_eq!(m.tile[axis + 2].at(close + delay), original.at(close + delay));
+            }
+        }
+        assert!((close..close + 500).any(|now| landing.at(now).unwrap()[0] < to.0),
+            "the tile overshoots the focused size, rather than landing at the smaller unfocused size");
     }
 
     #[test]

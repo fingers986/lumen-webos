@@ -24,7 +24,7 @@ const SCRIPTS_INSTALLED: &str = "Installed";
 const NEEDS_SCRIPTS: &str = "Install the TV scripts first, in Settings > System > TV scripts. ";
 const IMMICH_SOURCES: [(&str, &str); 5] = [("immich:recent", "Recent"), ("immich:recent-people", "Recent, with people"), ("immich:memories", "On this day"), ("immich:favorites", "Favourites"), ("immich:all", "All photos")];
 const SIDE_DESCRIPTIONS: [&str; 1] = [
-    "One app for the Guide over Live TV, Quick Settings on the gear, your screensaver photos over the app you are in, and the Dock on Home. Switch each on or off below. Off removes it from the TV.",
+    "One app for the Guide over Live TV, Quick Settings on the gear, your screensaver photos over the app you are in, and the Dock on Home. Switch each feature on or off below. Select this row to install or uninstall the app.",
 ];
 const OVERLAY_ROWS: [(&str, &str, &str); 4] = [
     ("overlay-guide", "Guide over Live TV", "LIST opens Now and Next over Live TV, GUIDE the full guide. Off leaves LIST to the TV, and GUIDE opens Lumen's Guide."),
@@ -385,7 +385,16 @@ fn tv_rows(r: &mut Rows, facts: &Facts) {
     let on_off = |v: &str| (if v == "on" { "On" } else if v == "off" { "Off" } else { "Not on this TV" }).to_string();
     let lumen_home = tv.is_some_and(|t| LUMEN_IDS.contains(&t.home.as_str()));
     let native_why = tv.map_or("", TvState::native_why);
-    r.action("tv-home", Group::Tv, "Home button opens", format!("{pre}{}", if !native_why.is_empty() && !lumen_home { native_why } else { "Which app LG's own Home routes open: the Home button, Exit, and Back out of an app. Lumen's LG Home button still opens LG Home. LG Input Hook can keep its Home mapping." }), shown("tv-home", (if lumen_home { "Lumen" } else if !native_why.is_empty() { "Not available" } else { "LG Home" }).into()));
+    let dock_home = tv.is_some_and(TvState::dock_uses_home);
+    let home_label = if dock_home { "Lumen (Dock)" } else if lumen_home { "Lumen" }
+        else if !native_why.is_empty() { "Not available" }
+        else if tv.is_some_and(TvState::lg_home_restored) { "LG Home" }
+        else { "Not verified" };
+    let home_help = tv.and_then(TvState::home_restore_block).unwrap_or_else(|| {
+        if !native_why.is_empty() && !lumen_home { native_why }
+        else { "Which app LG's own Home routes open. A separate Home button mapping in LG Input Hook can take priority." }
+    });
+    r.action("tv-home", Group::Tv, "Home button opens", format!("{pre}{home_help}"), shown("tv-home", home_label.into()));
     let power_why = tv.map_or("", TvState::power_on_why);
     let power_lumen = tv.is_some_and(|t| LUMEN_IDS.contains(&t.power_on.as_str()));
     let pending = tv.is_some_and(TvState::power_on_pending);
@@ -425,7 +434,7 @@ fn side_rows(r: &mut Rows, facts: &Facts) {
             _ if facts.busy == option => WORKING.to_string(),
             _ if facts.side_failed => "Could not check".into(),
             None => "Checking".into(),
-            Some(Some(version)) => format!("On, {version}"),
+            Some(Some(version)) => format!("Installed, {version}"),
             Some(None) => "Needs installation".into(),
         };
         r.action(option, Group::SideApps, side_title(id), SIDE_DESCRIPTIONS[at].into(), value);
@@ -456,7 +465,7 @@ fn side_rows(r: &mut Rows, facts: &Facts) {
         } else {
             "Up to date".into()
         };
-        r.action("side-update", Group::SideApps, "Update side apps", "Gets the newest version of each side app that is on, from Lumen's releases on GitHub (the ones the Homebrew Channel lists), and installs it.".into(), value);
+        r.action("side-update", Group::SideApps, "Update side apps", "Gets the newest version of each installed side app, from Lumen's releases on GitHub (the ones the Homebrew Channel lists), and installs it.".into(), value);
     }
 }
 
