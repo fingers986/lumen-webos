@@ -191,12 +191,6 @@ fn notice_capture_rect(shapes: &[Shape], bend: f32, magnify: f32, merge: f32) ->
     (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
-/// A stationary viewport still fades the sides with remaining scroll room.
-pub(crate) fn scroll_sides(offset: f32, end: f32) -> [bool; 2] {
-    const EPS: f32 = 0.001;
-    [end > EPS && offset > EPS, end > EPS && offset < end - EPS]
-}
-
 fn scroll_fade_edges((x, y, w, h): (f32, f32, f32, f32), depth: f32, [above, below]: [bool; 2])
     -> ((f32, f32, f32, f32), [f32; 4])
 {
@@ -1050,6 +1044,79 @@ impl Draw {
     }
 }
 
+/// The complete scene behind an open Home folder. Keep the downsample chain
+/// allocated while the folder is active; changing its focus does not allocate
+/// new frame-sized textures.
+#[derive(Default)]
+pub(crate) struct GridBackdrop {
+    captured: Tex,
+    chain: Vec<Tex>,
+    scratch: Tex,
+}
+
+impl GridBackdrop {
+    fn target(d: &Draw, t: &mut Tex, w: i32, h: i32) {
+        if t.tex == 0 || t.w != w || t.h != h {
+            d.gfx.free(t);
+            *t = d.gfx.blank(w, h);
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.captured.bytes() + self.scratch.bytes() + self.chain.iter().map(|t| t.bytes()).sum::<usize>()
+    }
+
+    pub(crate) fn clear(&mut self, d: &Draw) {
+        d.gfx.free(&mut self.captured);
+        d.gfx.free(&mut self.scratch);
+        d.gfx.free_all(std::mem::take(&mut self.chain));
+    }
+
+    pub(crate) fn paint(&mut self, d: &Draw, opacity: f32) -> Option<GlassScene> {
+        let uv = d.gfx.capture_screen(&mut self.captured, [0.0, 0.0, DESIGN_W, DESIGN_H])?;
+        // Match Home's wallpaper veil: start at half-resolution, then apply
+        // the same downsampling, pass count and texel reach. Folder dimming
+        // is already in the source image; do not tint it a second time.
+        let levels = d.look.veil_halvings as usize;
+        while self.chain.len() > levels + 1 {
+            if let Some(mut t) = self.chain.pop() { d.gfx.free(&mut t); }
+        }
+        self.chain.resize(levels + 1, Tex::default());
+        let mut prior = self.captured;
+        for (i, target) in self.chain.iter_mut().enumerate() {
+            Self::target(d, target, (prior.w / 2).max(1), (prior.h / 2).max(1));
+            if target.tex == 0 {
+                d.gfx.into_screen();
+                d.blend_over(GL_ZERO, GL_ONE);
+                return None;
+            }
+            unsafe { glDisable(GL_BLEND); }
+            d.gfx.stretched_over(target);
+            if i == 0 {
+                // A direct screen capture may be bottom-up; normalize once.
+                d.copy_whole(prior, uv[0], uv[1], uv[2], uv[3]);
+            } else {
+                d.copy_whole(prior, 1.0, 1.0, 0.0, 0.0);
+            }
+            prior = *target;
+        }
+        Self::target(d, &mut self.scratch, prior.w, prior.h);
+        if self.scratch.tex == 0 {
+            d.gfx.into_screen();
+            d.blend_over(GL_ZERO, GL_ONE);
+            return None;
+        }
+        for _ in 0..d.look.veil_passes as i32 {
+            d.draw_blur_pass(prior, &self.scratch, (1.0 / prior.w as f32, 0.0), 1.0);
+            d.draw_blur_pass(self.scratch, &prior, (0.0, 1.0 / prior.h as f32), 1.0);
+        }
+        d.gfx.into_screen();
+        d.blend_over(GL_ZERO, GL_ONE);
+        d.copy_layer(prior, (1.0, 1.0, 0.0, 0.0), 1.0, false, false, opacity);
+        Some((prior, [1.0, 1.0, 0.0, 0.0]))
+    }
+}
+
 #[cfg(test)]
 mod panel_blur_tests {
     use super::*;
@@ -1100,7 +1167,7 @@ mod panel_blur_tests {
 
 #[cfg(test)]
 mod scroll_fade_tests {
-    use super::{scroll_fade_edges, scroll_sides, DEFAULT_SCROLL_FADE};
+    use super::{scroll_fade_edges, DEFAULT_SCROLL_FADE};
     const CORE: (f32, f32, f32, f32) = (10.0, 170.0, 820.0, 720.0);
 
     #[test]
@@ -1110,21 +1177,6 @@ mod scroll_fade_tests {
         assert_eq!(fade, [130.0, 930.0, 40.0, 40.0]);
         assert_eq!(fade[0] + fade[2], CORE.1);
         assert_eq!(fade[1] - fade[3], CORE.1 + CORE.3);
-    }
-
-    #[test]
-    fn stopped_scroll_retains_only_the_sides_with_more_rows() {
-        for (pos, end, expected) in [(0.0, 11.0, [false, true]),
-            (3.0, 11.0, [true, true]), (11.0, 11.0, [true, false]),
-            (0.0, 0.0, [false, false]), (10.9995, 11.0, [true, false])]
-        {
-            let (outer, fade) = scroll_fade_edges(CORE, 40.0, scroll_sides(pos, end));
-            assert_eq!([fade[2] > 0.0, fade[3] > 0.0], expected);
-            assert_eq!(fade[0] + fade[2], CORE.1);
-            assert_eq!(fade[1] - fade[3], CORE.1 + CORE.3);
-            assert_eq!(outer.1, if expected[0] { 130.0 } else { 170.0 });
-            assert_eq!(outer.1 + outer.3, if expected[1] { 930.0 } else { 890.0 });
-        }
     }
 
     #[test]

@@ -487,6 +487,25 @@ fn strip_from_folders(config: &mut serde_json::Map<String, Value>, id: &str) {
     }
 }
 
+fn set_folder_order(config: &mut serde_json::Map<String, Value>, name: &str, order: &[String]) -> bool {
+    let Some(ids) = config.get_mut("folders").and_then(Value::as_array_mut)
+        .and_then(|all| all.iter_mut().find(|f| f["name"].as_str() == Some(name)))
+        .and_then(|folder| folder["appIds"].as_array_mut()) else { return false; };
+    let visible: HashSet<&str> = order.iter().map(String::as_str).collect();
+    if visible.len() != order.len()
+        || ids.iter().filter(|v| v.as_str().is_some_and(|id| visible.contains(id))).count() != order.len()
+        || !visible.iter().all(|id| ids.iter().any(|v| v.as_str() == Some(*id)))
+    { return false; }
+    // Keep unavailable apps at their original slots; never drop or add a member.
+    let mut ordered = order.iter();
+    for id in ids {
+        if id.as_str().is_some_and(|id| visible.contains(id)) {
+            *id = json!(ordered.next().expect("same number of visible folder apps"));
+        }
+    }
+    true
+}
+
 fn move_app_to_folder(config: &mut serde_json::Map<String, Value>, id: &str, name: &str, create: bool) -> bool {
     let existing = config.get("folders").and_then(Value::as_array)
         .and_then(|all| all.iter().find(|f| f["name"].as_str() == Some(name)));
@@ -913,6 +932,7 @@ impl App {
             }),
             Action::FolderAdd(id, name) => self.edit_settings(|c| { move_app_to_folder(c, &id, &name, false); }),
             Action::FolderOut(id) => self.edit_settings(|c| strip_from_folders(c, &id)),
+            Action::FolderOrder(name, order) => self.edit_settings(|c| { set_folder_order(c, &name, &order); }),
             Action::RenameFolder(name) => self.open_folder_name_editor(name, false),
             Action::NewFolder(id) => self.open_folder_name_editor(id, true),
             Action::Uninstall(id) => {
@@ -3349,6 +3369,18 @@ mod tests {
         strip_from_folders(saved.as_object_mut().unwrap(), "x");
         assert_eq!(saved["folders"], json!([]));
         assert_eq!(saved["appIds"], json!(["a","b","c"]));
+    }
+
+    #[test]
+    fn folder_order_saves_only_visible_slots_and_preserves_membership() {
+        let mut config = json!({"appIds":["folder:Tools"],"folders":[{"name":"Tools","appIds":["a","unavailable","b"]}]});
+        let c = config.as_object_mut().unwrap();
+        assert!(set_folder_order(c, "Tools", &["b".into(), "a".into()]));
+        assert_eq!(c["folders"][0]["appIds"], json!(["b","unavailable","a"]));
+        assert_eq!(c["appIds"], json!(["folder:Tools"]));
+        assert!(!set_folder_order(c, "Tools", &["a".into(), "missing".into()]));
+        assert!(!set_folder_order(c, "Tools", &["a".into(), "a".into()]));
+        assert_eq!(c["folders"][0]["appIds"], json!(["b","unavailable","a"]));
     }
 
     #[test]

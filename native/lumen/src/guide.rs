@@ -2,7 +2,7 @@ use crate::liquid::{focus_row, FocusSet, PressShape};
 use crate::anim::{Anim, ButtonPress, InkFades, INK_FADE_MS, Spring, EASE_OUT, EASE_SCROLL};
 use crate::card::{Card, GRID_CARD, GUIDE_CARD};
 use crate::clock::clock_text;
-use crate::draw::{scroll_sides, Draw, Plate, Style};
+use crate::draw::{Draw, Plate, Style};
 use crate::ffi::*;
 use crate::gfx::{DESIGN_H, DESIGN_W};
 use crate::home::Key;
@@ -872,12 +872,10 @@ impl Guide {
         let (in_view, _) = self.list_window();
         let top = self.scroll.at(now);
         let rows = rows_in_view(top, in_view, live.channels.len());
-        d.clip_scroll((view_x, view_y, view_w, view_h),
-            scroll_sides(top, live.channels.len().saturating_sub(in_view) as f32));
+        d.clip_scroll((view_x, view_y, view_w, view_h), [true; 2]);
         let order: Vec<usize> = rows.clone().filter(|&i| i != self.at).chain(rows.filter(|&i| i == self.at)).collect();
         for i in order {
             let y = view_y + 12.0 + (i as f32 - top) * ROW_STEP;
-            if y >= view_y + view_h || y + ROW_H <= view_y { continue; }
             let [x, y, w, h] = self.draw_row(d, now, live, t, clock, i, (row_x, y, row_w));
             let l = x.max(view_x);
             let r = (x + w).min(view_x + view_w);
@@ -1093,11 +1091,10 @@ impl Guide {
         let top = self.scroll.at(now);
         let clip_y = Some([FG_TOP, FG_TOP + 570.0]);
         let full_view = (EDGE - 30.0, FG_TOP, DESIGN_W - 2.0 * EDGE + 60.0, 570.0);
-        d.clip_scroll(full_view, scroll_sides(top, live.channels.len().saturating_sub(FG_IN_VIEW) as f32));
+        d.clip_scroll(full_view, [true; 2]);
         for i in rows_in_view(top, FG_IN_VIEW, live.channels.len()) {
             let c = &live.channels[i];
             let y = FG_TOP + 10.0 + (i as f32 - top) * FG_STEP;
-            if y >= FG_TOP + full_view.3 || y + FG_ROW_H <= FG_TOP { continue; }
             let is_at = i == self.at;
             let p = self.button_press.sample_for(PressTarget::Channel(channel_key(&c.id)), now) * d.look.row_press_depth;
             let (sx, sy) = PressShape::Bar.axes(p);
@@ -1446,6 +1443,23 @@ mod tests {
         live.channels = (1..=3).map(channel).collect();
         live.listings = [("1_1_1".to_string(), listing)].into();
         live
+    }
+
+    #[test]
+    fn listing_and_schedule_focus_faces_fit_between_the_fade_shoulders() {
+        for (count, view_h, pad, step, h) in [
+            (IN_VIEW, 804.0, 12.0, ROW_STEP, ROW_H),
+            (OVER_IN_VIEW, OVER_ROWS_VIEW.3, 12.0, ROW_STEP, ROW_H),
+            (FG_IN_VIEW, 570.0, 10.0, FG_STEP, FG_ROW_H),
+        ] {
+            // Above the default lift overshoot; include the most expansive
+            // permitted press rebound and one display-independent AA pixel.
+            let (_, lift) = PressShape::Bar.focus_axes(200.0, h, 1.10);
+            let (_, press) = PressShape::Bar.axes(-0.015);
+            let over = h * (lift * press - 1.0) / 2.0 + 1.0;
+            assert!(pad > over);
+            assert!(pad + (count - 1) as f32 * step + h + over < view_h);
+        }
     }
 
     #[test]

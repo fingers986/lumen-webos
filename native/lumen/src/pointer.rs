@@ -298,6 +298,10 @@ impl ReorderDrag {
         self.settling.as_ref().is_some_and(|(_, anim)| anim.iter().any(|a| a.busy(now)))
     }
 
+    pub(crate) fn settling_tile(&self, tile: u64, now: u32) -> bool {
+        self.settling.as_ref().is_some_and(|(id, anim)| *id == tile && anim.iter().any(|a| a.busy(now)))
+    }
+
     pub(crate) fn centre(&self, tile: u64, base: [f32; 2], picked: bool, now: u32) -> [f32; 2] {
         if let Some((_, centre)) = self.carried.filter(|_| picked) { return centre; }
         self.settling.as_ref().filter(|(id, _)| *id == tile).map_or(base, |(_, a)| {
@@ -323,11 +327,6 @@ pub(crate) fn reorder_slot([x, y]: [f32; 2], [l, t, w, h]: [f32; 4], [top, botto
     let (cx, cy) = (l + w * 0.5, t + h * 0.5);
     (cy - 0.25 * h >= top) && (cy + 0.25 * h <= bottom)
         && (x - cx).abs() <= w * 0.40 && (y - cy).abs() <= h * 0.36
-}
-
-pub(crate) fn draw_reorder_slot(d: &crate::draw::Draw, [x, y, w, h]: [f32; 4], radius: f32, alpha: f32) {
-    d.fill(x, y, w, h, radius, [1.0, 1.0, 1.0, 0.42 * alpha]);
-    d.fill(x + 3.0, y + 3.0, w - 6.0, h - 6.0, radius - 3.0, [0.08, 0.08, 0.08, 0.68 * alpha]);
 }
 
 /// Substitute a transparent SDL cursor without disabling pointer events.
