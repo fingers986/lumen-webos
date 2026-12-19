@@ -1,4 +1,4 @@
-use crate::anim::{tile_reorder_angle, Anim, ButtonPress, InkFades, INK_FADE_MS, Spring, TileTap, EASE_OUT, EASE_SCROLL};
+use crate::anim::{Anim, ButtonPress, InkFades, INK_FADE_MS, Spring, TileTap, TileWobble, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
 use crate::draw::{scroll_sides, DEFAULT_SCROLL_FADE, decoded, Decoded, Draw, Plate, Style};
 use crate::ffi::*;
@@ -10,6 +10,7 @@ use crate::settings_options::{self as opts, cities_in, group_named, City, Facts,
 use crate::settings_tv::{self as tv, Shared};
 use crate::text::Shadow;
 use crate::thumbs::Thumbs;
+use crate::tile_motion::{set_tile_lift, APP_TILE_FOCUS_SCALE};
 use crate::{root, store};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -44,6 +45,7 @@ const DESCRIPTION_W: f32 = 540.0;
 const DESCRIPTION_LINE: f32 = 26.0 * 1.45;
 const DESCRIPTION_TOP: f32 = CARD_TOP + CARD + 40.0;
 const DESCRIPTION_BOTTOM: f32 = VIEW_TOP + VIEW_H;
+const SETTINGS_FOCUS_GRAY: f32 = 240.0 / 255.0;
 const SETTINGS_REST_FILL: f32 = 0.09 * 0.50;
 const SETTINGS_DONE_FILL: f32 = 0.12;
 const FOCUS_SHADOW: [f32; 3] = [8.0, 36.0, 0.18];
@@ -62,7 +64,6 @@ const GRID_VIEW_H: f32 = 720.0;
 const GRID_PAD: f32 = 16.0;
 const GRID_GAP: f32 = 40.0;
 const GRID_STEP: f32 = TILE_H + 22.0 + 18.0 * 2.4 + GRID_GAP;
-const LIFT: f32 = 1.14;
 const GRID_MOVE_MS: f32 = 260.0;
 const GRID_SWAY_STOP_MS: u32 = 190;
 const SHADOW_REST: [f32; 3] = [8.0, 16.0, 0.30];
@@ -82,11 +83,14 @@ const WP_VIEW_PAD: f32 = 4.0;
 const WP_VIEW_H: f32 = 2.0 * WP_ROW_STEP + WP_ROW_END + WP_VIEW_PAD;
 const WP_FOCUS_ROOM: f32 = 13.0;
 const WP_EDGE_FADE: f32 = DEFAULT_SCROLL_FADE;
-const GRID_TOP_FADE_CORE: f32 = CONTENT_TOP + 5.0;
-const WP_FADE_TOP: f32 = GRID_TOP_FADE_CORE - WP_EDGE_FADE;
+// Restore Wallpaper's old physical top cut (y ≈ 204 on the 1080p
+// canvas) for all these grids. The crossing-row fade is still 40 px.
+const TILE_GRID_FADE_TOP: f32 = CONTENT_TOP - 22.0;
+const TILE_GRID_FADE_CORE: f32 = TILE_GRID_FADE_TOP + DEFAULT_SCROLL_FADE;
+const GRID_SEATED_TOP: f32 = CONTENT_TOP - 7.0;
 const WP_PREVIOUS_END: f32 = WP_GRID_TOP + WP_VIEW_PAD - (WP_ROW_STEP - WP_ROW_END);
 const WP_NEXT_TOP: f32 = WP_GRID_TOP + 3.0 * WP_ROW_STEP;
-const GRID_VIEW: [f32; 2] = [CONTENT_TOP - 22.0, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD];
+const GRID_VIEW: [f32; 2] = [TILE_GRID_FADE_TOP, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD];
 const CONTENT_SWAP_MS: f32 = 220.0;
 const KEY_W: f32 = 72.0;
 const KEY_H: f32 = 64.0;
@@ -98,7 +102,7 @@ const FOLDER_NAME_ENTRY: &str = "folder-name";
 const FOLDER_NAME_ICON: &str = "M3.5 7.5q0-2 2-2h4l2 2.5h7q2 0 2 2v7q0 2-2 2h-13q-2 0-2-2z";
 const HINT_SELECT: &str = "OK adds or removes an item · Select Reorder to move items · Back returns";
 const HINT_REORDER: &str = "OK picks up or drops an item · Select Done to finish";
-const HINT_HOLDING: &str = "Arrows move it · OK puts it down · Back cancels";
+const HINT_HOLDING: &str = "Remote or arrows move it · OK puts it down · Back cancels";
 const HINT_WALLPAPER: &str = "Left and right change category · OK picks or unpicks · Back returns";
 const WALLPAPER_CATEGORIES: [&str; 2] = ["Landscapes", "Art"];
 const IMMICH_SOURCES: [(&str, &str); 5] = [("immich:recent", "Recent"), ("immich:recent-people", "Recent, with people"), ("immich:memories", "On this day"), ("immich:favorites", "Favourites"), ("immich:all", "All photos")];
@@ -187,7 +191,7 @@ struct Held {
 struct Unwobble {
     key: String,
     since: u32,
-    angle: f32,
+    pose: TileWobble,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -410,27 +414,30 @@ struct Lift {
 
 enum FocusMotion {
     Row(Spring),
+    Grid(Spring),
     Other(Anim),
 }
 
 impl FocusMotion {
     fn at(&self, now: u32) -> f32 {
-        match self { Self::Row(s) => s.at(now), Self::Other(a) => a.at(now) }
+        match self { Self::Row(s) | Self::Grid(s) => s.at(now), Self::Other(a) => a.at(now) }
     }
 
     fn busy(&self, now: u32) -> bool {
-        match self { Self::Row(s) => s.busy(now), Self::Other(a) => a.busy(now) }
+        match self { Self::Row(s) | Self::Grid(s) => s.busy(now), Self::Other(a) => a.busy(now) }
     }
 
     fn target(&self) -> f32 {
-        match self { Self::Row(s) => s.target(), Self::Other(a) => a.to_value() }
+        match self { Self::Row(s) | Self::Grid(s) => s.target(), Self::Other(a) => a.to_value() }
     }
 
-    fn go(&mut self, to: f32, row_timing: (f32, f32), other_ms: f32, now: u32) {
+    fn go(&mut self, to: f32, row_timing: (f32, f32), other_ms: f32, directional_departure: bool, now: u32) {
         if self.target() == to { return; }
         match self {
             Self::Row(s) if other_ms <= 1.0 => s.set(to),
             Self::Row(s) => animate_row_focus(s, to, row_timing, now),
+            Self::Grid(s) if other_ms <= 1.0 => s.set(to),
+            Self::Grid(s) => set_tile_lift(s, to, row_timing, false, directional_departure, now),
             Self::Other(a) => a.go(to, other_ms, &EASE_OUT, now),
         }
     }
@@ -485,7 +492,9 @@ pub struct SettingsScreen {
     zone: Zone,
     grid_index: usize,
     reordering: bool,
+    reorder_return: Option<(usize, f32)>,
     held: Option<Held>,
+    reorder_drag: crate::pointer::ReorderDrag,
     wp_cat: usize,
     wp_transition: Option<ContentSwap<WallpaperScene>>,
     grid_transition: Option<ContentSwap<GridScene>>,
@@ -569,7 +578,7 @@ fn wallpaper_header_segments(n: usize) -> Vec<(f32, f32)> {
 }
 
 fn grid_tile_box(x: f32, y: f32, focus: f32, press: f32) -> (f32, f32, f32, f32) {
-    scaled_tile_box((x, y), (TILE_W, TILE_H), (1.0 + (LIFT - 1.0) * focus) * press)
+    scaled_tile_box((x, y), (TILE_W, TILE_H), (1.0 + (APP_TILE_FOCUS_SCALE - 1.0) * focus) * press)
 }
 
 fn grid_tile_opacity(focus: f32, checked: bool, reordering: bool) -> f32 {
@@ -701,14 +710,14 @@ impl TileFadeWindow {
     fn wallpaper(offset: f32, rows: usize) -> Self {
         let end = rows.saturating_sub(1) as f32 * WP_ROW_STEP + WP_ROW_END - WP_VIEW_H;
         let sides = scroll_sides(offset, end);
-        let top = if sides[0] { WP_FADE_TOP + WP_EDGE_FADE } else { WP_GRID_TOP - WP_FOCUS_ROOM };
+        let top = if sides[0] { TILE_GRID_FADE_CORE } else { WP_GRID_TOP - WP_FOCUS_ROOM };
         Self { core: [top, WP_GRID_TOP + WP_VIEW_H], depth: WP_EDGE_FADE, sides }
     }
 
     fn settings_grid(offset: f32, rows: usize) -> Self {
         let end = rows as f32 * GRID_STEP - GRID_GAP - GRID_VIEW_H;
         let sides = scroll_sides(offset, end);
-        let top = if sides[0] { GRID_TOP_FADE_CORE } else { GRID_VIEW[0] };
+        let top = if sides[0] { TILE_GRID_FADE_CORE } else { GRID_VIEW[0] };
         Self { core: [top, GRID_VIEW[1]], depth: DEFAULT_SCROLL_FADE, sides }
     }
 
@@ -733,18 +742,28 @@ impl TileFadeWindow {
         upper * lower
     }
 
-    fn clip(self, d: &Draw) {
+    fn clip(self, d: &Draw, top_bias: f32) {
         let [top, bottom] = self.core;
-        d.clip_scroll_faded((0.0, top, DESIGN_W, bottom - top), self.depth, self.sides);
+        d.clip_scroll_faded_with_top_bias((0.0, top, DESIGN_W, bottom - top), self.depth, self.sides, top_bias);
     }
 }
 
 // Keep all 40 pixels of falloff for crossing rows. Ease the upper
 // ramp away only while a row is at its visible seat, leaving room for focus
 // zoom without changing its position or spilling into the header.
+fn tile_grid_top_bias(y: f32, seated_top: f32) -> f32 {
+    let relief = TILE_GRID_FADE_CORE - seated_top;
+    relief * smoothstep(TILE_GRID_FADE_TOP + WP_FOCUS_ROOM, WP_GRID_TOP, y)
+}
+
 fn wallpaper_top_bias(y: f32) -> f32 {
-    let relief = WP_FADE_TOP + WP_EDGE_FADE - (WP_GRID_TOP - WP_FOCUS_ROOM);
-    relief * smoothstep(WP_FADE_TOP + WP_FOCUS_ROOM, WP_GRID_TOP, y)
+    tile_grid_top_bias(y, WP_GRID_TOP - WP_FOCUS_ROOM)
+}
+
+fn settings_grid_top_bias(y: f32) -> f32 {
+    // Match Wallpaper's relief but make room for the Apps/Sources/Channels
+    // spring overshoot and the carried tile's existing sway in Re-order.
+    tile_grid_top_bias(y, GRID_SEATED_TOP)
 }
 
 fn wallpaper_row_alpha(y: f32) -> f32 {
@@ -777,7 +796,9 @@ impl SettingsScreen {
             zone: Zone::Content,
             grid_index: 0,
             reordering: false,
+            reorder_return: None,
             held: None,
+            reorder_drag: Default::default(),
             wp_cat: 0,
             wp_transition: None,
             grid_transition: None,
@@ -980,18 +1001,18 @@ impl SettingsScreen {
 
     fn unwind_grid_hold(&mut self, held: &Held, now: u32) {
         self.grid_unwobble = (!self.reduce_motion).then(|| Unwobble {
-            key: held.key.clone(), since: now, angle: tile_reorder_angle(now.wrapping_sub(held.since)),
+            key: held.key.clone(), since: now, pose: TileWobble::ramped(now.wrapping_sub(held.since)),
         });
     }
 
-    fn grid_tile_turn(&self, key: &str, now: u32) -> f32 {
-        if self.reduce_motion { return 0.0; }
+    fn grid_tile_wobble(&self, key: &str, now: u32) -> TileWobble {
+        if self.reduce_motion { return TileWobble::default(); }
         if let Some(held) = self.held.as_ref().filter(|h| h.key == key) {
-            return tile_reorder_angle(now.wrapping_sub(held.since));
+            return TileWobble::ramped(now.wrapping_sub(held.since));
         }
-        self.grid_unwobble.as_ref().filter(|h| h.key == key).map_or(0.0, |h| {
+        self.grid_unwobble.as_ref().filter(|h| h.key == key).map_or_else(TileWobble::default, |h| {
             let t = (now.wrapping_sub(h.since) as f32 / GRID_SWAY_STOP_MS as f32).clamp(0.0, 1.0);
-            h.angle * (1.0 - t).powi(3)
+            h.pose.scaled((1.0 - t).powi(3))
         })
     }
 
@@ -1125,7 +1146,18 @@ impl SettingsScreen {
                 .unwrap_or_else(|| self.grid_index.min(items.len().saturating_sub(1)));
             self.pointer_hits.clear();
             self.lifts.clear();
-            self.settle_grid(now, true);
+            if self.zone == Zone::Content {
+                self.settle_grid(now, true);
+            } else {
+                // An app refresh while the header is focused does not make
+                // the previously focused tile a scroll target again.
+                let max = grid_offset(items.len(), items.len().saturating_sub(1), 0.0,
+                    (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, 0.0));
+                let offset = self.grid_scroll.at(now);
+                if self.grid_scroll.to_value() > max {
+                    self.grid_scroll.set(offset.min(max));
+                }
+            }
         }
     }
 
@@ -1349,7 +1381,9 @@ impl SettingsScreen {
         self.entered(parent, -1.0, now);
         self.stack.pop();
         self.reordering = false;
+        self.reorder_return = None;
         self.held = None;
+        self.reorder_drag = Default::default();
         self.settle_scroll(now, true);
         Outcome::Stay
     }
@@ -1438,8 +1472,16 @@ impl SettingsScreen {
     }
 
     fn lift_to(&mut self, index: usize, now: u32) {
-        let row = matches!(self.page(), Page::Root | Page::Group(_) | Page::Choice(_) | Page::Text(_));
-        let make = |value| if row { FocusMotion::Row(Spring::still(value)) } else { FocusMotion::Other(Anim::still(value)) };
+        self.lift_to_from(index, None, now);
+    }
+
+    fn lift_to_from(&mut self, index: usize, departed: Option<usize>, now: u32) {
+        let page = self.page();
+        let make = |value| match page {
+            Page::Grid(_) => FocusMotion::Grid(Spring::still(value)),
+            Page::Wallpaper => FocusMotion::Other(Anim::still(value)),
+            _ => FocusMotion::Row(Spring::still(value)),
+        };
         if self.lifts.is_empty() {
             self.lifts.push(Lift { index, anim: make(1.0) });
             return;
@@ -1448,11 +1490,11 @@ impl SettingsScreen {
         let timing = self.row_timing;
         for lift in &mut self.lifts {
             let want = f32::from(lift.index == index);
-            lift.anim.go(want, timing, ms, now);
+            lift.anim.go(want, timing, ms, Some(lift.index) == departed, now);
         }
         if !self.lifts.iter().any(|l| l.index == index) {
             let mut anim = make(0.0);
-            anim.go(1.0, timing, ms, now);
+            anim.go(1.0, timing, ms, false, now);
             self.lifts.push(Lift { index, anim });
         }
         self.lifts.retain(|l| l.index == index || l.anim.busy(now) || l.anim.target() > 0.0);
@@ -1605,16 +1647,13 @@ impl SettingsScreen {
             "overlay-guide" => "overlayGuideOn",
             "overlay-quick" if !s.overlay_off.iter().any(|f| f == "quick") => "overlayQuickOff",
             "overlay-quick" => "overlayQuickOn",
-            "overlay-inputs" if !s.overlay_off.iter().any(|f| f == "inputs") => "overlayInputsOff",
+            "overlay-inputs" if s.input_shortcut_on() => "overlayInputsOff",
             "overlay-inputs" => "overlayInputsOn",
             "overlay-saver" if !s.overlay_off.iter().any(|f| f == "saver") => "overlaySaverOff",
             "overlay-saver" => "overlaySaverOn",
             "overlay-dock" if !s.overlay_off.iter().any(|f| f == "dock") => "overlayDockOff",
             "overlay-dock" => "overlayDockOn",
-            "tv-home" => {
-                if let Some(why) = s.home_restore_block() { return Outcome::Toast(why.into(), false); }
-                if lumen(&s.home) { "nativeOff" } else { "nativeOn" }
-            },
+            "tv-home" => s.home_button_action(),
             opts::TV_POWER_ON if lumen(&s.power_on) => "powerOnOff",
             opts::TV_POWER_ON if !s.power_on_why().is_empty() => return Outcome::Toast(s.power_on_why().into(), false),
             opts::TV_POWER_ON => "powerOnOn",
@@ -1688,19 +1727,28 @@ impl SettingsScreen {
             return;
         }
         let old = self.grid_scene(tab, now);
-        let focused = old.items.get(self.grid_index).map(|i| i.key.clone());
+        if next {
+            self.reorder_return = Some((self.grid_index, old.offset));
+        }
         let start = self.grid_transition.as_ref().filter(|swap| swap.old.reorder == next && swap.progress(now) < 1.0)
             .map_or(0.0, |swap| 1.0 - swap.progress(now));
         self.grid_transition = (!self.reduce_motion).then_some(ContentSwap { old, direction: if next { 1.0 } else { -1.0 }, at: now, start });
         self.grid_moves.clear();
         self.reordering = next;
         self.held = None;
+        self.reorder_drag = Default::default();
         let (target, _) = self.grid_list(tab);
         if next {
             self.grid_index = 0;
             self.grid_scroll.set(0.0);
         } else {
-            self.grid_index = focused.and_then(|k| target.iter().position(|i| i.key == k)).unwrap_or(0);
+            // Browse and Re-order are separate views. Do not use the tile
+            // picked in Re-order to scroll the browse view on the way back.
+            let (index, offset) = self.reorder_return.take().unwrap_or((0, 0.0));
+            let last = target.len().saturating_sub(1);
+            let max_offset = grid_offset(target.len(), last, 0.0, (GRID_COLUMNS, GRID_STEP, GRID_GAP, GRID_VIEW_H, 0.0));
+            self.grid_index = index.min(last);
+            self.grid_scroll.set(offset.clamp(0.0, max_offset));
         }
         if next && target.is_empty() {
             self.zone = Zone::Button;
@@ -1767,6 +1815,7 @@ impl SettingsScreen {
         }
         self.grid_unwobble = None;
         let order = self.saved_tab_order(tab);
+        self.reorder_drag = Default::default();
         self.held = Some(Held { index: self.grid_index, order, key: item.key.clone(), since: now });
         Outcome::Stay
     }
@@ -1808,6 +1857,49 @@ impl SettingsScreen {
         } else {
             self.grid_scroll.scroll_to(target, self.ms(260.0), now);
         }
+    }
+
+    pub(crate) fn carrying_tile(&self) -> bool {
+        self.held.is_some()
+    }
+
+    fn grid_drag_centre(&self, held: &Held, now: u32) -> [f32; 2] {
+        let (x, y) = self.grid_tile_pos(held.index, &held.key, now);
+        [x + TILE_W * 0.5, y + TILE_H * 0.5]
+    }
+
+    fn handoff_grid_drag(&mut self, now: u32) {
+        if let Some(held) = self.held.as_ref() {
+            let centre = self.grid_drag_centre(held, now);
+            self.reorder_drag.handoff(tile_key(&held.key), centre,
+                if self.reduce_motion { 0.0 } else { GRID_SWAY_STOP_MS as f32 }, now);
+        }
+    }
+
+    pub(crate) fn drag_reorder(&mut self, point: [f32; 2], now: u32) -> bool {
+        let (Page::Grid(tab), Some(held)) = (self.page(), self.held.as_ref()) else { return false; };
+        let key = tile_key(&held.key);
+        let centre = self.reorder_drag.centre(key, self.grid_drag_centre(held, now), true, now);
+        let Some(point) = self.reorder_drag.sample(point, centre, [0.0, GRID_VIEW[0], DESIGN_W, GRID_VIEW[1]]) else {
+            return false;
+        };
+        let offset = self.grid_scroll.at(now);
+        let (x0, y0) = grid_cell_origin(0);
+        // Do not rebuild the list for every motion sample. Locate the slot
+        // geometrically, and validate against the catalogue only on a crossing.
+        let col = ((point[0] - x0) / (TILE_W + TILE_GAP)).floor() as isize;
+        let row = ((point[1] + offset - y0) / GRID_STEP).floor() as isize;
+        if row >= 0 && (0..GRID_COLUMNS as isize).contains(&col) {
+            let to = row as usize * GRID_COLUMNS + col as usize;
+            let (x, y) = grid_cell_origin(to);
+            if to != held.index && crate::pointer::reorder_slot(point, [x, y - offset, TILE_W, TILE_H], GRID_VIEW)
+                && to < self.grid_list(tab).0.len()
+            {
+                self.move_held(tab, to as isize, now);
+                self.settle_grid(now, false);
+            }
+        }
+        true
     }
 
     pub(crate) fn pointer_hit(&self, x: f32, y: f32) -> Option<PointerTarget> {
@@ -1862,8 +1954,8 @@ impl SettingsScreen {
     }
 
     fn accepts_key(&self, key: Key, source: KeySource) -> bool {
-        // Only the picked tile is a valid pointer hit while reordering:
-        // clicking it drops it, but pointer navigation cannot move it.
+        // Only D-pad arrows use the discrete move path; pointer motion
+        // moves the carried tile directly.
         self.held.is_none() || source == KeySource::Dpad || !key.is_direction()
     }
 
@@ -1873,12 +1965,26 @@ impl SettingsScreen {
         }
         self.pointer_hits.clear();
         self.start(d);
+        let page = self.page();
+        let focus = self.focus_code();
+        let out = self.react_with_grid_scroll(key, source, now);
+        let next = self.focus_code();
+        let departed = (source == KeySource::Dpad && key.is_direction()
+            && matches!(page, Page::Grid(_)) && self.page() == page
+            && focus != next && focus != usize::MAX && next != usize::MAX).then_some(focus);
+        self.lift_to_from(next, departed, now);
+        out
+    }
+
+    fn react_with_grid_scroll(&mut self, key: Key, source: KeySource, now: u32) -> Outcome {
+        let was_reordering = self.reordering;
         let out = self.react_from(key, source, now);
-        let grid = matches!(self.page(), Page::Grid(_));
-        if grid || self.page() == Page::Wallpaper {
+        // A mode switch already set the incoming view's offset. Header
+        // buttons are outside the grid and are not scroll targets.
+        let focus_in_grid = matches!(self.page(), Page::Grid(_)) && self.zone == Zone::Content;
+        if self.page() == Page::Wallpaper || (focus_in_grid && was_reordering == self.reordering) {
             self.settle_grid(now, false);
         }
-        self.lift_to(self.focus_code(), now);
         out
     }
 
@@ -1889,6 +1995,9 @@ impl SettingsScreen {
 
     fn react_from(&mut self, key: Key, source: KeySource, now: u32) -> Outcome {
         let page = self.page();
+        if key.is_direction() || matches!(key, Key::Ok | Key::Back) {
+            self.handoff_grid_drag(now);
+        }
         if key == Key::Back {
             if self.side_remove_confirm.take().is_some() { return Outcome::Stay; }
             if let (true, Page::Grid(tab)) = (self.held.is_some(), page) {
@@ -2150,7 +2259,7 @@ impl SettingsScreen {
             || self.detail_ink.busy(now) || self.value_ink.busy(now)
             || (self.wallpaper_painting(now) && self.thumbs.has_ready())
             || self.chip_lift.busy(now) || self.button_lift.busy(now)
-            || self.press_active(now)
+            || self.press_active(now) || self.reorder_drag.busy(now)
             || (!self.reduce_motion && (self.tile_tap.active(now) || self.held.is_some()
                 || self.grid_unwobble.as_ref().is_some_and(|h| now.wrapping_sub(h.since) < GRID_SWAY_STOP_MS)
                 || self.grid_moves.values().any(|v| v.iter().any(|a| a.busy(now)))))
@@ -2286,7 +2395,8 @@ impl SettingsScreen {
 
     fn flat_plate(d: &Draw, rect: [f32; 4], base: [f32; 2], rest: f32, lift: f32, alpha: f32) {
         let lift = lift.clamp(0.0, 1.0);
-        let fill = [1.0, 1.0, 1.0, rest + (1.0 - rest) * lift];
+        let tone = 1.0 + (SETTINGS_FOCUS_GRAY - 1.0) * lift;
+        let fill = [tone, tone, tone, rest + (1.0 - rest) * lift];
         Self::control_plate(d, rect, base, base[1] / 2.0, fill, 0.0, settings_focus_shadow(lift), alpha);
     }
 
@@ -2867,8 +2977,16 @@ impl SettingsScreen {
         let focused = grid.focused;
         let window = TileFadeWindow::settings_grid(offset, items.len().div_ceil(GRID_COLUMNS));
         let [paint_top, paint_bottom] = window.paint_edges();
-        window.clip(d);
+        let mut last_bias = None;
         let lifted = if interactive { self.held.as_ref().map(|h| h.index) } else { None };
+        if let Some(at) = lifted.filter(|_| self.reorder_drag.active()) {
+            let (x, y) = grid_cell_origin(at);
+            let y = y - offset;
+            window.clip(d, if window.sides[0] { settings_grid_top_bias(y) } else { 0.0 });
+            crate::pointer::draw_reorder_slot(d, [x + dx, y, TILE_W, TILE_H], TILE_RADIUS,
+                alpha * window.slot_opacity(y, TILE_H));
+            d.clip(None);
+        }
         let order: Vec<usize> = (0..items.len()).filter(|i| Some(*i) != focused && Some(*i) != lifted).chain(focused).chain(lifted.filter(|l| Some(*l) != focused)).collect();
         for i in order {
             let Some(Some((resting, icon, bg))) = pictures.get(i).copied() else { continue };
@@ -2876,8 +2994,13 @@ impl SettingsScreen {
             let (x, y) = if interactive { self.grid_tile_pos(i, &item.key, now) } else {
                 let (x, y) = grid_cell_origin(i); (x, y - offset)
             };
-            let x = x + dx;
-            let alpha = alpha * window.slot_opacity(y, TILE_H);
+            let picked = lifted == Some(i);
+            let dragged = picked && self.reorder_drag.active();
+            let [cx, cy] = if interactive {
+                self.reorder_drag.centre(tile_key(&item.key), [x + TILE_W * 0.5, y + TILE_H * 0.5], picked, now)
+            } else { [x + TILE_W * 0.5, y + TILE_H * 0.5] };
+            let (x, y) = (cx - TILE_W * 0.5 + dx, cy - TILE_H * 0.5);
+            let alpha = alpha * if dragged { 1.0 } else { window.slot_opacity(y, TILE_H) };
             if alpha <= 0.0 {
                 continue;
             }
@@ -2889,11 +3012,14 @@ impl SettingsScreen {
             } else { f32::from(checked) };
             let idle_alpha = grid_tile_opacity(f, false, grid.reorder);
             let tile_alpha = alpha * (idle_alpha + (1.0 - idle_alpha) * mark);
-            let picked = lifted == Some(i);
             let f = if picked { 1.0 } else { f };
             let scale = if interactive { self.tile_press_scale(TilePressTarget::Grid(grid.tab, tile_key(&item.key)), now) } else { 1.0 };
-            let turn = if interactive { self.grid_tile_turn(&item.key, now) } else { 0.0 };
-            let (bx, by, w, h) = grid_tile_box(x, y, f, scale);
+            let wobble = if interactive { self.grid_tile_wobble(&item.key, now) } else { TileWobble::default() };
+            let turn = wobble.angle;
+            let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
+            let [drift_x, drift_y] = wobble.offset(hit_w, hit_h);
+            let (bx, by, w, h) = grid_tile_box(x + drift_x, y + drift_y, f, scale);
+            let focused_lift = f.clamp(0.0, 1.0);
             let content_bottom = if f > 0.0 {
                 (y + TILE_H + 22.0 + 18.0 * 2.4).max(by + h)
             } else { by + h };
@@ -2901,17 +3027,26 @@ impl SettingsScreen {
             if by - turn_pad >= paint_bottom || content_bottom + turn_pad <= paint_top {
                 continue;
             }
-            if interactive && alpha > 0.05 {
-                let (hit_x, hit_y, hit_w, hit_h) = grid_tile_box(x, y, f, 1.0);
-                self.pointer_hits.add(PointerTarget::Grid(i), [hit_x, hit_y, hit_w, hit_h], Some(GRID_VIEW));
+            let bias = if window.sides[0] { settings_grid_top_bias(y) } else { 0.0 };
+            if last_bias != Some(bias) {
+                window.clip(d, bias);
+                last_bias = Some(bias);
             }
-            if f <= 0.0 && turn == 0.0 && scale == 1.0 {
+            if interactive && alpha > 0.05 {
+                let rect = [hit_x + drift_x, hit_y + drift_y, hit_w, hit_h];
+                if wobble == TileWobble::default() {
+                    self.pointer_hits.add(PointerTarget::Grid(i), rect, Some(GRID_VIEW));
+                } else {
+                    self.pointer_hits.add_rotated_rounded(PointerTarget::Grid(i), rect, TILE_RADIUS * hit_w / TILE_W, turn, Some(GRID_VIEW));
+                }
+            }
+            if f == 0.0 && wobble == TileWobble::default() && scale == 1.0 {
                 let [r, g, b, _] = tile_backdrop(bg, 0.0);
                 d.cached_tile(resting, [bx, by, w, h], TILE_RADIUS, TILE_MARGIN, [r, g, b], SHADOW_REST, tile_alpha);
             } else {
-                let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_LIFT[k] - SHADOW_REST[k]) * f);
+                let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_LIFT[k] - SHADOW_REST[k]) * focused_lift);
                 let margin = shadow[0] + shadow[1] + 4.0;
-                Self::tile_uniforms(d, icon, bg, (bx, by, w, h), shadow, f, matches!(item.look, Look::Channel(..)), tile_alpha);
+                Self::tile_uniforms(d, icon, bg, (bx, by, w, h), shadow, focused_lift, matches!(item.look, Look::Channel(..)), tile_alpha);
                 d.p.tile.set1(c"u_turn", turn);
                 d.gfx.quad(&d.p.tile, bx - margin, by - margin, w + 2.0 * margin, h + 2.0 * margin);
                 d.p.tile.set1(c"u_turn", 0.0);
@@ -2928,7 +3063,7 @@ impl SettingsScreen {
                 let lines = self.wrap(d, &item.label, &TILE_LABEL, TILE_W + TILE_GAP - 8.0, 2);
                 for (n, line) in lines.iter().enumerate() {
                     let lw = self.measure(d, line, &TILE_LABEL);
-                    self.write(d, line, &TILE_LABEL, x + TILE_W / 2.0 - lw / 2.0, baseline(y + TILE_H + 22.0 + n as f32 * 18.0 * 1.15, 18.0 * 1.15, 18.0), alpha * f);
+                    self.write(d, line, &TILE_LABEL, x + TILE_W / 2.0 - lw / 2.0, baseline(y + TILE_H + 22.0 + n as f32 * 18.0 * 1.15, 18.0 * 1.15, 18.0), alpha * focused_lift);
                 }
             }
         }
@@ -2995,8 +3130,10 @@ impl SettingsScreen {
             let (px, pw) = (self.pill_x.at(now), self.pill_w.at(now));
             let (sx, sy) = categories.get(self.wp_cat).and_then(|name| category_button(name)).map_or((1.0, 1.0), |button| self.button_axes(button, PressShape::Bar, d.look.row_press_depth, now));
             let (w, h) = (pw * sx, chips_h * sy);
+            let lift = lift.clamp(0.0, 1.0);
+            let tone = 1.0 + (SETTINGS_FOCUS_GRAY - 1.0) * lift;
             Self::control_plate(d, [px + dx + (pw - w) / 2.0, chips_y + (chips_h - h) / 2.0, w, h],
-                [pw, chips_h], chips_h / 2.0, [1.0; 4], 0.0, [0.0; 3], alpha * (0.22 + 0.78 * lift.clamp(0.0, 1.0)));
+                [pw, chips_h], chips_h / 2.0, [tone, tone, tone, 1.0], 0.0, [0.0; 3], alpha * (0.22 + 0.78 * lift));
         }
         for (i, name) in categories.iter().enumerate() {
             let Some(&(cx, cw)) = chips.get(i) else { continue };
@@ -3036,8 +3173,7 @@ impl SettingsScreen {
             if alpha <= 0.0 { continue; }
             let bias = if window.sides[0] { wallpaper_top_bias(y) } else { 0.0 };
             if Some(bias) != last_bias {
-                let [t, b] = window.core;
-                d.clip_scroll_faded_with_top_bias((0.0, t, DESIGN_W, b - t), window.depth, window.sides, bias);
+                window.clip(d, bias);
                 last_bias = Some(bias);
             }
             let f = if interactive { self.lift_of(i, now) } else { f32::from(focused == Some(i)) };
@@ -3216,17 +3352,16 @@ mod tests {
     }
 
     #[test]
-    fn home_button_action_asks_to_release_the_dock_before_starting_a_script() {
-        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
-        for (status, message) in [
-            ("home_dock=on\nhome_key=dock", "Turn off Dock over apps in Settings > Side Apps before switching to LG Home."),
-            ("home_dock=off\nhome_key=dock", "Lumen Overlay is still releasing the Home button. Try again in a moment."),
+    fn home_button_action_switches_to_lg_even_while_dock_owns_the_key() {
+        for status in [
+            "home_dock=on\nhome_key=dock",
+            "home_dock=off\nhome_key=dock",
+            "home_dock=off\nhome_key=lumen",
+            "home_dock=off\nhome_key=none\nhome=com.fingers986.lumen.native",
         ] {
-            screen.tv_jobs.lock().unwrap().tv = Some(tv::parse_tv_state(&format!(
-                "scripts=installed\nhome=com.fingers986.lumen.native\nnative=ok\n{status}")));
-            assert_eq!(screen.action("tv-home"), Outcome::Toast(message.into(), false));
-            assert!(!screen.tv_jobs.lock().unwrap().has_pending_job());
+            assert_eq!(tv::parse_tv_state(status).home_button_action(), "nativeOff");
         }
+        assert_eq!(tv::parse_tv_state("home_dock=off\nhome_key=none\nhome=com.webos.app.home").home_button_action(), "nativeOn");
     }
 
     #[test]
@@ -3541,6 +3676,53 @@ mod tests {
     }
 
     #[test]
+    fn done_and_back_restore_browse_scroll_not_the_reorder_scroll() {
+        let ids: Vec<_> = (0..60).map(|i| format!("app.{i:02}")).collect();
+        for tab in [Tab::Apps, Tab::Sources, Tab::Channels] {
+            for (browse_offset, exit, reduce_motion) in [
+                (0.0, Key::Ok, false),
+                (GRID_STEP, Key::Ok, true),
+                (GRID_STEP, Key::Back, false),
+            ] {
+                let apps = ids.iter().map(|id| App {
+                    id: id.clone(), title: id.clone(), icon: Icon::Missing, color: None
+                }).collect();
+                let mut screen = SettingsScreen::new(json!({
+                    "appIds": &ids, "sourceIds": &ids, "liveChannels": &ids, "reduceMotion": reduce_motion
+                }), apps, 0);
+                screen.live.lock().unwrap().inputs = Some(ids.iter().map(|id| tv::Input {
+                    app_id: id.clone(), label: id.clone(), icon: "tv.png".into()
+                }).collect());
+                screen.channels = ids.iter().map(|id| ChannelTile {
+                    id: id.clone(), number: id.clone(), name: id.clone(), logo: None
+                }).collect();
+                screen.push(Page::Grid(tab), 0, 1);
+                screen.grid_scroll.set(browse_offset);
+                let browse_index = 1; // wheel scrolling need not move focus
+                screen.grid_index = browse_index;
+                screen.zone = Zone::Button;
+                screen.react_with_grid_scroll(Key::Ok, KeySource::Dpad, 300);
+                assert!(screen.reordering && screen.grid_scroll.to_value() == 0.0);
+                assert_eq!(screen.grid_index, 0);
+                assert!(screen.wheel(4, 600));
+                assert!(screen.grid_scroll.at(1000) > browse_offset);
+                screen.grid_index = GRID_COLUMNS * 4;
+                screen.zone = if exit == Key::Back { Zone::Content } else { Zone::Button };
+                screen.react_with_grid_scroll(exit, KeySource::Dpad, 1000);
+                assert!(!screen.reordering);
+                assert_eq!(screen.grid_index, browse_index);
+                assert_eq!(screen.grid_scroll.at(1000), browse_offset);
+                assert_eq!(screen.grid_scroll.at(1500), browse_offset);
+                assert_eq!(screen.grid_scroll.to_value(), browse_offset);
+                if tab == Tab::Apps && exit == Key::Ok {
+                    screen.update_app_list(screen.apps.clone(), screen.config.clone(), 1600);
+                    assert_eq!(screen.grid_scroll.to_value(), browse_offset);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reversing_reorder_keeps_both_layers_at_their_current_poses() {
         with_all_settings_tile_grids(|tab, screen| {
             screen.set_mode(tab, true, 500);
@@ -3746,7 +3928,7 @@ mod tests {
             assert_eq!(screen.lift_of(0, 0), 1.0);
 
             screen.react(Key::Right, 300);
-            screen.lift_to(screen.focus_code(), 300);
+            screen.lift_to_from(screen.focus_code(), Some(0), 300);
             assert_eq!(screen.grid_index, 1, "{tab:?}");
             let old = screen.lift_of(0, 360);
             let new = screen.lift_of(1, 360);
@@ -3754,15 +3936,29 @@ mod tests {
             assert!(grid_tile_box(0.0, 0.0, old, 1.0).2 > TILE_W);
             assert!(grid_tile_opacity(old, false, false) < 1.0);
             assert!(grid_tile_opacity(old, false, false) > 0.75);
-            assert_eq!(grid_tile_opacity(screen.lift_of(0, 470), false, false), 0.75);
-            assert_eq!(grid_tile_opacity(screen.lift_of(1, 470), false, false), 1.0);
+            assert_eq!(grid_tile_opacity(screen.lift_of(0, 2000), false, false), 0.75);
+            assert_eq!(grid_tile_opacity(screen.lift_of(1, 2000), false, false), 1.0);
             assert_eq!(grid_tile_opacity(old, true, false), 1.0);
             assert_eq!(grid_tile_opacity(old, false, true), 1.0);
 
+            let look = crate::look::Look::defaults();
+            let mut home_in = crate::tile_motion::TileMotion::still(0.0);
+            home_in.lift_to(1.0, &look, false, 300);
+            let mut home_out = Spring::still(1.0);
+            set_tile_lift(&mut home_out, 0.0, (look.row_lift_ms, look.row_lift_bounce), false, true, 300);
+            for now in [330, 390, 500, 530, 650] {
+                assert!((screen.lift_of(1, now) - home_in.lift.at(now)).abs() < 1e-6);
+                assert!((screen.lift_of(0, now) - home_out.at(now)).abs() < 1e-6);
+            }
+            assert!((480..600).any(|now| screen.lift_of(1, now) > 1.0));
+            assert!((480..600).any(|now| screen.lift_of(0, now) < 0.0));
+
             screen.pointer_hits.add(PointerTarget::Grid(0), [0.0, 0.0, 100.0, 100.0], None);
-            assert!(screen.point(50.0, 50.0, 500));
-            assert!((screen.lift_of(1, 560) - old).abs() < 1e-6);
-            assert!((screen.lift_of(0, 560) - new).abs() < 1e-6);
+            assert!(screen.point(50.0, 50.0, 2100));
+            let mut home_pointer_out = crate::tile_motion::TileMotion::still(1.0);
+            home_pointer_out.lift_to(0.0, &look, false, 2100);
+            assert!((screen.lift_of(1, 2160) - home_pointer_out.lift.at(2160)).abs() < 1e-6);
+            assert!((screen.lift_of(0, 2160) - new).abs() < 1e-6);
         }
     }
 
@@ -3837,6 +4033,53 @@ mod tests {
         assert!(!screen.tile_press_is_current());
         assert!(screen.cancel_tile_press(190));
         assert_eq!(screen.config["appIds"], json!(["a","b"]));
+    }
+
+    #[test]
+    fn remote_drag_uses_the_same_slot_insertion_and_dpad_handoff_in_every_grid() {
+        with_all_settings_tile_grids(|tab, screen| {
+            screen.config[SettingsScreen::order_key(tab)] = json!(["a", "b"]);
+            screen.set_mode(tab, true, 100);
+            screen.zone = Zone::Content;
+            assert_eq!(screen.react(Key::Ok, 350), Outcome::Stay);
+            let [x, y] = screen.grid_drag_centre(screen.held.as_ref().unwrap(), 360);
+            let step = TILE_W + TILE_GAP;
+            assert!(!screen.drag_reorder([x, y], 360));
+            assert!(screen.drag_reorder([x + step * 0.5, y], 390));
+            assert_eq!(screen.held.as_ref().unwrap().order, ["a", "b"]);
+            assert!(screen.drag_reorder([x + step + 20.0, y], 420));
+            assert_eq!(screen.held.as_ref().unwrap().order, ["b", "a"]);
+            screen.react(Key::Left, 440);
+            assert!(!screen.reorder_drag.active());
+            assert_eq!(screen.held.as_ref().unwrap().order, ["a", "b"]);
+            assert!(!screen.drag_reorder([1300.0, y], 460));
+            assert!(!screen.drag_reorder([1310.0, y], 470));
+            assert_eq!(screen.react(Key::Back, 500), Outcome::Stay);
+            assert!(!screen.carrying_tile());
+            assert_eq!(screen.saved_tab_order(tab), ["a", "b"]);
+        });
+    }
+
+    #[test]
+    fn reorder_grids_share_the_340_ms_tile_wobble_and_settle() {
+        with_all_settings_tile_grids(|tab, screen| {
+            screen.config[SettingsScreen::order_key(tab)] = json!(["a", "b"]);
+            screen.set_mode(tab, true, 0);
+            assert_eq!(screen.grid_tile_wobble("a", 50), TileWobble::default());
+            screen.activate_grid(tab, 100);
+            assert_eq!(screen.grid_tile_wobble("a", 100), TileWobble::default());
+            let t = 100 + 340 + 85;
+            let pose = screen.grid_tile_wobble("a", t);
+            assert_eq!(pose, TileWobble::sample(85));
+            assert_eq!(pose, screen.grid_tile_wobble("a", t + 340));
+            assert_eq!(screen.grid_tile_wobble("b", t), TileWobble::default());
+            screen.activate_grid(tab, t);
+            assert_eq!(screen.grid_tile_wobble("a", t), pose);
+            assert_eq!(screen.grid_tile_wobble("a", t + GRID_SWAY_STOP_MS), TileWobble::default());
+            screen.reduce_motion = true;
+            screen.activate_grid(tab, t + 500);
+            assert_eq!(screen.grid_tile_wobble("a", t + 840), TileWobble::default());
+        });
     }
 
     #[test]
@@ -4020,7 +4263,7 @@ mod tests {
         assert_eq!(window.sides, [true, true]);
         let grid_cut = TileFadeWindow::settings_grid(GRID_STEP, 8).paint_edges()[0];
         assert!((outer_top - grid_cut).abs() < 0.001);
-        assert!(outer_top < HEAD_BOTTOM + 22.0 * 1.2 + 4.0);
+        assert!((outer_top - (HEAD_BOTTOM + 22.0 * 1.2 + 4.0)).abs() < 0.001);
         let [_, header_y, _, header_h] = wallpaper_header_control();
         assert!(outer_top > header_y + header_h);
         assert!(outer_top < window.core[0] && window.core[1] < outer_bottom);
@@ -4044,13 +4287,30 @@ mod tests {
         let mid = TileFadeWindow::settings_grid(GRID_STEP, 8);
         let end = TileFadeWindow::settings_grid(8.0 * GRID_STEP - GRID_GAP - GRID_VIEW_H, 8);
         assert_eq!(top.core, [CONTENT_TOP - 22.0, CONTENT_TOP + GRID_VIEW_H + 2.0 * GRID_PAD]);
-        assert_eq!(mid.core, [CONTENT_TOP + 5.0, top.core[1]]);
+        assert_eq!(mid.core, [TILE_GRID_FADE_CORE, top.core[1]]);
         assert_eq!(end.core, mid.core);
         for window in [top, mid, end] { assert_eq!(window.depth, 40.0); }
         assert_eq!(top.sides, [false, true]);
         assert_eq!(mid.sides, [true, true]);
         assert_eq!(end.sides, [true, false]);
         assert_eq!(mid.paint_edges(), [mid.core[0] - 40.0, mid.core[1] + 40.0]);
+    }
+
+    #[test]
+    fn shared_old_wallpaper_cut_keeps_the_seated_tile_clear_at_peak_focus() {
+        let window = TileFadeWindow::settings_grid(GRID_STEP, 8);
+        let [edge, _] = window.paint_edges();
+        assert!((edge - 204.4).abs() < 0.01);
+        assert_eq!(window.depth, 40.0);
+        assert_eq!(settings_grid_top_bias(edge), 0.0, "a crossing row keeps the full fade");
+        let (_, y) = grid_cell_origin(0);
+        let solid_from = window.core[0] - settings_grid_top_bias(y);
+        assert!((solid_from - GRID_SEATED_TOP).abs() < 0.001);
+        let press = crate::anim::tile_release_scale(crate::anim::TILE_DIP, 175);
+        let (_, painted_top, painted_width, _) = grid_tile_box(0.0, y, 1.10, press);
+        let swivel_pad = 0.5 * painted_width * 1.5_f32.to_radians().sin();
+        assert!(painted_top - swivel_pad > solid_from);
+        assert_eq!(window.slot_opacity(y, TILE_H), 1.0);
     }
 
     #[test]
@@ -4093,7 +4353,7 @@ mod tests {
         assert!(!wallpaper_visible_indices(WP_ROW_STEP - WP_VIEW_PAD + 0.001, len).contains(&0));
         let near_previous = WP_GRID_TOP - WP_ROW_STEP + WP_VIEW_PAD;
         assert!(wallpaper_row_alpha(near_previous) < 0.001);
-        assert_eq!(wallpaper_top_bias(WP_FADE_TOP), 0.0);
+        assert_eq!(wallpaper_top_bias(TILE_GRID_FADE_TOP), 0.0);
 
         let grid = TileFadeWindow::settings_grid(0.0, 6);
         let (_, fourth_y) = grid_cell_origin(3 * GRID_COLUMNS);
@@ -4213,7 +4473,7 @@ mod tests {
     fn settings_grid_focus_scales_in_place_and_pickup_still_rises() {
         let (left, top) = (GRID_LEFT, CONTENT_TOP + GRID_PAD);
         let (cx, cy) = (left + TILE_W / 2.0, top + TILE_H / 2.0);
-        for focus in [0.0, 0.5, 1.0] {
+        for focus in [0.0, 0.5, 1.0, 1.10] {
             let (x, y, w, h) = grid_tile_box(left, top, focus, 1.0);
             assert!((x + w / 2.0 - cx).abs() < 0.001);
             assert!((y + h / 2.0 - cy).abs() < 0.001);
@@ -4222,7 +4482,7 @@ mod tests {
         let (x, y, w, h) = grid_tile_box(left, top, 1.0, 1.0);
         assert!((x + w / 2.0 - cx).abs() < 0.001);
         assert!((y + h / 2.0 - cy).abs() < 0.001);
-        assert!((h - TILE_H * LIFT).abs() < 0.001);
+        assert!((h - TILE_H * APP_TILE_FOCUS_SCALE).abs() < 0.001);
     }
 
     #[test]

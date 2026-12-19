@@ -9,6 +9,7 @@
 #   sh home-setup.sh native-home on     Home, Exit and Back out of an app open Lumen: a stand-in app under LG Home's id is bind-mounted
 #                                       over LG Home's folder, and the stand-in opens Lumen. Redone at each boot by the guard.
 #   sh home-setup.sh native-home off    back to LG Home.
+#   sh home-setup.sh home-button on|off switches the Settings choice and suspends/restores Dock over apps.
 #   sh home-setup.sh lg-home            opens LG's own Home once: the stand-in is unmounted, and mounted again as soon as another app is
 #                                       in front, so Home opens Lumen again after that.
 #   sh home-setup.sh power-on on        the power button, the TV's own button and a cold start open Lumen (a copy of bootd's file).
@@ -26,7 +27,7 @@
 #                                       a switch-on that asks for a missing app opens LG's Apps store on an error page instead.
 #   sh home-setup.sh overlay <feature> on|off
 #                                       switches one of Lumen Overlay's features (guide, quick, inputs, saver, dock; docs/plans/one-overlay.md) on or
-#                                       off. Writes only the flag watch.sh reads (overlay-<feature>-off); nothing is installed or removed.
+#                                       off. Updates its off flag; the Input switch also hands over/restores just Mahta's Input Press.
 #   sh home-setup.sh retire-side        uninstalls the old side apps (Lumen Guide, Quick Settings and Screensaver), once Lumen Overlay is
 #                                       installed. The guard does it too.
 #   sh home-setup.sh guard              run at each boot (and each TV scripts restart) by 60-homehook: undoes the mounts if no Lumen
@@ -55,6 +56,8 @@ HOME_BACKUP="$HH/defaultApps.backup.json"
 LGHOME_DIR="${LGHOME_DIR:-/usr/palm/applications/$LGHOME}"
 STAND_IN="$HH/home-app"               # the stand-in Home app, mounted over LG Home's folder
 TAKEOVER="$HH/home-mount"          # holds the Lumen id while the takeover is on; the guard mounts again at each boot
+HOME_BUTTON_LG="$HH/home-button-lg"  # explicit LG Home choice: records whether Dock was suspended by this choice
+REMOTE_BINDINGS="${REMOTE_BINDINGS:-/home/root/.config/lginputhook/keybinds.json}"
 LGSAVER=com.webos.app.screensaver
 LGSAVER_DIR="${LGSAVER_DIR:-/usr/palm/applications/$LGSAVER}"
 OVERLAY=com.fingers986.lumen.native.overlay
@@ -257,6 +260,75 @@ native_off () {
     $LUNA -n 1 luna://com.webos.settingsservice/setSystemSettings "{\"category\":\"general\",\"settings\":{\"defaultApps\":{\"home\":\"$LGHOME\"}}}" >/dev/null 2>&1 ;;
   esac
   say "native-home off: LG Home is back ($(sam_type))"
+}
+
+# Only recognize bindings managed by Lumen. Other Mahta assignments stay untouched.
+home_button_key () {
+  node -e '
+    try {
+      const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      if (!data || typeof data !== "object" || Array.isArray(data)) process.exit(1);
+      const row = data["773"];
+      if (row == null) console.log("none");
+      else {
+        const ids = process.argv[2].split(" ");
+        const script = "sh /var/lib/homehook/home.sh";
+        const keys = Object.keys(row).length;
+        if (keys === 2 && row.action === "exec" && row.command === script) console.log("dock");
+        else if (keys === 2 && (row.action === "exec" && ids.some(id => row.command === script + " direct " + id)
+          || row.action === "launch" && ids.includes(row.id))) console.log("lumen");
+        else console.log("remapped");
+      }
+    } catch (e) {
+      if (e.code === "ENOENT") console.log("none"); else process.exit(1);
+    }
+  ' "$REMOTE_BINDINGS" "$ME com.ammar027.lumen com.ammar027.lumen.dev"
+}
+
+wait_home_button_key () {
+  for i in 0 1 2 3 4 5 6 7; do
+    key=$(home_button_key) || return 1
+    [ "$key" = "$1" ] && return 0
+    [ "$key" != remapped ] || return 1
+    [ "$i" = 7 ] || sleep 1
+  done
+  return 1
+}
+
+# Settings-only handoff. Never change power-on, reinstall Overlay or change another shortcut.
+home_button () {
+  case "$1" in
+    off)
+      key=$(home_button_key) || { say "Could not read the Home button assignment."; return 1; }
+      [ "$key" != remapped ] || { say "Could not restore LG Home: Home is assigned in Mahta."; return 1; }
+      dock_was=$(cat "$HOME_BUTTON_LG" 2>/dev/null)
+      if [ -d "$APPS/$OVERLAY" ] && [ ! -f "$HH/overlay-dock-off" ]; then dock_was=dock; fi
+      [ "$dock_was" = dock ] || dock_was=off
+      if ! { printf '%s\n' "$dock_was" > "$HOME_BUTTON_LG.tmp" && mv -f "$HOME_BUTTON_LG.tmp" "$HOME_BUTTON_LG"; }; then
+        say "Could not save the Home button setting."; return 1
+      fi
+      if [ "$dock_was" = dock ] && ! touch "$HH/overlay-dock-off"; then
+        say "Could not turn off Dock over apps."; return 1
+      fi
+      if ! wait_home_button_key none; then
+        say "Could not verify that Lumen released the Home button."; return 1
+      fi
+      native_off
+      ;;
+    on)
+      native_on "$2" || return 1
+      if [ "$(cat "$HOME_BUTTON_LG" 2>/dev/null)" = dock ] && [ -d "$APPS/$OVERLAY" ]; then
+        rm -f "$HH/overlay-dock-off" || { say "Could not restore Dock over apps."; return 1; }
+        if ! wait_home_button_key dock; then
+          say "Lumen Home is set, but could not verify the Dock shortcut."; return 1
+        fi
+      fi
+      rm -f "$HOME_BUTTON_LG" || { say "Could not save the Home button setting."; return 1; }
+      sync
+      say "Home button now opens Lumen"
+      ;;
+    *) return 2 ;;
+  esac
 }
 
 foreground () { $LUNA -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{}' </dev/null 2>/dev/null | sed -n 's/.*"appId": *"\([^"]*\)".*/\1/p'; }
@@ -580,10 +652,25 @@ retire_side () {
   say "retire-side: the old Lumen Guide, Quick Settings and Screensaver are uninstalled; Lumen Overlay does all three"
 }
 
+input_feature () {
+  case "$1" in on|off) ;; *) echo "usage: overlay inputs on|off"; return 2 ;; esac
+  if ! python3 "$HH/remote-keys.py" "$REMOTE_BINDINGS" "$HH/gear-hold-binding.json"       input "$1" "$HH/overlay-inputs-off"; then
+    say "Could not turn the Input shortcut $1."
+    return 1
+  fi
+  sync
+  say "overlay inputs: $1"
+}
+
 overlay_feature () {
   case " $OVERLAY_FEATURES " in *" $1 "*) [ -n "$1" ] ;; *) false ;; esac || { echo "usage: overlay guide|quick|inputs|saver|dock on|off"; return 2; }
+  if [ "$1" = inputs ]; then input_feature "$2"; return $?; fi
   case "$2" in
-    on) rm -f "$HH/overlay-$1-off" || return 1 ;;
+    on)
+      rm -f "$HH/overlay-$1-off" || return 1
+      # Turning Dock on explicitly supersedes a prior LG Home choice.
+      if [ "$1" = dock ]; then rm -f "$HOME_BUTTON_LG" || return 1; fi
+      ;;
     off) touch "$HH/overlay-$1-off" || return 1 ;;
     *) echo "usage: overlay guide|quick|inputs|saver|dock on|off"; return 2 ;;
   esac
@@ -597,6 +684,7 @@ case "$1" in
   status) do_status ;;
   state) do_state ;;
   native-home) case "$2" in on) native_on "$3" ;; off) native_off ;; *) echo "usage: native-home on [app-id] | off"; exit 2 ;; esac ;;
+  home-button) home_button "$2" "$3" ;;
   power-on) case "$2" in on) power_on "$3" ;; off) power_off ;; *) echo "usage: power-on on [app-id] | off"; exit 2 ;; esac ;;
   tv-input) configure_tv_input "$2" ;;
   migrate-id) migrate_identity ;;

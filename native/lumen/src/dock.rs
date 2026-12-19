@@ -87,7 +87,7 @@ impl App {
         match key {
             Key::Back => self.close_side(),
             Key::Down => self.leave_dock(DockExit::Down),
-            Key::Up => self.leave_dock(DockExit::Up),
+            Key::Up => {}
             Key::Ok if self.home.pointer_left_tile() => {
                 self.home.key(&self.draw, key, now);
             }
@@ -109,8 +109,7 @@ impl App {
             return self.leave_dock(DockExit::Open);
         }
         let id = shown.id.clone();
-        self.open(id);
-        self.close_side();
+        self.queue_tile_launch(id, crate::ConfirmSurface::Dock);
     }
 
     pub(crate) fn leave_dock(&mut self, exit: DockExit) {

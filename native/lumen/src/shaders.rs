@@ -162,10 +162,9 @@ void main() {
 // Baked at low resolution, once per wallpaper. A four-corner colour wash
 // gives the dark base its hue; a little heavily blurred art gives it texture.
 pub const SETTINGS_AMBIENT_FRAGMENT: &str = r#"uniform sampler2D u_tex;
+uniform vec3 u_base;
 vec3 grade(vec3 c) {
-  float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c *= min(1.0, 0.42 / max(y, 0.0001));
-  return mix(vec3(0.035, 0.038, 0.045), c, 0.28);
+  return mix(u_base, c, 0.28);
 }
 void main() {
   vec3 tl = grade(texture2D(u_tex, vec2(0.16, 0.16)).rgb);
@@ -752,6 +751,36 @@ void main() {
 
 pub const DIM_FRAGMENT: &str = r#"uniform float u_alpha;
 void main() { gl_FragColor = vec4(0.0, 0.0, 0.0, u_alpha); }
+"#;
+
+// Cut the painted source tile out of the context-menu dim layer.
+pub const MENU_DIM_FRAGMENT: &str = r#"uniform float u_alpha;
+uniform vec4 u_box;
+uniform float u_radius;
+uniform float u_turn;
+uniform vec4 u_tilt;
+uniform vec2 u_keep_y;
+void main() {
+  float keep = 0.0;
+  if (u_box.z > 0.0 && u_box.w > 0.0 && v_px.y >= u_keep_y.x && v_px.y <= u_keep_y.y) {
+    vec2 hs = u_box.zw * 0.5;
+    vec2 p = v_px - (u_box.xy + hs);
+    // Match the tile shader's inverse pose before evaluating its edge.
+    if (u_tilt.x > 0.0) {
+      vec2 z = vec2(-u_tilt.x * u_tilt.w, u_tilt.z) / 900.0;
+      vec2 row_x = vec2(u_tilt.y, 0.0) + p.x * z;
+      vec2 row_y = vec2(u_tilt.z * u_tilt.w, u_tilt.x) + p.y * z;
+      float det = row_x.x * row_y.y - row_x.y * row_y.x;
+      if (abs(det) > 0.0001) {
+        p = vec2(row_y.y * p.x - row_x.y * p.y, row_x.x * p.y - row_y.x * p.x) / det;
+      }
+    }
+    float cs = cos(u_turn), sn = sin(u_turn);
+    p = vec2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y);
+    keep = clamp(0.5 - rr(p, hs, u_radius), 0.0, 1.0);
+  }
+  gl_FragColor = vec4(0.0, 0.0, 0.0, u_alpha * (1.0 - keep));
+}
 "#;
 
 pub const FILL_FRAGMENT: &str = concat!(r#"uniform vec4 u_box;

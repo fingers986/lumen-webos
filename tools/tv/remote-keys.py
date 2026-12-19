@@ -1,4 +1,5 @@
-"""Manage direct Lumen remote bindings without replacing custom keys."""
+"""Manage Lumen remote bindings, preserving any Press explicitly borrowed from Mahta."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -147,12 +148,66 @@ def write_state(state_path, state, raw):
     return data
 
 
-def plan_keys(config, state, gear, inputs, home):
-    want, acquired, settled = plan_gear(config, state, gear)
-    if inputs and INPUT_KEY not in config:
-        want[INPUT_KEY] = INPUT_BINDING
-    elif not inputs and config.get(INPUT_KEY) == INPUT_BINDING:
+def input_press(entry):
+    if not isinstance(entry, dict):
+        return entry
+    press = {k: v for k, v in entry.items() if not k.startswith("hold_")}
+    return press or None
+
+
+def set_input_press(want, row, press):
+    # Mahta has a separate Hold map. Older releases can also keep a hold
+    # command inside the Press row; carry those fields through verbatim.
+    hold = {k: v for k, v in row.items() if k.startswith("hold_")} if isinstance(row, dict) else {}
+    if hold:
+        if press is not None and not isinstance(press, dict):
+            raise ValueError("cannot combine the saved Input Press with its current Hold")
+        want[INPUT_KEY] = dict(press or {}, **hold)
+    elif press is None:
         want.pop(INPUT_KEY, None)
+    else:
+        want[INPUT_KEY] = press
+
+
+def plan_input(config, state, want, acquired, settled, mode):
+    row = config.get(INPUT_KEY)
+    current = input_press(row)
+    saved = state.get(INPUT_KEY)
+    if mode in ("enable", "1"):
+        # Boot and foreground changes never take over a custom shortcut.
+        # The settings click "enable" may do so, saving exactly that Press.
+        if mode == "enable" or saved is None and current is None:
+            prior = saved["previous"] if saved is not None and current == INPUT_BINDING else current
+            if prior == INPUT_BINDING:
+                prior = None
+            saved = {"previous": prior, "pending": True, "original": current}
+            acquired[INPUT_KEY] = saved
+        if saved is not None and (current == INPUT_BINDING or
+                saved.get("pending") and current == saved["original"] or
+                saved.get("parked") and current == saved["previous"]):
+            set_input_press(want, row, INPUT_BINDING)
+            settled[INPUT_KEY] = {"previous": saved["previous"]}
+        return
+
+    if current == INPUT_BINDING:
+        set_input_press(want, row, saved["previous"] if saved is not None else None)
+    if mode == "0":
+        settled.pop(INPUT_KEY, None)
+    elif saved is not None and (current == INPUT_BINDING
+            or (saved.get("parked") or saved.get("pending")) and current == saved["previous"]):
+        # Without Overlay, give the old key back outside Lumen, without
+        # forgetting the explicitly enabled binding for the next return.
+        settled[INPUT_KEY] = {"previous": saved["previous"], "parked": True}
+
+
+def plan_keys(config, state, gear, inputs, home):
+    if gear is None:
+        want, acquired, settled = dict(config), dict(state), dict(state)
+    else:
+        want, acquired, settled = plan_gear(config, state, gear)
+    plan_input(config, state, want, acquired, settled, inputs)
+    if home is None:
+        return want, acquired, settled
 
     prior_home = config.get(HOME_KEY)
     plain_launch = (isinstance(prior_home, dict) and set(prior_home) == {"action", "id"}
@@ -168,16 +223,34 @@ def plan_keys(config, state, gear, inputs, home):
     return want, acquired, settled
 
 
-def apply(config_path, state_path, gear, inputs, home):
+def apply(config_path, state_path, gear, inputs, home, flag=None):
+    # Settings and the foreground watcher share the same state directory.
+    # Serialize the read/write pair without introducing a new state file.
+    lock = os.open(state_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        apply_locked(config_path, state_path, gear, inputs, home, flag)
+    finally:
+        os.close(lock)
+
+
+def apply_locked(config_path, state_path, gear, inputs, home, flag):
     raw, config = read(config_path)
     state_raw, state = read(state_path)
     for key, entry in state.items():
-        if key not in (GEAR_KEY, GEAR_HOLD_STATE) or not isinstance(entry, dict) or "previous" not in entry:
-            raise ValueError("invalid Lumen Gear backup; left bindings unchanged")
+        if key not in (GEAR_KEY, GEAR_HOLD_STATE, INPUT_KEY) or not isinstance(entry, dict) or "previous" not in entry:
+            raise ValueError("invalid Lumen remote binding state; left bindings unchanged")
         if key == GEAR_HOLD_STATE and entry.get("assigned") != GEAR_HOLD:
-            raise ValueError("invalid Lumen hold backup; left bindings unchanged")
+            raise ValueError("invalid Lumen Gear Hold state; left bindings unchanged")
         if entry.get("pending") and "original" not in entry:
-            raise ValueError("invalid pending Lumen Gear backup")
+            raise ValueError("invalid pending Lumen remote binding state")
+    if isinstance(inputs, bool):
+        inputs = "1" if inputs else "0"
+    explicit = gear is None
+    if explicit and inputs == "enable" and config.get("enable_commands") not in (True, 1):
+        raise ValueError("In Mahta > Remote, turn on Enable Run command shortcuts.")
+    if not explicit and flag is not None and flag.is_file():
+        inputs = "0"
     want, acquired, settled = plan_keys(config, state, gear, inputs, home)
     if acquired != state:
         state_raw = write_state(state_path, acquired, state_raw)
@@ -187,13 +260,26 @@ def apply(config_path, state_path, gear, inputs, home):
         write_state(state_path, settled, state_raw)
     if not settled and state_path.exists():
         state_path.unlink()
+    if explicit and flag is not None:
+        if inputs == "enable":
+            try:
+                flag.unlink()
+            except FileNotFoundError:
+                pass
+        else:
+            flag.touch()
 
 
 if __name__ == "__main__":
-    if (len(sys.argv) != 6 or any(v not in ("0", "1") for v in sys.argv[3:5])
-            or sys.argv[5] not in HOME_IDS | {"dock", "off"}):
-        sys.exit("usage: remote-keys.py keybinds gear-backup gear(0|1) inputs(0|1) home(dock|off|app-id)")
+    args = sys.argv[1:]
     try:
-        apply(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "1", sys.argv[4] == "1", sys.argv[5])
+        if len(args) == 5 and args[2] == "input" and args[3] in ("on", "off"):
+            apply(Path(args[0]), Path(args[1]), None, "enable" if args[3] == "on" else "0", None, Path(args[4]))
+        elif (len(args) in (5, 6) and args[2] in ("0", "1") and args[3] in ("0", "1", "park")
+                and args[4] in HOME_IDS | {"dock", "off"}):
+            apply(Path(args[0]), Path(args[1]), args[2] == "1", args[3], args[4],
+                  Path(args[5]) if len(args) == 6 else None)
+        else:
+            sys.exit("usage: remote-keys.py keybinds state gear(0|1) inputs(0|1|park) home(dock|off|app-id) [input-off-flag], or keybinds state input on|off input-off-flag")
     except (OSError, ValueError) as error:
         sys.exit("Lumen remote bindings: " + str(error))

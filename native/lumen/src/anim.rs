@@ -148,11 +148,62 @@ pub(crate) fn tile_release_scale(from: f32, ms: u32) -> f32 {
         ((omega * t).cos() + (decay / omega) * (omega * t).sin())
 }
 
-pub(crate) fn tile_reorder_angle(age: u32) -> f32 {
-    const PERIOD: u32 = 520;
-    let phase = (age % PERIOD) as f32 / PERIOD as f32 * std::f32::consts::TAU;
-    let u = (age as f32 / 100.0).clamp(0.0, 1.0);
-    1.5_f32.to_radians() * (u * u * (3.0 - 2.0 * u)) * phase.sin()
+pub(crate) const WOBBLE_PERIOD_MS: u32 = 340;
+pub(crate) const WOBBLE_IN_MS: u32 = 150;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TileWobble {
+    pub(crate) angle: f32,
+    pub(crate) drift: [f32; 2],
+}
+
+impl TileWobble {
+    pub(crate) fn scaled(self, amount: f32) -> Self {
+        Self { angle: self.angle * amount, drift: self.drift.map(|d| d * amount) }
+    }
+
+    pub(crate) fn offset(self, w: f32, h: f32) -> [f32; 2] {
+        [self.drift[0] * w, self.drift[1] * h]
+    }
+
+    pub(crate) fn ramped(elapsed: u32) -> Self {
+        let t = (elapsed as f32 / WOBBLE_IN_MS as f32).min(1.0);
+        Self::sample(elapsed).scaled(t * t * (3.0 - 2.0 * t))
+    }
+
+    pub(crate) fn sample(elapsed: u32) -> Self {
+        // Two measured turns from the reference clip, normalized to the
+        // tile size. Entries are (horizontal drift, vertical drift, degrees).
+        // Playback was 0.25×: 1.35 s in the clip is about 340 ms here.
+        const FRAMES: [[f32; 3]; 12] = [
+            [-0.00320, -0.00731, -0.06],
+            [-0.00307, -0.00592,  0.25],
+            [-0.00281, -0.00320,  0.89],
+            [-0.00272,  0.00152,  1.58],
+            [-0.00088, -0.00023,  1.11],
+            [ 0.00078, -0.00111,  0.80],
+            [ 0.00320, -0.00412,  0.14],
+            [ 0.00114,  0.00020, -0.36],
+            [-0.00148,  0.00531, -1.10],
+            [-0.00234,  0.00731, -1.35],
+            [-0.00265,  0.00532, -1.19],
+            [-0.00311, -0.00003, -0.78],
+        ];
+        let n = FRAMES.len();
+        let phase = (elapsed % WOBBLE_PERIOD_MS) as f32 * n as f32 / WOBBLE_PERIOD_MS as f32;
+        let i = phase as usize;
+        let t = phase - i as f32;
+        let sample = |axis: usize| {
+            let a = FRAMES[(i + n - 1) % n][axis];
+            let b = FRAMES[i][axis];
+            let c = FRAMES[(i + 1) % n][axis];
+            let d = FRAMES[(i + 2) % n][axis];
+            // Periodic Catmull–Rom keeps the pose and its velocity continuous.
+            b + 0.5 * t * ((c - a) + t * ((2.0 * a - 5.0 * b + 4.0 * c - d)
+                + t * (-a + 3.0 * b - 3.0 * c + d)))
+        };
+        Self { angle: sample(2).to_radians(), drift: [sample(0), sample(1)] }
+    }
 }
 
 pub(crate) struct TileTap<T> {

@@ -29,9 +29,9 @@ const SIDE_DESCRIPTIONS: [&str; 1] = [
 const OVERLAY_ROWS: [(&str, &str, &str); 5] = [
     ("overlay-saver", "Screensaver over apps", "Your screensaver photos over the app you are watching, so after a key the app is where you left it. Off opens Lumen's own screensaver instead."),
     ("overlay-dock", "Dock over apps", "Home over an app brings up Lumen's dock over it: OK opens an app, Down or a second Home opens Lumen. Off makes Home open Lumen at once."),
-    ("overlay-guide", "Guide over Live TV", "LIST opens Now and Next over Live TV, GUIDE the full guide. Off leaves LIST to the TV, and GUIDE opens Lumen's Guide."),
     ("overlay-quick", "Control Center on the gear button", "Sound, picture and backlight over any app, on the gear button. In Lumen a short press opens Control Center. Hold the gear to open LG All Settings. Off releases the gear button."),
-    ("overlay-inputs", "Lumen Inputs on the input button", "Open Lumen's Inputs list with the remote's Input button. With Overlay installed, this also works over other apps. If there is only one source, switch to it immediately. Off releases the button. Existing custom bindings are kept."),
+    ("overlay-inputs", "Lumen Inputs on the input button", "Open Lumen's Inputs list with the remote's Input button. With Overlay installed, this also works over other apps. If there is only one source, switch to it immediately. On uses Lumen for Input Press and saves the previous Mahta action. Off restores it. Hold is unchanged."),
+    ("overlay-guide", "Guide over Live TV", "LIST opens Now and Next over Live TV, GUIDE the full guide. Off leaves LIST to the TV, and GUIDE opens Lumen's Guide."),
 ];
 pub const SIDE_OPTIONS: [&str; 1] = ["side-overlay"];
 
@@ -384,17 +384,16 @@ fn tv_rows(r: &mut Rows, facts: &Facts) {
     };
     let pre = if tv.is_some() && !ready { NEEDS_SCRIPTS } else { "" };
     let on_off = |v: &str| (if v == "on" { "On" } else if v == "off" { "Off" } else { "Not on this TV" }).to_string();
-    let lumen_home = tv.is_some_and(|t| LUMEN_IDS.contains(&t.home.as_str()));
+    let lumen_home = tv.is_some_and(|t| LUMEN_IDS.contains(&t.home.as_str()) || t.home_key == "lumen");
     let native_why = tv.map_or("", TvState::native_why);
     let dock_home = tv.is_some_and(TvState::dock_uses_home);
-    let home_label = if dock_home { "Lumen (Dock)" } else if lumen_home { "Lumen" }
+    let dock_assigned = tv.is_some_and(|t| t.home_key == "dock");
+    let home_label = if dock_assigned { "Lumen (Dock)" } else if lumen_home { "Lumen" }
         else if !native_why.is_empty() { "Not available" }
         else if tv.is_some_and(TvState::lg_home_restored) { "LG Home" }
         else { "Not verified" };
-    let home_help = tv.and_then(TvState::home_restore_block).unwrap_or_else(|| {
-        if !native_why.is_empty() && !lumen_home { native_why }
-        else { "Which app LG's own Home routes open. A separate Home button mapping in LG Input Hook can take priority." }
-    });
+    let home_help = if !native_why.is_empty() && !lumen_home && !dock_home { native_why }
+        else { "Switching to LG Home turns off Dock over apps. Switching back to Lumen restores it if it was on." };
     r.action("tv-home", Group::Tv, "Home button opens", format!("{pre}{home_help}"), shown("tv-home", home_label.into()));
     let power_why = tv.map_or("", TvState::power_on_why);
     let power_lumen = tv.is_some_and(|t| LUMEN_IDS.contains(&t.power_on.as_str()));
@@ -448,6 +447,15 @@ fn side_rows(r: &mut Rows, facts: &Facts) {
             _ if facts.busy == option => WORKING.to_string(),
             None => "Checking".into(),
             Some(tv) if !tv.scripts_ready() => "Needs TV scripts".into(),
+            Some(tv) if option == "overlay-inputs" => {
+                if tv.overlay_off.iter().any(|f| f == feature) { "Off".into() }
+                else { match tv.input_key.as_str() {
+                    "lumen" => "On".into(),
+                    "assigned" => crate::settings_tv::INPUT_ASSIGNED_LABEL.into(),
+                    "unassigned" => "Not assigned".into(),
+                    _ => "Not verified".into(),
+                } }
+            }
             Some(tv) => on_off(!tv.overlay_off.iter().any(|f| f == feature)),
         };
         r.action(option, Group::SideApps, title, description.into(), value);
@@ -742,18 +750,35 @@ mod tests {
         let all = options(&json!({}), &Facts { side: Some(&side), ..facts(&immich, &[]) });
         let ids: Vec<_> = all.iter().filter(|o| o.group == Group::SideApps).map(|o| o.id).collect();
         assert_eq!(ids, ["side-overlay", "overlay-saver", "overlay-dock", "dock-hide",
-            "overlay-guide", "overlay-quick", "overlay-inputs", "side-update"]);
+            "overlay-quick", "overlay-inputs", "overlay-guide", "side-update"]);
     }
 
     #[test]
     fn the_remote_input_toggle_is_separate_from_tv_input_and_visible_without_overlay() {
         let immich = Immich::default();
         for (overlay_off, expected) in [(vec!["quick".to_string()], "On"), (vec!["inputs".to_string()], "Off")] {
-            let tv = TvState { scripts: "ok".into(), overlay_off, tv_input: Some(true), ..Default::default() };
+            let tv = TvState { scripts: "ok".into(), input_key: "lumen".into(), overlay_off, tv_input: Some(true), ..Default::default() };
             let all = options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) });
             let toggle = find(&all, "overlay-inputs");
             assert_eq!(toggle.group, Group::SideApps);
             assert_eq!(toggle.value, expected);
+            assert_eq!(find(&all, TV_INPUT).value, "On");
+        }
+    }
+
+    #[test]
+    fn remote_input_reports_mahta_conflict_without_changing_other_toggles() {
+        let immich = Immich::default();
+        for (readback, expected) in [
+            ("input_key=assigned", crate::settings_tv::INPUT_ASSIGNED_LABEL),
+            ("input_key=lumen", "On"),
+            ("input_key=unassigned", "Not assigned"),
+            ("input_key=unknown", "Not verified"),
+            ("input_key=assigned\noverlay_inputs=off", "Off"),
+        ] {
+            let tv = crate::settings_tv::parse_tv_state(&format!("scripts=ok\ntv_input=on\n{readback}"));
+            let all = options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) });
+            assert_eq!(find(&all, "overlay-inputs").value, expected);
             assert_eq!(find(&all, TV_INPUT).value, "On");
         }
     }

@@ -14,6 +14,7 @@ const SIDE_LISTING: Option<&str> = Some("https://raw.githubusercontent.com/finge
 const AUTO_COMPARE_TV_SCRIPTS: bool = false;
 const VERIFY_FAILED: &str = "Couldn’t verify the change on the TV";
 
+pub(crate) const INPUT_ASSIGNED_LABEL: &str = "Assigned in Mahta";
 const MAHTA_COMMANDS_NOTICE: &str = "In Mahta > Remote, turn on Enable Run command shortcuts.";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -41,6 +42,7 @@ pub struct TvState {
     pub home: String,
     pub(crate) home_dock: bool,
     pub(crate) home_key: String,
+    pub(crate) input_key: String,
     pub(crate) remote_commands: RemoteCommands,
     pub(crate) stock_home: bool,
     pub native: String,
@@ -80,6 +82,7 @@ pub fn parse_tv_state(text: &str) -> TvState {
         home: field("home"),
         home_dock: field("home_dock") == "on",
         home_key: field("home_key"),
+        input_key: field("input_key"),
         remote_commands: match field("mahta_commands").as_str() {
             "on" => RemoteCommands::Enabled,
             "off" => RemoteCommands::Disabled,
@@ -112,19 +115,19 @@ impl TvState {
         self.home_dock || self.home_key == "dock"
     }
 
-    pub(crate) fn home_restore_block(&self) -> Option<&'static str> {
-        if self.home_dock {
-            Some("Turn off Dock over apps in Settings > Side Apps before switching to LG Home.")
-        } else if self.home_key == "dock" {
-            Some("Lumen Overlay is still releasing the Home button. Try again in a moment.")
-        } else {
-            None
-        }
+    pub(crate) fn home_button_action(&self) -> &'static str {
+        if self.dock_uses_home() || self.home_key == "lumen"
+            || ["com.samrenfrew.lumen", "com.samrenfrew.lumen.dev", crate::APP_ID, crate::LEGACY_APP_ID].contains(&self.home.as_str())
+        { "nativeOff" } else { "nativeOn" }
     }
 
     pub(crate) fn lg_home_restored(&self) -> bool {
         self.stock_home && (self.home.is_empty() || self.home == "com.webos.app.home")
             && self.home_key == "none" && !self.home_dock
+    }
+
+    pub(crate) fn input_shortcut_on(&self) -> bool {
+        self.input_key == "lumen" && !self.overlay_off.iter().any(|f| f == "inputs")
     }
 
     pub fn scripts_ready(&self) -> bool {
@@ -534,8 +537,9 @@ fn tv_matches(action: &str, raw: &str, state: &TvState) -> bool {
         "overlayGuideOff" => see("overlay_guide", "off"),
         "overlayQuickOn" => see("overlay_quick", "on"),
         "overlayQuickOff" => see("overlay_quick", "off"),
-        "overlayInputsOn" => see("overlay_inputs", "on"),
-        "overlayInputsOff" => see("overlay_inputs", "off"),
+        "overlayInputsOn" => see("overlay_inputs", "on") && state.input_shortcut_on()
+            && state.remote_commands == RemoteCommands::Enabled,
+        "overlayInputsOff" => see("overlay_inputs", "off") && matches!(state.input_key.as_str(), "assigned" | "unassigned"),
         "overlaySaverOn" => see("overlay_saver", "on"),
         "overlaySaverOff" => see("overlay_saver", "off"),
         "overlayDockOn" => see("overlay_dock", "on"),
@@ -667,7 +671,6 @@ fn verify_job(shared: Shared, epoch: u64, dir: String, verify: Verify, command: 
                 }
                 let (text, error) = if action == "nativeOff" && !command.1 {
                     if matches { ("LG Home restored".into(), false) }
-                    else if let Some(why) = state.as_ref().and_then(TvState::home_restore_block) { (why.into(), true) }
                     else if state.as_ref().is_some_and(|s| s.stock_home && s.home_key == "remapped") {
                         ("LG Home is back, but LG Input Hook still remaps the Home button.".into(), true)
                     } else { verified_result(command, matches) }
@@ -754,6 +757,23 @@ pub(crate) fn progress_text(action: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_permission_flag_does_not_stand_in_for_the_active_mahta_binding() {
+        for (raw, on, off) in [
+            ("overlay_inputs=on\ninput_key=lumen\nmahta_commands=on", true, false),
+            ("overlay_inputs=on\ninput_key=assigned\nmahta_commands=on", false, false),
+            ("overlay_inputs=on\ninput_key=lumen\nmahta_commands=off", false, false),
+            ("overlay_inputs=off\ninput_key=assigned", false, true),
+            ("overlay_inputs=off\ninput_key=unassigned", false, true),
+            ("overlay_inputs=off\ninput_key=lumen", false, false),
+            ("overlay_inputs=off\ninput_key=unknown", false, false),
+        ] {
+            let state = parse_tv_state(raw);
+            assert_eq!(tv_matches("overlayInputsOn", raw, &state), on, "{raw}");
+            assert_eq!(tv_matches("overlayInputsOff", raw, &state), off, "{raw}");
+        }
+    }
 
     #[test]
     fn a_job_holds_one_guard_and_one_notice_until_readback_finishes() {

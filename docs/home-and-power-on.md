@@ -78,7 +78,7 @@ hides the new file. Each step is logged to `/tmp/homehook.log`.
 From Lumen: Settings > System > TV scripts installs or updates the scripts from the app itself (they ship in the app's `tv/` folder; the
 build copies them from `tools/tv/`). Then Settings > Home and Power:
 
-- **Home button opens**: Lumen or LG Home. OK switches it. Shows "Not available" with the reason when the TV has no `blockSystemApp`.
+- **Home button opens**: Lumen or LG Home. When switching to LG Home, Settings turns off Dock over apps if it was on and waits for Lumen to release the shortcut. Switching back restores Dock only if this setting suspended it. A custom Mahta Home assignment is left alone. This does not change **When the TV turns on**.
 - **When the TV turns on**: Lumen or Last input, with "(after a restart)" until the TV has restarted, and a **Restart the TV now** row
   meanwhile. Shows "Not available" with the reason when `bootd` here does not read the copy.
 

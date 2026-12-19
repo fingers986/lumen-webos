@@ -18,9 +18,88 @@ class InputShortcutTest(unittest.TestCase):
         self.root = Path(temp.name)
 
     def bind(self, enabled):
+        mode = str(int(enabled)) if isinstance(enabled, bool) else enabled
         subprocess.run(["python3", TV / "remote-keys.py", self.root / "keys.json",
-                        self.root / "gear-backup.json", "0", str(int(enabled)), "off"], check=True)
+                        self.root / "gear-hold-binding.json", "0", mode, "off",
+                        self.root / "overlay-inputs-off"], check=True)
         return json.loads((self.root / "keys.json").read_text())
+
+    def settings(self, action):
+        # Exercise the real Settings entry point and shared binding helper,
+        # setting only the fixture file paths (no TV, network or privileged calls).
+        src = (TV / "home-setup.sh").read_text()
+        script = src.split("\ninput_feature () {", 1)[1].split("\n\ncase", 1)[0]
+        prelude = """
+HH="$1"
+REMOTE_BINDINGS="$HH/keys.json"
+OVERLAY_FEATURES="guide quick inputs saver dock"
+say () { printf '%s\n' "$*"; }
+sync () { :; }
+"""
+        (self.root / "remote-keys.py").write_text((TV / "remote-keys.py").read_text())
+        return subprocess.run(["sh", "-s", "--", str(self.root), action],
+                              input=prelude + "\ninput_feature () {" + script + '\noverlay_feature inputs "$2"\n',
+                              text=True, capture_output=True)
+
+    def test_explicit_on_saves_hdmi_press_and_off_restores_with_hold_untouched(self):
+        path = self.root / "keys.json"
+        original = {"enable_commands": True, "241": {"action": "launch", "id": "com.webos.app.hdmi3",
+                    "hold_command": "my old hold"}, "hold_bindings": {"241": {"action": "launch", "id": "hold.app"}},
+                    "139": {"action": "disable"}, "773": {"action": "launch", "id": "my.home"}, "reload": "p"}
+        path.write_text(json.dumps(original))
+        self.assertEqual(self.bind(True), original, "boot must not opt in for the user")
+        for _ in range(2):
+            result = self.settings("on")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = dict(original, **{"241": {"action": "exec", "command": "sh /var/lib/homehook/input.sh",
+                                                "hold_command": "my old hold"}})
+            self.assertEqual(json.loads(path.read_bytes()), expected)
+        result = self.settings("off")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(path.read_bytes()), original)
+        self.assertTrue((self.root / "overlay-inputs-off").is_file())
+        self.assertEqual(self.bind(True), original, "a stale watcher sample must respect Off")
+
+    def test_native_only_restores_press_outside_home_then_reacquires(self):
+        path = self.root / "keys.json"
+        original = {"enable_commands": True, "241": {"action": "launch", "id": "com.webos.app.hdmi3"}}
+        path.write_text(json.dumps(original))
+        self.assertEqual(self.settings("on").returncode, 0)
+        self.assertEqual(self.bind("park"), original)
+        self.assertEqual(self.bind(True)["241"]["action"], "exec")
+        self.assertEqual(self.bind("park"), original)
+        self.assertEqual(self.settings("off").returncode, 0)
+        self.assertFalse((self.root / "gear-hold-binding.json").exists())
+        self.assertEqual(json.loads(path.read_bytes()), original)
+
+    def test_manual_press_or_hold_change_is_not_overwritten_when_released(self):
+        path = self.root / "keys.json"
+        original = {"enable_commands": True, "241": {"action": "launch", "id": "com.webos.app.hdmi3", "hold_command": "old"}}
+        path.write_text(json.dumps(original))
+        self.assertEqual(self.settings("on").returncode, 0)
+        active = json.loads(path.read_bytes())
+        active["241"]["hold_command"] = "updated"
+        path.write_text(json.dumps(active))
+        self.assertEqual(self.settings("off").returncode, 0)
+        original["241"]["hold_command"] = "updated"
+        self.assertEqual(json.loads(path.read_bytes()), original)
+        self.assertEqual(self.settings("on").returncode, 0)
+        original["241"]["id"] = "custom.app"
+        path.write_text(json.dumps(original))
+        self.assertEqual(self.bind(True), original)
+        self.assertEqual(self.settings("off").returncode, 0)
+        self.assertEqual(json.loads(path.read_bytes()), original)
+
+    def test_explicit_on_without_run_command_support_keeps_the_old_press_and_flag(self):
+        path = self.root / "keys.json"
+        original = {"enable_commands": False, "241": {"action": "launch", "id": "com.webos.app.hdmi3"}}
+        path.write_text(json.dumps(original))
+        (self.root / "overlay-inputs-off").touch()
+        result = self.settings("on")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Enable Run command shortcuts", result.stderr)
+        self.assertEqual(json.loads(path.read_bytes()), original)
+        self.assertTrue((self.root / "overlay-inputs-off").exists())
 
     def test_binding_preserves_existing_custom_action_and_other_buttons(self):
         path = self.root / "keys.json"
@@ -84,7 +163,7 @@ class InputShortcutTest(unittest.TestCase):
     def test_input_off_leaves_native_to_lg_too(self):
         self.assertEqual(self.route(NATIVE, True, inputs_off=True), [])
 
-    def test_watcher_ignores_the_quick_flag_and_tracks_its_own_flag(self):
+    def test_watcher_routes_by_foreground_and_applies_off_under_the_shared_lock(self):
         src = (TV / "watch.sh").read_text()
         fn = src.split("\ninput_bind_state() {", 1)[1].split("\n}\n", 1)[0]
         body = """
@@ -107,7 +186,7 @@ input_bind_state "$PRIMARY"
 """
         result = subprocess.run(["sh", "-s", "--", str(self.root)], input=body, text=True,
                                 capture_output=True, check=True)
-        self.assertEqual(result.stdout, "10001")
+        self.assertEqual(result.stdout, "111park1")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 use crate::liquid::{focus_row, FocusSet, PressShape};
-use crate::anim::{tile_release_scale, tile_reorder_angle, Anim, ButtonPress, InkFade, InkFades, INK_FADE_MS, Spring, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL, TILE_DIP, TILE_RELEASE_MS};
-use crate::tile_motion::{Axis, TileMotion};
+use crate::anim::{tile_release_scale, Anim, ButtonPress, InkFade, InkFades, INK_FADE_MS, Spring, TileTap, TileWobble, WOBBLE_IN_MS as REORDER_IN_MS, EASE, EASE_OUT, EASE_SCROLL, EASE_VEIL, TILE_DIP, TILE_RELEASE_MS};
+use crate::tile_motion::{set_tile_lift, Axis, TileMotion, APP_TILE_FOCUS_SCALE as LIFT_APP};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
 use crate::draw::{scroll_sides, decoded, Decoded, Draw, Glass, GlassScene, Plate, Shape, Style};
@@ -47,12 +47,11 @@ const BAR_END_CORNER_DELTA: f32 = (TILE_H / 2.0 - TILE_RADIUS) * (LIFT_APP - 1.0
 // Includes the bezel, shadow, and the 200 px diagonal end sheen.
 const BAR_REPAINT_END: f32 = PLATE_MARGIN + 320.0;
 const GRID_DROP: f32 = 40.0;
-const LIFT_APP: f32 = 1.20;
 const LIFT_SECONDARY: f32 = 1.14;
-const REORDER_IN_MS: u32 = 150;
 const REORDER_OUT_MS: u32 = 170;
 #[cfg(test)]
-const WOBBLE_PERIOD_MS: u32 = 520;
+#[cfg(test)]
+use crate::anim::WOBBLE_PERIOD_MS;
 const FREE_TILT_RETURN_MS: f32 = 160.0;
 const POINTER_RETURN_SHRINK_LEFT: f32 = 0.40;
 const TILT_ENTER_MS: f32 = 100.0;
@@ -99,6 +98,8 @@ const CAST_ICON: f32 = 30.0;
 const CAST_HOURS: usize = 6;
 const RAIN_LIKELY: i32 = 50;
 const MENU_W: f32 = 400.0;
+const MENU_OPEN_MS: u32 = 180;
+const MENU_DIM_ALPHA: f32 = 0.30;
 const MENU_ITEM_H: f32 = 58.0;
 const MENU_ITEM_STEP: f32 = 58.0;
 const MENU_PAD: f32 = 14.0;
@@ -437,8 +438,8 @@ impl LaunchTilePose {
     }
 }
 
-// A launch tap stays pressed until Home loses the foreground. A menu hold
-// still uses its own overshoot, independently of the app-return motion.
+// A held press dips the tile. A completed tap or context hold releases
+// from the current size using the same existing spring.
 struct TilePress {
     id: String,
     began: u32,
@@ -462,7 +463,7 @@ impl TilePress {
 
     fn painted_scale(&self, surface: LaunchTile, selected: bool, focus: f32, now: u32) -> f32 {
         let scale = self.at_focus(focus, now);
-        if selected && self.pop.is_none() && focus > 0.0 {
+        if selected && focus > 0.0 {
             self.painted.set(Some((surface, focus, scale)));
         }
         scale
@@ -535,12 +536,8 @@ enum TileHover {
 
 const KEY_TILT_ATTACK_MS: u32 = 85;
 const KEY_TILT_REBOUND_MS: u32 = 125;
-const KEY_TILT_SETTLE_MS: u32 = 100;
-const HOME_FOCUS_HANDOFF_MS: u32 = KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS;
-const DEPARTING_TILT_ATTACK_MS: u32 = 200;
-const DEPARTING_TILT_REBOUND_MS: u32 = 270;
+const KEY_FOCUS_HANDOFF_MS: u32 = KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS;
 const DEPARTING_TILT_SETTLE_MS: u32 = 180;
-const KEY_TILT_REBOUND: f32 = 0.30;
 const HOME_TILT_DEGREES: f32 = 10.0;
 const HOME_TILT_ORBIT_RADIUS: f32 = 3.0;
 const HOME_TILT_ORBIT_SWEEP: f32 = 1.22; // radians from centre to either end of the arc
@@ -579,20 +576,9 @@ fn tile_hover_orbit([_, _, sx, sy]: [f32; 4], w: f32, h: f32) -> (f32, f32) {
     (dx * distance / direction_length, dy * distance / direction_length)
 }
 
-// Short rounded ends preserve a smooth reversal without the long,
-// almost stationary tail of smoothstep when the outgoing pulse is slowed.
-fn directional_tilt_ease(p: f32, departing: bool) -> f32 {
+fn directional_tilt_ease(p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
-    if !departing { return p * p * (3.0 - 2.0 * p); }
-    let ramp = 0.10;
-    let span = 1.0 - ramp;
-    if p < ramp {
-        p * p / (2.0 * ramp * span)
-    } else if p > span {
-        1.0 - (1.0 - p).powi(2) / (2.0 * ramp * span)
-    } else {
-        (p - 0.5 * ramp) / span
-    }
+    p * p * (3.0 - 2.0 * p)
 }
 
 struct DirectionalTilt {
@@ -601,7 +587,6 @@ struct DirectionalTilt {
     started: u32,
     edge_key: Option<Key>,
     departing: bool,
-    overlay_rebound: bool,
     from: [f32; 2],
     from_light: f32,
 }
@@ -616,7 +601,7 @@ impl DirectionalTilt {
             Key::Down => (limit, 0.0),
             _ => return None,
         };
-        Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, departing: false, overlay_rebound: false, from: [0.0; 2], from_light: 0.0 })
+        Some(Self { tile, target: tilt_from_sines(sx, sy)?, started, edge_key: None, departing: false, from: [0.0; 2], from_light: 0.0 })
     }
 
     fn leaving(tile: usize, key: Key, now: u32) -> Option<Self> {
@@ -625,20 +610,12 @@ impl DirectionalTilt {
         Some(pulse)
     }
 
-    fn phase_times(&self) -> (u32, u32, u32) {
-        let (attack, release, settle) = if self.departing && !self.overlay_rebound {
-            (KEY_TILT_REBOUND_MS, KEY_TILT_ATTACK_MS, 0)
-        } else if self.departing {
-            (DEPARTING_TILT_ATTACK_MS, DEPARTING_TILT_REBOUND_MS, DEPARTING_TILT_SETTLE_MS)
+    fn phase_times(&self) -> (u32, u32) {
+        if self.departing {
+            (KEY_TILT_REBOUND_MS, KEY_TILT_ATTACK_MS)
         } else {
-            (KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS, KEY_TILT_SETTLE_MS)
-        };
-        (attack, release, if self.overlay_rebound { settle } else { 0 })
-    }
-
-    fn for_dock_overlay(mut self, overlay: bool) -> Self {
-        self.overlay_rebound = overlay;
-        self
+            (KEY_TILT_ATTACK_MS, KEY_TILT_REBOUND_MS)
+        }
     }
 
     fn opposite(key: Key) -> Key {
@@ -676,11 +653,11 @@ impl DirectionalTilt {
             return 0.0; // No focus handoff when pushing against an edge.
         }
         let elapsed = now.wrapping_sub(self.started);
-        let (attack, rebound, settle) = self.phase_times();
-        let ease = |elapsed, span| directional_tilt_ease(elapsed as f32 / span as f32, false);
-        if self.departing && !self.overlay_rebound {
-            let reversed = HOME_FOCUS_HANDOFF_MS.saturating_sub(elapsed);
-            let light = if elapsed >= HOME_FOCUS_HANDOFF_MS {
+        let (attack, rebound) = self.phase_times();
+        let ease = |elapsed, span| directional_tilt_ease(elapsed as f32 / span as f32);
+        if self.departing {
+            let reversed = KEY_FOCUS_HANDOFF_MS.saturating_sub(elapsed);
+            let light = if elapsed >= KEY_FOCUS_HANDOFF_MS {
                 0.0
             } else if reversed < KEY_TILT_ATTACK_MS / 2 {
                 ease(reversed, KEY_TILT_ATTACK_MS / 2)
@@ -690,22 +667,18 @@ impl DirectionalTilt {
             return light + (1.0 - light) * self.from_light * (1.0 - ease(elapsed, attack));
         }
         // Reach cursor lighting during the lean, then return to the static
-        // light while the tile straightens. The detached Dock keeps its curve.
+        // light while the tile straightens.
         if elapsed < attack / 2 {
             let t = ease(elapsed, attack / 2);
             self.from_light + (1.0 - self.from_light) * t
-        } else if !self.overlay_rebound {
-            1.0 - ease(elapsed.saturating_sub(attack), rebound)
-        } else if elapsed < attack + rebound {
-            1.0
         } else {
-            1.0 - ease(elapsed - attack - rebound, settle)
+            1.0 - ease(elapsed.saturating_sub(attack), rebound)
         }
     }
 
     fn active(&self, now: u32) -> bool {
-        let (attack_ms, rebound_ms, settle_ms) = self.phase_times();
-        self.edge_key.is_some() || now.wrapping_sub(self.started) < attack_ms + rebound_ms + settle_ms
+        let (attack_ms, rebound_ms) = self.phase_times();
+        self.edge_key.is_some() || now.wrapping_sub(self.started) < attack_ms + rebound_ms
     }
 
     fn animating(&self, now: u32) -> bool {
@@ -718,21 +691,15 @@ impl DirectionalTilt {
 
     fn at(&self, now: u32) -> Option<[f32; 4]> {
         let t = now.wrapping_sub(self.started);
-        let ease = |at: u32, length: u32| directional_tilt_ease(at as f32 / length as f32, self.departing && self.overlay_rebound);
-        let (attack_ms, rebound_ms, settle_ms) = self.phase_times();
+        let ease = |at: u32, length: u32| directional_tilt_ease(at as f32 / length as f32);
+        let (attack_ms, rebound_ms) = self.phase_times();
         if self.edge_key.is_some() || t <= attack_ms {
             let n = ease(t, attack_ms);
             let angle = |from: f32, goal: f32| (from.asin() * (1.0 - n) + goal.asin() * n).sin();
             return tilt_from_sines(angle(self.from[0], self.target[2]), angle(self.from[1], self.target[3]));
         }
-        let amount = if !self.overlay_rebound {
-            1.0 - ease(t - attack_ms, rebound_ms)
-        } else if t <= attack_ms + rebound_ms {
-            1.0 - (1.0 + KEY_TILT_REBOUND) * ease(t - attack_ms, rebound_ms)
-        } else {
-            -KEY_TILT_REBOUND * (1.0 - ease(t - attack_ms - rebound_ms, settle_ms))
-        };
-        // Scale the angle, not its sine. Home never leans past flat.
+        let amount = 1.0 - ease(t - attack_ms, rebound_ms);
+        // Scale the angle, not its sine. Neither Home nor Dock leans past flat.
         tilt_from_sines((self.target[2].asin() * amount).sin(), (self.target[3].asin() * amount).sin())
     }
 }
@@ -821,12 +788,36 @@ impl TiltReturn {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ReorderPose {
+    carry: f32,
+    angle: f32,
+    // Fractions of the tile's painted width and height, independent of its slot.
+    drift: [f32; 2],
+}
+
+impl ReorderPose {
+    fn mix(self, to: Self, amount: f32) -> Self {
+        let blend = |a: f32, b: f32| a + (b - a) * amount;
+        Self { carry: blend(self.carry, to.carry), angle: blend(self.angle, to.angle),
+            drift: [blend(self.drift[0], to.drift[0]), blend(self.drift[1], to.drift[1])] }
+    }
+
+    fn offset(self, w: f32, h: f32) -> [f32; 2] {
+        [self.drift[0] * w, self.drift[1] * h]
+    }
+
+    fn place(self, (x, y, w, h): (f32, f32, f32, f32)) -> (f32, f32) {
+        let [dx, dy] = self.offset(w, h);
+        (x + dx, y + dy)
+    }
+}
+
 struct ReorderVisual {
     id: String,
     lifting: bool,
     since: u32,
-    from_mix: f32,
-    from_angle: f32,
+    from: ReorderPose,
 }
 
 impl ReorderVisual {
@@ -835,18 +826,18 @@ impl ReorderVisual {
         t * t * (3.0 - 2.0 * t)
     }
 
-    fn pose(&self, now: u32) -> (f32, f32) {
+    fn wobble(elapsed: u32) -> ReorderPose {
+        let TileWobble { angle, drift } = TileWobble::sample(elapsed);
+        ReorderPose { carry: 1.0, angle, drift }
+    }
+
+    fn pose(&self, now: u32) -> ReorderPose {
         let elapsed = now.wrapping_sub(self.since);
         if !self.lifting {
-            let left = 1.0 - Self::smooth(elapsed as f32 / REORDER_OUT_MS as f32);
-            return (self.from_mix * left, self.from_angle * left);
+            return self.from.mix(ReorderPose::default(), Self::smooth(elapsed as f32 / REORDER_OUT_MS as f32));
         }
         let t = Self::smooth(elapsed as f32 / REORDER_IN_MS as f32);
-        let mix = self.from_mix + (1.0 - self.from_mix) * t;
-        // Start swaying immediately, ramping the angle without moving or
-        // resizing the already focused tile.
-        let angle = self.from_angle * (1.0 - t) + tile_reorder_angle(elapsed);
-        (mix, angle)
+        self.from.mix(Self::wobble(elapsed), t)
     }
 
     fn active(&self, now: u32) -> bool {
@@ -857,6 +848,14 @@ impl ReorderVisual {
 pub(crate) enum PanelScene {
     Controls { submenu: bool },
     Inputs,
+}
+
+struct MenuTileLight {
+    bounds: [f32; 4],
+    radius: f32,
+    tilt: [f32; 4],
+    turn: f32,
+    clip_y: [f32; 2],
 }
 
 #[derive(Default)]
@@ -975,12 +974,17 @@ pub struct Home {
     button_press: ButtonPress<HomePointerTarget>,
     moving: Option<String>,
     reorder_visual: Option<ReorderVisual>,
+    reorder_press: TileTap<u64>,
+    reorder_drag: crate::pointer::ReorderDrag,
     order_slides: HashMap<String, OrderSlide>,
     menu: Menu,
     pub(crate) folder_targets: Vec<String>,
     tile_press: Option<TilePress>,
     launch_tile_return: Option<LaunchTilePose>,
     menu_backdrop: BackdropCapture,
+    menu_dim: Anim,
+    menu_light_source: Option<(bool, String)>,
+    menu_tile_light: Option<MenuTileLight>,
     folder_backdrop: BackdropCapture,
     guide_backdrop: BackdropCapture,
     panel_backdrop: BackdropCapture,
@@ -1457,12 +1461,17 @@ impl Home {
             button_press: ButtonPress::default(),
             moving: None,
             reorder_visual: None,
+            reorder_press: TileTap::new(),
+            reorder_drag: Default::default(),
             order_slides: HashMap::new(),
             menu: Menu { pointer_app: None, from_folder: false, folders: false, confirm: false, index: 0, anchor: None, align_bottom: false, first: 0, scroll: Anim::still(0.0), opened_at: None, slide: None, lift: FocusSet::default() },
             folder_targets: Vec::new(),
             tile_press: None,
             launch_tile_return: None,
             menu_backdrop: BackdropCapture::default(),
+            menu_dim: Anim::still(0.0),
+            menu_light_source: None,
+            menu_tile_light: None,
             folder_backdrop: BackdropCapture::default(),
             guide_backdrop: BackdropCapture::default(),
             panel_backdrop: BackdropCapture::default(),
@@ -2215,10 +2224,26 @@ impl Home {
         false
     }
 
+    pub(crate) fn release_tile_for_launch(&mut self, id: &str, now: u32) {
+        if self.reduce_motion { return; }
+        if let Some(press) = self.tile_press.as_mut().filter(|press| press.id == id && press.pop.is_none() && !press.launching) {
+            press.pop = Some((now, press.scale(now)));
+        } else {
+            // A numeric shortcut can activate without a down/hold phase.
+            self.tile_press = Some(TilePress { id: id.to_owned(), began: now,
+                pop: Some((now, TILE_DIP)), launching: false, painted: Cell::new(None) });
+        }
+    }
+
     pub(crate) fn commit_tile_press(&mut self, id: &str) {
-        if let Some(press) = self.tile_press.as_mut().filter(|press| press.id == id && press.pop.is_none()) {
-            // Do not rebound while webOS is handing off the foreground.
+        if let Some(press) = self.tile_press.as_mut().filter(|press| press.id == id) {
             press.launching = true;
+        }
+    }
+
+    pub(crate) fn leave_folder_for_launch(&mut self) {
+        if self.zone == Zone::Folder {
+            self.zone = Zone::Rows;
         }
     }
 
@@ -2256,6 +2281,12 @@ impl Home {
             Some([x, y, w, h])
         };
         let pointer_app = (!from_folder).then(|| self.tiles.get(self.focus).map(|tile| tile.app.id.clone())).flatten();
+        self.menu_light_source = if from_folder {
+            self.folder.as_ref().and_then(|(_, tiles)| tiles.get(self.folder_index))
+                .map(|tile| (true, tile.app.id.clone()))
+        } else {
+            pointer_app.as_ref().map(|id| (false, id.clone()))
+        };
         let from_dock = !from_folder && self.place_of(self.focus).0 == 0;
         self.menu = Menu { pointer_app, from_folder, folders: false, confirm: false, index: 0, anchor, align_bottom: from_dock, first: 0, scroll: Anim::still(0.0), opened_at: Some(now), slide: None, lift: FocusSet::default() };
         // Decide from the parent page alone. Submenu height changes must not flip the anchor.
@@ -2290,8 +2321,10 @@ impl Home {
 
     pub(crate) fn cancel_reorder(&mut self) {
         self.reset_tile_press();
+        self.reorder_press.clear();
         let was_reordering = self.moving.take().is_some();
         self.reorder_visual = None;
+        self.reorder_drag = Default::default();
         self.order_slides.clear();
         let had_pointer_menu = self.menu.pointer_app.take().is_some();
         if self.zone == Zone::Menu && (was_reordering || had_pointer_menu) {
@@ -2353,17 +2386,14 @@ impl Home {
                     self.release_directional_tilt(now);
                     self.returning_tilts.retain(|r| r.tile != self.focus && r.tile != from);
                     self.departing_tilts.retain(|p| p.tile != from && p.tile != self.focus && p.active(now));
-                    if !self.dock {
-                        // Keep the incoming lift unchanged. Only the departing
-                        // tile uses the incoming spring's parameters in reverse
-                        // spatial direction, instead of the faster generic drop.
-                        if let Some(tile) = self.tiles.get_mut(from) {
-                            tile.motion.lift.to(0.0, look.row_lift_ms, look.row_lift_bounce, now);
-                        }
+                    // The departing tile uses the incoming spring's parameters
+                    // in reverse spatial direction, in both Home and Dock Overlay.
+                    if let Some(tile) = self.tiles.get_mut(from) {
+                        set_tile_lift(&mut tile.motion.lift, 0.0, (look.row_lift_ms, look.row_lift_bounce), false, true, now);
                     }
-                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.for_dock_overlay(self.dock).starting_at(prior).continuing_light(prior_light));
+                    self.directional_tilt = DirectionalTilt::new(self.focus, key, now).map(|p| p.starting_at(prior).continuing_light(prior_light));
                     if let Some(pulse) = DirectionalTilt::leaving(from, key, now) {
-                        self.departing_tilts.push(pulse.for_dock_overlay(self.dock).starting_at(departing).continuing_light(departing_light));
+                        self.departing_tilts.push(pulse.starting_at(departing).continuing_light(departing_light));
                     }
                 } else if !self.directional_tilt.as_ref().is_some_and(|p| p.tile == self.focus && p.edge_key == Some(key)) {
                     self.release_directional_tilt(now);
@@ -2460,14 +2490,15 @@ impl Home {
                     Key::Back => self.zone = Zone::Rows,
                     Key::Ok => {
                         let id = self.folder.as_ref().and_then(|(_, inside)| inside.get(self.folder_index)).map(|t| t.app.id.clone());
-                        self.zone = Zone::Rows;
+                        // Keep the folder visible so the selected tile can
+                        // rebound before the application handoff.
                         return id.map(Action::Open);
                     }
                     _ => {}
                 }
                 None
             }
-            Zone::Rows => self.rows_key(key),
+            Zone::Rows => self.rows_key(key, now),
         }
     }
 
@@ -2491,7 +2522,7 @@ impl Home {
         Some(Action::Open(tile.app.id.clone()))
     }
 
-    fn rows_key(&mut self, key: Key) -> Option<Action> {
+    fn rows_key(&mut self, key: Key, now: u32) -> Option<Action> {
         if self.tiles.is_empty() {
             if key == Key::Up {
                 self.zone = Zone::Top;
@@ -2499,6 +2530,13 @@ impl Home {
             return None;
         }
         if let Some(id) = self.moving.clone() {
+            if key.is_direction() || matches!(key, Key::Ok | Key::Back) {
+                if let Some(at) = self.tiles.iter().position(|tile| tile.app.id == id) {
+                    let centre = self.reorder_tile_centre(at, now);
+                    self.reorder_drag.handoff(ink_key(&id), centre,
+                        if self.reduce_motion { 0.0 } else { REORDER_OUT_MS as f32 }, now);
+                }
+            }
             return match key {
                 Key::Left | Key::Right => {
                     let at = self.tiles.iter().position(|tile| tile.app.id == id)?;
@@ -2508,6 +2546,11 @@ impl Home {
                 Key::Up => Some(Action::Move(id, -(self.cols as isize))),
                 Key::Down => Some(Action::Move(id, self.cols as isize)),
                 Key::Ok | Key::Back => {
+                    if key == Key::Ok && !self.reduce_motion {
+                        self.reorder_press.trigger(ink_key(&id), now);
+                    } else {
+                        self.reorder_press.clear();
+                    }
                     self.moving = None;
                     self.focus_changed = true;
                     Some(Action::FinishMove(key == Key::Ok))
@@ -2666,6 +2709,8 @@ impl Home {
                 self.zone = Zone::Rows;
                 self.tile_press = None;
                 if pick == MenuItem::Edit {
+                    self.reorder_press.clear();
+                    self.reorder_drag = Default::default();
                     self.moving = Some(id);
                     return None;
                 }
@@ -2818,6 +2863,29 @@ impl Home {
         (changed || changed_focus, true)
     }
 
+    fn reorder_tile_centre(&self, at: usize, now: u32) -> [f32; 2] {
+        let (x, y, w, h, _) = self.tile_box(at, now);
+        [x + w * 0.5, y + h * 0.5]
+    }
+
+    fn reorder_slot_box(&self, at: usize, now: u32) -> [f32; 4] {
+        let [x, y, _, _] = self.order_layout(at, now, false);
+        [x, y, TILE_W, TILE_H]
+    }
+
+    pub(crate) fn drag_reorder(&mut self, point: [f32; 2], now: u32) -> (bool, Option<Action>) {
+        let Some(id) = self.moving.as_deref() else { return (false, None); };
+        let Some(at) = self.tiles.iter().position(|t| t.app.id == id) else { return (false, None); };
+        let base = self.reorder_tile_centre(at, now);
+        let centre = self.reorder_drag.centre(ink_key(id), base, true, now);
+        let Some(point) = self.reorder_drag.sample(point, centre, [0.0, 0.0, DESIGN_W, DESIGN_H]) else {
+            return (false, None);
+        };
+        let target = (0..self.tiles.len()).find(|&i| (self.place_of(i).0 == 0 || self.viewport_lower())
+            && crate::pointer::reorder_slot(point, self.reorder_slot_box(i, now), [0.0, DESIGN_H]));
+        (true, target.filter(|&to| to != at).map(|to| Action::Move(id.to_owned(), to as isize - at as isize)))
+    }
+
     pub fn point(&mut self, d: &Draw, x: f32, y: f32, now: u32) -> bool {
         let hit = self.painted_hit(x, y);
         let region = hit.map(|(target, _, _)| target.region);
@@ -2941,11 +3009,19 @@ impl Home {
         self.pointer_region(region)
     }
 
+    pub(crate) fn begin_reorder_confirmation(&mut self, now: u32) -> bool {
+        if self.reduce_motion || self.dock || self.zone != Zone::Rows { return false; }
+        let Some(id) = self.moving.as_deref() else { return false; };
+        self.reorder_press.begin(ink_key(id), now);
+        true
+    }
+
     pub(crate) fn begin_button_press(&mut self, target: HomePointerTarget, now: u32) {
-        if !self.reduce_motion && matches!(target.region, PointerRegion::Top(_) | PointerRegion::Menu(..))
-            && self.pointer_region(target.region) == Some(target)
-        {
-            self.button_press.begin(target, now);
+        if self.reduce_motion || self.pointer_region(target.region) != Some(target) { return; }
+        match target.region {
+            PointerRegion::Top(_) | PointerRegion::Menu(..) => self.button_press.begin(target, now),
+            PointerRegion::Lifted(_) => { self.begin_reorder_confirmation(now); }
+            _ => {}
         }
     }
 
@@ -2954,7 +3030,7 @@ impl Home {
     }
 
     pub(crate) fn release_button_press(&mut self, now: u32) -> bool {
-        self.button_press.release(now)
+        self.button_press.release(now) | self.reorder_press.release(now)
     }
 
     pub(crate) fn start_button_press(&mut self, target: HomePointerTarget, now: u32) -> bool {
@@ -3122,17 +3198,20 @@ impl Home {
         self.engaged = true;
         self.zone = Zone::Rows;
         self.moving = None;
+        self.reorder_drag = Default::default();
         self.in_live = false;
         self.focus = self.bar_count;
         self.animate_to_state(d, was_lower, was_shift, now);
     }
 
     pub fn go_home(&mut self, d: &Draw, now: u32) {
+        self.reorder_press.clear();
         self.top_pointer_expanded = false;
         self.tile_hover = TileHover::Navigation;
         let (was_lower, was_shift) = (self.viewport_lower(), self.shift.to_value());
         self.zone = Zone::Rows;
         self.moving = None;
+        self.reorder_drag = Default::default();
         self.folder = None;
         self.engaged = false;
         self.in_live = false;
@@ -3144,12 +3223,14 @@ impl Home {
         self.tile_hover = TileHover::Navigation;
         self.dock = true;
         self.reorder_visual = None;
+        self.reorder_press.clear();
         self.glass = tint;
         self.veil = tint;
         d.glass_backdrop = tint;
         d.veil_backdrop = tint;
         self.zone = Zone::Rows;
         self.moving = None;
+        self.reorder_drag = Default::default();
         self.folder = None;
         self.in_live = false;
         self.engaged = true;
@@ -3183,6 +3264,7 @@ impl Home {
         self.tile_hover = TileHover::Navigation;
         self.zone = Zone::Rows;
         self.moving = None;
+        self.reorder_drag = Default::default();
         self.folder = None;
         self.in_live = false;
         self.engaged = true;
@@ -3219,13 +3301,13 @@ impl Home {
             || self.preview_loading.is_some()
             || self.top_reveal.busy(now) || self.top_active.iter().any(|a| a.busy(now))
             || self.top.iter().any(|b| b.busy(now))
-            || (!self.reduce_motion && self.button_press.active(now))
+            || (!self.reduce_motion && (self.button_press.active(now) || self.reorder_press.active(now) || self.menu_dim.busy(now)))
             || self.tile_press.as_ref().is_some_and(|press| press.active(now))
             || (self.zone == Zone::Menu && (self.menu.scroll.busy(now) || self.menu.lift.busy(now) || self.menu.slide.as_ref().is_some_and(|m| m.active(now))
-                || (!self.reduce_motion && self.menu.opened_at.is_some_and(|at| now.wrapping_sub(at) < 180))))
+                || (!self.reduce_motion && self.menu.opened_at.is_some_and(|at| now.wrapping_sub(at) < MENU_OPEN_MS))))
             || self.folder_motion.busy(now)
             || (self.zone == Zone::Folder && self.folder.as_ref().is_some_and(|(_, tiles)| tiles.iter().any(|tile| tile.focus.busy(now))))
-            || self.order_motion(now)
+            || self.order_motion(now) || self.reorder_drag.busy(now)
             || (!self.reduce_motion && self.reorder_visual.as_ref().is_some_and(|v| v.active(now)))
             || self.toast.is_some()
     }
@@ -3327,6 +3409,7 @@ impl Home {
     pub fn hidden(&mut self, d: &mut Draw) {
         self.exit_top_pointer();
         self.button_press.clear();
+        self.reorder_press.clear();
         if let Some(pose) = self.tile_press.take().and_then(TilePress::handoff) {
             self.launch_tile_return = Some(pose);
         }
@@ -3336,6 +3419,7 @@ impl Home {
         self.idle_wallpaper.set(0.0);
         d.gfx.free(&mut self.idle_print_scene);
         self.menu_backdrop.clear(d);
+        self.menu_dim.set(0.0);
         self.folder_backdrop.clear(d);
         self.guide_backdrop.clear(d);
         self.panel_backdrop.clear(d);
@@ -3518,26 +3602,29 @@ impl Home {
         match (self.moving.as_ref(), self.reorder_visual.as_mut()) {
             (Some(id), Some(visual)) if visual.id == *id && visual.lifting => {}
             (Some(id), visual) => {
-                let (from_mix, from_angle) = visual.filter(|v| v.id == *id).map_or((0.0, 0.0), |v| v.pose(now));
-                self.reorder_visual = Some(ReorderVisual { id: id.clone(), lifting: true, since: now, from_mix, from_angle });
+                let from = visual.filter(|v| v.id == *id).map_or_else(ReorderPose::default, |v| v.pose(now));
+                self.reorder_visual = Some(ReorderVisual { id: id.clone(), lifting: true, since: now, from });
             }
             (None, Some(visual)) if visual.lifting => {
-                let (mix, angle) = visual.pose(now);
+                visual.from = visual.pose(now);
                 visual.since = now;
                 visual.lifting = false;
-                visual.from_mix = mix;
-                visual.from_angle = angle;
             }
             (None, Some(visual)) if !visual.active(now) => self.reorder_visual = None,
             _ => {}
         }
     }
 
-    fn reorder_pose(&self, id: &str, now: u32) -> (f32, f32) {
+    fn reorder_pose(&self, id: &str, now: u32) -> ReorderPose {
         if self.reduce_motion {
-            return (if self.moving.as_deref() == Some(id) { 1.0 } else { 0.0 }, 0.0);
+            return ReorderPose { carry: f32::from(self.moving.as_deref() == Some(id)), ..ReorderPose::default() };
         }
-        self.reorder_visual.as_ref().filter(|v| v.id == id).map_or((0.0, 0.0), |v| v.pose(now))
+        self.reorder_visual.as_ref().filter(|v| v.id == id).map_or_else(ReorderPose::default, |v| v.pose(now))
+    }
+
+    fn reorder_press_scale(&self, id: &str, now: u32) -> f32 {
+        if self.reduce_motion || !(self.reorder_press.active(now) || self.reorder_press.held_target().is_some()) { 1.0 }
+        else { self.reorder_press.scale_for(ink_key(id), now) }
     }
 
     fn tile_focus(&self, at: usize, now: u32) -> f32 {
@@ -3591,7 +3678,12 @@ impl Home {
     fn draw_tile(&mut self, d: &Draw, at: usize, resting: Tex, icon: Tex, now: u32) {
         let row = self.place_of(at).0;
         let (x, y, w, h, f) = self.tile_box(at, now);
-        let (carry, angle) = self.reorder_pose(&self.tiles[at].app.id, now);
+        let id = &self.tiles[at].app.id;
+        let picked = self.moving.as_ref() == Some(id);
+        let [cx, cy] = self.reorder_drag.centre(ink_key(id), [x + w * 0.5, y + h * 0.5], picked, now);
+        let (x, y) = (cx - w * 0.5, cy - h * 0.5);
+        let pose = self.reorder_pose(id, now);
+        let (carry, angle) = (pose.carry, pose.angle);
         let tilt = if carry < 1.0 && matches!(self.zone, Zone::Rows | Zone::Top) {
             self.tile_tilt_uniform(at, now).map(|tilt| {
                 if carry == 0.0 { return tilt; }
@@ -3606,13 +3698,18 @@ impl Home {
         let (dx, dy) = tilt.map_or((0.0, 0.0), |pose| {
             if in_flight { tile_travel_arc(pose) } else { tile_hover_orbit(pose, w, h) }
         });
-        let (x, y) = (x + dx, y + dy);
+        let (x, y) = pose.place((x + dx, y + dy, w, h));
         // Store the pose actually painted, not one recomputed from the next event.
         self.record_tile_pointer(at, row, [x, y, w, h], tilt, angle);
         let tile = &self.tiles[at];
         let scale = self.tile_press.as_ref().filter(|press| press.id == tile.app.id && !self.reduce_motion)
             .map_or(1.0, |press| press.painted_scale(LaunchTile::Home, self.shows_tile_focus() && at == self.focus, f, now));
+        let scale = scale * self.reorder_press_scale(&tile.app.id, now);
         let (x, y, w, h) = centred_tile_box((x + w / 2.0, y + h / 2.0), (w * scale, h * scale));
+        if self.is_menu_light_source(false, &tile.app.id) {
+            self.menu_tile_light = Some(MenuTileLight { bounds: [x, y, w, h],
+                radius: TILE_RADIUS * w / TILE_W, tilt: tilt.unwrap_or([0.0; 4]), turn: angle, clip_y: [0.0, DESIGN_H] });
+        }
         // During a rapid handoff the angle can pass through flat while the
         // light is still in motion. Keep the shader active for that blend.
         let directional_light = if matches!(self.zone, Zone::Rows | Zone::Top) {
@@ -3621,7 +3718,7 @@ impl Home {
         // The cached resting quad has fixed dimensions. Paint live while
         // the lift spring undershoots so its smaller bounds stay centred.
         if scale == 1.0 && f <= 0.0 && tile.motion.lift.at(now) >= 0.0
-            && carry == 0.0 && angle == 0.0 && tilt.is_none()
+            && carry == 0.0 && angle == 0.0 && pose.drift == [0.0; 2] && tilt.is_none()
             && directional_light <= 0.0 && tile.motion.resting(now)
         {
             if self.dock {
@@ -3757,9 +3854,10 @@ impl Home {
             }
             let [left, top, label, _] = self.order_layout(at, now, true);
             if label <= 0.0 { continue; }
-            let baseline = top + GRID_LABEL_BELOW - GRID_LABEL_RISE * f;
             let app = &self.tiles[at].app;
-            let cx = left + TILE_W / 2.0;
+            let [cx, cy] = self.reorder_drag.centre(ink_key(&app.id), [left + TILE_W * 0.5, top + TILE_H * 0.5],
+                self.moving.as_ref() == Some(&app.id), now);
+            let baseline = cy - TILE_H * 0.5 + GRID_LABEL_BELOW - GRID_LABEL_RISE * f;
             let badge = self.app_badge_ink.opacity(ink_key(&app.id), self.app_badges.contains(&app.id),
                     if self.reduce_motion { 0.0 } else { INK_FADE_MS }, now);
                 Self::app_label(d, &app.title, &TILE_LABEL, (cx, baseline), 1.0, f * label, badge);
@@ -4043,24 +4141,36 @@ impl Home {
         (menu_bounce_box(self.menu.anchor, gap, height, scale, self.menu.align_bottom), scale)
     }
 
-    fn draw_menu(&mut self, d: &mut Draw, now: u32) {
-        if self.zone != Zone::Menu {
-            self.menu_backdrop.clear(d);
-            return;
+    fn update_menu_dim(&mut self, open: bool, now: u32) -> f32 {
+        let target = if open { MENU_DIM_ALPHA } else { 0.0 };
+        if self.reduce_motion {
+            self.menu_dim.set(target);
+        } else if self.menu_dim.to_value() != target {
+            self.menu_dim.go(target, MENU_OPEN_MS as f32, &EASE_OUT, now);
         }
-        let items = self.current_menu();
+        self.menu_dim.at(now)
+    }
+
+    fn draw_menu(&mut self, d: &mut Draw, now: u32) {
+        let items = if self.zone == Zone::Menu { self.current_menu() } else { Vec::new() };
+        let dim = self.update_menu_dim(!items.is_empty(), now);
         if items.is_empty() {
             self.menu_backdrop.clear(d);
+            if dim > 0.0 { self.dim_menu_backdrop(d, dim); }
+            else { self.menu_light_source = None; }
             return;
         }
         self.menu.lift.select(Some(self.menu.index), &d.look, self.reduce_motion, now);
         let motion = self.menu.slide.as_ref().filter(|m| m.active(now));
         let elapsed = self.menu.opened_at.map_or(200, |at| now.wrapping_sub(at));
-        let t = if self.reduce_motion { 1.0 } else { (elapsed as f32 / 180.0).clamp(0.0, 1.0) };
+        let t = if self.reduce_motion { 1.0 } else { (elapsed as f32 / MENU_OPEN_MS as f32).clamp(0.0, 1.0) };
         let alpha = 1.0 - (1.0 - t).powi(3);
         let ([x, y, w, h], scale) = self.context_menu_pose(now, items.len());
         let panel = Glass { x, y, w, h, radius: 42.0 * scale, blur: 1.0, sheen: 1.0, rim: 1.0, alpha };
+        // Keep the glass sampling its original scene; the dim layer only
+        // darkens the view behind the panel and never its text or material.
         let scene = self.menu_backdrop.sample(d, local_glass_crop(d, &panel));
+        if dim > 0.0 { self.dim_menu_backdrop(d, dim); }
         self.draw_local_glass(d, &panel, scene, now);
         if let Some(motion) = motion {
             let poses = motion.poses(now);
@@ -4231,9 +4341,10 @@ impl Home {
         let scroll = self.folder_scroll.at(now).clamp(0.0, end);
         let depth = 40.0 * sy;
         let (clip_top, clip_bottom) = (map(left, grid_top - 10.0).1, now_box.cy + now_box.h / 2.0 - depth);
+        let [above, below] = scroll_sides(scroll, end);
         if clipped {
             d.clip_scroll_faded((0.0, clip_top, DESIGN_W, (clip_bottom - clip_top).max(0.0)),
-                depth, scroll_sides(scroll, end));
+                depth, [above, below]);
         }
         let focus_ms = self.ms(d.look.focus_ms);
         let selected = (self.zone == Zone::Folder || self.zone == Zone::Menu).then_some(self.folder_index);
@@ -4271,6 +4382,13 @@ impl Home {
                 .map_or(1.0, |press| press.painted_scale(LaunchTile::Folder, open && Some(i) == selected, f, now));
             let (bx, by, w, h) = centred_tile_box((bx + w / 2.0, by + h / 2.0), (w * press, h * press));
             let scale = scale * press;
+            if self.is_menu_light_source(true, &tile.app.id) {
+                self.menu_tile_light = Some(MenuTileLight { bounds: [bx, by, w, h],
+                    radius: 24.0 * scale * ink_scale, tilt: [0.0; 4], turn: 0.0,
+                    clip_y: if clipped {
+                        [clip_top - if above { depth } else { 0.0 }, clip_bottom + if below { depth } else { 0.0 }]
+                    } else { [0.0, DESIGN_H] } });
+            }
             let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
             let shadow = [0, 1, 2].map(|k| SHADOW_REST[k] + (SHADOW_GRID[k] - SHADOW_REST[k]) * f);
             let margin = shadow[0] + shadow[1] + 4.0;
@@ -4300,6 +4418,25 @@ impl Home {
     fn draw_local_glass(&self, d: &mut Draw, glass: &Glass, scene: Option<GlassScene>, now: u32) {
         let (fade, veil) = (self.glass_wallpaper_fade_at(now), self.glass_home_veil_at(now));
         d.with_home_glass(fade, veil, scene, |d| d.glass(glass));
+    }
+
+    fn is_menu_light_source(&self, in_folder: bool, id: &str) -> bool {
+        self.menu_light_source.as_ref().is_some_and(|(folder, key)| *folder == in_folder && key.as_str() == id)
+    }
+
+    fn dim_menu_backdrop(&self, d: &Draw, alpha: f32) {
+        let Some(tile) = &self.menu_tile_light else { return self.dim(d, alpha); };
+        let p = &d.p.menu_dim;
+        p.activate();
+        p.set1(c"u_alpha", alpha);
+        let [x, y, w, h] = tile.bounds;
+        p.set4(c"u_box", x, y, w, h);
+        p.set1(c"u_radius", tile.radius);
+        let [cx, cy, sx, sy] = tile.tilt;
+        p.set4(c"u_tilt", cx, cy, sx, sy);
+        p.set1(c"u_turn", tile.turn);
+        p.set2(c"u_keep_y", tile.clip_y[0], tile.clip_y[1]);
+        d.gfx.quad(p, 0.0, 0.0, DESIGN_W, DESIGN_H);
     }
 
     fn dim(&self, d: &Draw, alpha: f32) {
@@ -4398,6 +4535,7 @@ impl Home {
 
     fn draw_home_scene(&mut self, d: &mut Draw, now: u32, track_foreground: bool, controls_panel_alpha: f32) {
         self.pointer_areas.clear();
+        self.menu_tile_light = None;
         d.pictures.next_frame();
         let idle = self.idle_wallpaper.at(now);
         let veiled = self.home_veil_at(now);
@@ -4406,13 +4544,14 @@ impl Home {
         let home_alpha = clock_alpha * (1.0 - (asleep * 2.0).min(1.0));
 
         self.order_slides.retain(|_, slide| slide.active(now));
-        let transferring = !self.order_slides.is_empty();
+        let transferring = !self.order_slides.is_empty() || self.reorder_drag.active();
         let mut pictures: Vec<Option<(Tex, Tex)>> = Vec::with_capacity(self.tiles.len());
         for at in 0..self.tiles.len() {
             let row = self.place_of(at).0;
             let top = self.order_layout(at, now, true)[1];
             // The next row's shadow must not peek in if its tile is outside the grid view.
-            let seen = idle < 1.0 && top < DESIGN_H && top + TILE_H + 80.0 >= 0.0;
+            let dragged = self.reorder_drag.active() && self.moving.as_ref() == Some(&self.tiles[at].app.id);
+            let seen = idle < 1.0 && (dragged || (top < DESIGN_H && top + TILE_H + 80.0 >= 0.0));
             pictures.push(if seen {
                 let tile = &mut self.tiles[at];
                 let icon = Self::icon_of(d, tile, &mut self.icon_backgrounds);
@@ -4503,6 +4642,9 @@ impl Home {
         }
 
         if let Some(at) = lifted.filter(|_| transferring) {
+            if self.reorder_drag.active() {
+                crate::pointer::draw_reorder_slot(d, self.reorder_slot_box(at, now), TILE_RADIUS, 1.0);
+            }
             if let Some(Some((resting, icon))) = pictures.get(at) {
                 // The carried tile crosses above its neighbours even when
                 // its destination belongs to a different row.
@@ -4521,7 +4663,7 @@ impl Home {
         let (hint_ink, hint_alpha) = self.reorder_hint_ink.seen(now);
         if hint_ink.is_some() && hint_alpha > 0.0 {
             let hint = Style { px: 26, weight: "500", spacing_em: 0.0, feature: "", ink: INK_ON_PHOTO, shadows: &TEXT_SHADOW };
-            if let Some(text) = d.text("Move with the arrows · OK to drop", &hint) {
+            if let Some(text) = d.text("Move with the remote or arrows · OK to drop", &hint) {
                 text.draw(d, DESIGN_W / 2.0 - text.advance / 2.0, 120.0 + 26.0, hint_alpha * chrome_alpha);
             }
         }
@@ -5031,6 +5173,31 @@ mod tests {
     }
 
     #[test]
+    fn home_remote_reorders_on_crossing_then_dpad_takes_over() {
+        let mut home = Home::new();
+        home.tiles = ["a", "b", "c", "d"].into_iter().map(|id| Tile {
+            app: app(id), bg: None, gradient: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0),
+        }).collect();
+        home.cols = 4;
+        home.bar_count = 4;
+        home.focus = 1;
+        home.engaged = true;
+        home.settle(0);
+        home.moving = Some("b".into());
+        let [x, y] = home.reorder_tile_centre(1, 100);
+        let step = TILE_W + TILE_GAP;
+        assert_eq!(home.drag_reorder([x, y], 100), (false, None));
+        assert_eq!(home.drag_reorder([x + step * 0.5, y], 105), (true, None));
+        assert_eq!(home.drag_reorder([x + step + 20.0, y], 115), (true, Some(Action::Move("b".into(), 1))));
+        assert!(home.reposition_tiles(&["a", "c", "b", "d"].map(app), 260.0, 115));
+        assert_eq!(home.rows_key(Key::Right, 120), Some(Action::Move("b".into(), 1)));
+        assert!(!home.reorder_drag.active());
+        assert_eq!(home.drag_reorder([1660.0, y], 140), (false, None));
+        assert_eq!(home.drag_reorder([1666.0, y], 150), (false, None));
+        assert_eq!(home.rows_key(Key::Back, 160), Some(Action::FinishMove(false)));
+    }
+
+    #[test]
     fn order_motion_between_dock_and_grid_keeps_the_picked_tile_in_view() {
         let mut home = Home::new();
         home.tiles = ["a", "b", "c", "d", "e", "f"].into_iter().map(|id| Tile {
@@ -5320,7 +5487,77 @@ mod tests {
     }
 
     #[test]
-    fn press_is_smaller_than_focus_but_bigger_than_rest_and_only_hold_pops() {
+    fn edit_only_starts_sway_and_confirm_bounces_the_tile() {
+        let mut home = hover_home(false, 6);
+        let id = home.tiles[6].app.id.clone();
+        let other = home.tiles[5].app.id.clone();
+        assert!(home.hold_focused(100));
+        assert_eq!(home.react_at(Key::Ok, 220), None);
+        home.update_reorder_visual(220);
+        assert_eq!(home.moving.as_deref(), Some(id.as_str()));
+        assert_eq!(home.reorder_press_scale(&id, 282), 1.0);
+        assert_eq!(home.reorder_press_scale(&other, 282), 1.0);
+        assert_ne!(home.reorder_pose(&id, 282).angle, 0.0);
+
+        assert!(home.begin_reorder_confirmation(550));
+        assert!(home.reorder_press_scale(&id, 680) < 1.0);
+        let pose = home.reorder_pose(&id, 680);
+        assert_eq!(home.react_at(Key::Ok, 680), Some(Action::FinishMove(true)));
+        home.update_reorder_visual(680);
+        assert_eq!(home.reorder_pose(&id, 680), pose);
+        assert!(home.reorder_press_scale(&id, 680) < 1.0);
+        assert!(home.reorder_press_scale(&id, 855) > 1.0);
+        assert_eq!(home.reorder_press_scale(&id, 1030), 1.0);
+    }
+
+    #[test]
+    fn pointer_press_targets_only_the_carried_app_in_edit_mode() {
+        let mut home = hover_home(false, 6);
+        let id = home.tiles[6].app.id.clone();
+        home.moving = Some(id.clone());
+        assert!(home.pointer_region(PointerRegion::Lifted(5)).is_none());
+        let target = home.pointer_region(PointerRegion::Lifted(6)).unwrap();
+        home.begin_button_press(target, 100);
+        assert!(home.reorder_press_scale(&id, 180) < 1.0);
+        assert!(home.release_button_press(180));
+        assert!(home.reorder_press_scale(&id, 355) > 1.0);
+    }
+
+    #[test]
+    fn reduced_motion_and_back_do_not_add_a_reorder_press() {
+        let mut home = hover_home(false, 6);
+        let id = home.tiles[6].app.id.clone();
+        home.reduce_motion = true;
+        assert!(home.hold_focused(100));
+        home.react_at(Key::Ok, 220);
+        assert!(!home.begin_reorder_confirmation(250));
+        assert_eq!(home.reorder_press_scale(&id, 282), 1.0);
+        assert_eq!(home.react_at(Key::Back, 300), Some(Action::FinishMove(false)));
+        assert!(!home.reorder_press.active(350));
+    }
+
+    #[test]
+    fn opening_a_tile_releases_from_its_pressed_size_and_finishes_before_launch() {
+        let mut home = Home::new();
+        let at = 125;
+        assert!(home.press_tile("a", 0));
+        let before = home.tile_press.as_ref().unwrap().scale(at);
+        home.release_tile_for_launch("a", at);
+        let press = home.tile_press.as_ref().unwrap();
+        assert!(!press.launching);
+        assert_eq!(press.scale(at), before);
+        assert!(press.scale(at + TILE_RELEASE_MS / 2) > 1.0);
+        assert_eq!(press.painted_scale(LaunchTile::Home, true, 1.0, at + TILE_RELEASE_MS), 1.0);
+        home.commit_tile_press("a");
+        assert!((home.tile_press.take().and_then(TilePress::handoff).unwrap().lift - 1.0).abs() < 0.001);
+
+        home.reduce_motion = true;
+        home.release_tile_for_launch("a", 500);
+        assert!(home.tile_press.is_none());
+    }
+
+    #[test]
+    fn held_press_is_smaller_than_focus_and_keeps_its_existing_release_curve() {
         let mut home = Home::new();
         assert!(home.press_tile("a", 0));
         let pressed = home.tile_press.as_ref().unwrap().scale(125);
@@ -5328,7 +5565,7 @@ mod tests {
         assert!(LIFT_SECONDARY * pressed > 1.0);
         home.commit_tile_press("a");
         assert!(!home.clear_tile_press(), "the foreground handoff keeps the pressed face");
-        assert!(home.tile_press.as_ref().unwrap().pop.is_none(), "tap never starts a return spring");
+        assert!(home.tile_press.as_ref().unwrap().pop.is_none(), "a press does not rebound until it is released");
         assert!(home.tile_press.as_ref().unwrap().scale(550) < 1.0);
         assert!(!home.cancel_tile_launch("b"));
         assert!(home.cancel_tile_launch("a"));
@@ -5620,29 +5857,61 @@ mod tests {
         assert!((x + w / 2.0 - tile_centre(col)).abs() < 0.001);
         assert!((y + h / 2.0 - base_y).abs() < 0.001);
         assert_eq!((x, y, w, h, 1.0), start);
-        let angle = grid.reorder_pose(&grid.tiles[6].app.id, dropped_at).1;
-        assert!(angle > 0.0);
-        assert_eq!(grid.rows_key(Key::Ok), Some(Action::FinishMove(true)));
+        let pose = grid.reorder_pose(&grid.tiles[6].app.id, dropped_at);
+        assert!(pose.angle > 0.0);
+        assert_ne!(pose.drift, [0.0; 2]);
+        assert_eq!(grid.rows_key(Key::Ok, dropped_at), Some(Action::FinishMove(true)));
         grid.update_reorder_visual(dropped_at);
         assert_eq!(grid.tile_box(6, dropped_at), (x, y, w, h, 1.0));
-        assert_eq!(grid.reorder_pose(&grid.tiles[6].app.id, dropped_at).1, angle);
+        assert_eq!(grid.reorder_pose(&grid.tiles[6].app.id, dropped_at), pose);
         assert_eq!(grid.tile_box(6, dropped_at + REORDER_OUT_MS / 2), start);
         assert_eq!(grid.tile_box(6, dropped_at + REORDER_OUT_MS), start);
-        assert_eq!(grid.reorder_pose(&grid.tiles[6].app.id, dropped_at + REORDER_OUT_MS), (0.0, 0.0));
+        assert_eq!(grid.reorder_pose(&grid.tiles[6].app.id, dropped_at + REORDER_OUT_MS), ReorderPose::default());
     }
 
     #[test]
     fn reorder_sway_ramps_immediately_and_loops_without_restarting() {
-        let visual = ReorderVisual { id: "app".into(), lifting: true, since: u32::MAX - 30, from_mix: 0.0, from_angle: 0.0 };
+        let visual = ReorderVisual { id: "app".into(), lifting: true, since: u32::MAX - 30, from: ReorderPose::default() };
         let pose_at = |elapsed| visual.pose(visual.since.wrapping_add(elapsed));
-        assert_eq!(pose_at(0), (0.0, 0.0));
-        assert!(pose_at(30).1 > 0.0, "do not wait for the former shrink phase");
+        assert_eq!(pose_at(0), ReorderPose::default());
+        assert!(pose_at(30).angle > 0.0 && pose_at(30).drift != [0.0; 2]);
         let elapsed = WOBBLE_PERIOD_MS + WOBBLE_PERIOD_MS / 4;
-        assert!((pose_at(elapsed).1 - 1.5_f32.to_radians()).abs() < 0.0001);
+        assert!((pose_at(elapsed).angle.to_degrees() - 1.58).abs() < 0.001);
         assert_eq!(pose_at(elapsed), pose_at(elapsed + WOBBLE_PERIOD_MS));
         let boundary = WOBBLE_PERIOD_MS;
-        assert!(pose_at(boundary - 1).1 < 0.0 && pose_at(boundary + 1).1 > 0.0);
-        assert!((pose_at(boundary - 1).1 + pose_at(boundary + 1).1).abs() < 0.0001);
+        for [a, b, c] in [
+            [pose_at(boundary - 1).angle, pose_at(boundary).angle, pose_at(boundary + 1).angle],
+            [pose_at(boundary - 1).drift[0], pose_at(boundary).drift[0], pose_at(boundary + 1).drift[0]],
+            [pose_at(boundary - 1).drift[1], pose_at(boundary).drift[1], pose_at(boundary + 1).drift[1]],
+        ] {
+            assert!((a - 2.0 * b + c).abs() < 0.0001, "no discontinuity at the seam");
+        }
+        let flat = pose_at(WOBBLE_PERIOD_MS);
+        assert!(flat.angle.abs() < 0.1_f32.to_radians());
+        assert!(flat.offset(TILE_W * LIFT_APP, TILE_H * LIFT_APP)[1] < -1.0,
+            "the face can pass through flat while its centre is still displaced");
+    }
+
+    #[test]
+    fn carried_tile_pointer_uses_the_same_drift_and_rotation() {
+        let mut grid = hover_home(false, 6);
+        grid.moving = Some(grid.tiles[6].app.id.clone());
+        grid.update_reorder_visual(20);
+        let now = 20 + 3 * WOBBLE_PERIOD_MS / 4;
+        let (x, y, w, h, _) = grid.tile_box(6, now);
+        let pose = grid.reorder_pose(&grid.tiles[6].app.id, now);
+        let (l, t) = pose.place((x, y, w, h));
+        assert_ne!((l, t), (x, y));
+        grid.record_tile_pointer(6, grid.place_of(6).0, [l, t, w, h], None, pose.angle);
+        let area = grid.pointer_areas.last().unwrap();
+        assert_eq!(area.region, PointerRegion::Lifted(6));
+        let (sin, cos) = pose.angle.sin_cos();
+        let (cx, cy) = (l + w * 0.5, t + h * 0.5);
+        let edge = |dx: f32| (cx + dx * cos, cy + dx * sin);
+        let (px, py) = edge(w * 0.5 - 0.25);
+        assert!(area.hit(px, py).is_some());
+        let (px, py) = edge(w * 0.5 + 0.25);
+        assert!(area.hit(px, py).is_none());
     }
 
     #[test]
@@ -5787,19 +6056,6 @@ mod tests {
     }
 
     #[test]
-    fn outgoing_dpad_motion_leaves_each_reversal_more_promptly() {
-        assert_eq!(directional_tilt_ease(0.0, true), 0.0);
-        assert_eq!(directional_tilt_ease(1.0, true), 1.0);
-        assert!(directional_tilt_ease(0.05, true) > directional_tilt_ease(0.05, false));
-        assert!(directional_tilt_ease(0.95, true) < directional_tilt_ease(0.95, false));
-        assert!((directional_tilt_ease(0.5, true) - 0.5).abs() < 1e-6);
-        for i in 0..100 {
-            assert!(directional_tilt_ease(i as f32 / 100.0, true)
-                < directional_tilt_ease((i + 1) as f32 / 100.0, true));
-        }
-    }
-
-    #[test]
     fn pointer_exit_returns_during_the_final_shrink_tail_without_overshoot() {
         let look = crate::look::Look::defaults();
         let angle = crate::pointer::tile_tilt(220.0, 15.0, [0.0, 0.0, TILE_W, TILE_H]);
@@ -5888,9 +6144,12 @@ mod tests {
 
     #[test]
     fn dpad_focus_handoff_animates_both_tiles_with_opposite_angles() {
-        for (from, to, key, axis) in [(0, 1, Key::Right, 3), (1, 0, Key::Left, 3),
-                                      (0, 6, Key::Down, 2), (6, 0, Key::Up, 2)] {
-            let mut home = hover_home(false, from);
+        for (dock, from, to, key, axis) in [
+            (false, 0, 1, Key::Right, 3), (false, 1, 0, Key::Left, 3),
+            (false, 0, 6, Key::Down, 2), (false, 6, 0, Key::Up, 2),
+            (true, 0, 1, Key::Right, 3), (true, 1, 0, Key::Left, 3),
+        ] {
+            let mut home = hover_home(dock, from);
             assert_eq!(home.react(key), None);
             assert_eq!(home.focus, to);
             let look = crate::look::Look::defaults();
@@ -5901,8 +6160,8 @@ mod tests {
                 .map_or(0.0, |pose| pose[axis].asin().to_degrees());
             assert!((angle(to, KEY_TILT_ATTACK_MS).abs() - 10.0).abs() < 0.001);
             assert!((angle(from, KEY_TILT_REBOUND_MS).abs() - 10.0).abs() < 0.001);
-            for ms in 0..=HOME_FOCUS_HANDOFF_MS {
-                let mirrored = HOME_FOCUS_HANDOFF_MS - ms;
+            for ms in 0..=KEY_FOCUS_HANDOFF_MS {
+                let mirrored = KEY_FOCUS_HANDOFF_MS - ms;
                 assert!((angle(from, ms) + angle(to, mirrored)).abs() < 0.001);
             }
             for ms in 0..=800 {
@@ -5914,7 +6173,7 @@ mod tests {
                 assert_eq!(home.tiles[from].motion.lift.busy(now), home.tiles[to].motion.lift.busy(now));
             }
             for at in [from, to] {
-                assert!(home.tile_tilt_uniform(at, 100 + HOME_FOCUS_HANDOFF_MS).is_none());
+                assert!(home.tile_tilt_uniform(at, 100 + KEY_FOCUS_HANDOFF_MS).is_none());
             }
             let spring_peak = 100 + (look.row_lift_ms / (2.0 * (1.0_f32 - (1.0 - look.row_lift_bounce).powi(2)).sqrt())).round() as u32;
             let small = home.tile_box(from, spring_peak);
@@ -5927,8 +6186,12 @@ mod tests {
 
     #[test]
     fn dpad_handoff_blends_static_light_into_both_tilts_and_back() {
-        for (from, to, key) in [(0, 1, Key::Right), (1, 0, Key::Left), (0, 6, Key::Down), (6, 0, Key::Up)] {
-            let mut home = hover_home(false, from);
+        for (dock, from, to, key) in [
+            (false, 0, 1, Key::Right), (false, 1, 0, Key::Left),
+            (false, 0, 6, Key::Down), (false, 6, 0, Key::Up),
+            (true, 0, 1, Key::Right), (true, 1, 0, Key::Left),
+        ] {
+            let mut home = hover_home(dock, from);
             let start = 1000;
             assert_eq!(home.react(key), None);
             home.directional_tile_feedback(Some(from), key, KeySource::Dpad, &crate::look::Look::defaults(), start);
@@ -5939,23 +6202,14 @@ mod tests {
             assert!(incoming(KEY_TILT_ATTACK_MS / 4) > 0.0);
             assert_eq!(outgoing(0), 0.0);
             assert_eq!(outgoing(KEY_TILT_REBOUND_MS), 1.0);
-            for ms in 0..=HOME_FOCUS_HANDOFF_MS {
-                assert!((outgoing(ms) - incoming(HOME_FOCUS_HANDOFF_MS - ms)).abs() < 1e-5);
+            for ms in 0..=KEY_FOCUS_HANDOFF_MS {
+                assert!((outgoing(ms) - incoming(KEY_FOCUS_HANDOFF_MS - ms)).abs() < 1e-5);
             }
             home.reduce_motion = true;
             assert_eq!(home.directional_light_at(from, start + 200), 0.0);
         }
         let edge = DirectionalTilt::at_edge(0, Key::Left, 1000).unwrap();
         assert_eq!(edge.light_blend(1250), 0.0);
-    }
-
-    #[test]
-    fn detached_dock_preserves_its_previous_directional_rebound() {
-        let tilt = DirectionalTilt::new(0, Key::Right, 10).unwrap().for_dock_overlay(true);
-        let at = 10 + KEY_TILT_ATTACK_MS + KEY_TILT_REBOUND_MS;
-        assert!((tilt.at(at).unwrap()[3].asin().to_degrees() - 3.0).abs() < 0.001);
-        assert_eq!(tilt.light_blend(at), 1.0);
-        assert!(tilt.at(at + KEY_TILT_SETTLE_MS).is_none());
     }
 
     #[test]
@@ -6194,6 +6448,47 @@ mod tests {
         assert_eq!(pointing_at(&home, 450.0, 550.0, 0), Some(PointerRegion::Menu(0, MenuItem::TakeOut)));
         assert_eq!(home.react(Key::Ok), Some(Action::FolderOut("b".into())));
         assert_eq!(pointing_at(&home, 450.0, 550.0, 0), None);
+    }
+
+    #[test]
+    fn context_menu_only_keeps_the_source_tile_bright() {
+        let mut home = hover_home(false, 6);
+        home.open_menu_at(false, 20);
+        assert!(home.is_menu_light_source(false, "6"));
+        assert!(!home.is_menu_light_source(false, "7"));
+        assert!(!home.is_menu_light_source(true, "6"));
+        home.move_menu_page(true, 40);
+        assert!(home.is_menu_light_source(false, "6"));
+        home.dismiss_context_menu();
+        assert!(home.is_menu_light_source(false, "6"), "keep the tile through the closing fade");
+
+        home.folder = Some(("Media".into(), Vec::new()));
+        home.folder.as_mut().unwrap().1.push(Tile { app: app("movie"), bg: None,
+            gradient: None, focus: Anim::still(0.0), motion: TileMotion::still(0.0) });
+        home.zone = Zone::Folder;
+        home.open_menu_at(true, 60);
+        assert!(home.is_menu_light_source(true, "movie"));
+        assert!(!home.is_menu_light_source(false, "6"));
+    }
+
+    #[test]
+    fn context_menu_dim_fades_and_does_not_restart_in_a_submenu() {
+        let mut home = hover_home(false, 0);
+        home.open_menu_at(false, 20);
+        assert_eq!(home.update_menu_dim(true, 20), 0.0);
+        let fading = home.update_menu_dim(true, 80);
+        assert!(fading > 0.0 && fading < MENU_DIM_ALPHA);
+        home.move_menu_page(true, 80);
+        assert_eq!(home.update_menu_dim(true, 80), fading);
+        assert_eq!(home.update_menu_dim(true, 200), MENU_DIM_ALPHA);
+        home.dismiss_context_menu();
+        assert_eq!(home.update_menu_dim(false, 220), MENU_DIM_ALPHA);
+        let fading = home.update_menu_dim(false, 300);
+        assert!(fading > 0.0 && fading < MENU_DIM_ALPHA);
+        assert_eq!(home.update_menu_dim(false, 400), 0.0);
+        home.reduce_motion = true;
+        assert_eq!(home.update_menu_dim(true, 410), MENU_DIM_ALPHA);
+        assert_eq!(home.update_menu_dim(false, 411), 0.0);
     }
 
     #[test]

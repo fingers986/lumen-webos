@@ -1,6 +1,18 @@
 use crate::anim::Spring;
 use crate::look::Look;
 
+pub(crate) const APP_TILE_FOCUS_SCALE: f32 = 1.20;
+
+// The geometric lift is shared by Home and Settings grids. Tilt, lighting
+// direction and axis stretch intentionally stay out of this helper.
+pub(crate) fn set_tile_lift(lift: &mut Spring, want: f32, (ms, bounce): (f32, f32), reduce_motion: bool, directional_departure: bool, now: u32) {
+    if lift.target() == want && !directional_departure { return; }
+    let returning = want <= 0.0 && !directional_departure;
+    let duration = if reduce_motion { 1.0 } else if returning { ms * 0.7 } else { ms };
+    let overshoot = if returning { 0.0 } else { bounce };
+    lift.to(want, duration, overshoot, now);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Axis {
     Across,
@@ -29,11 +41,7 @@ impl TileMotion {
     }
 
     pub fn lift_to(&mut self, want: f32, look: &Look, reduce_motion: bool, now: u32) {
-        if self.lift.target() == want {
-            return;
-        }
-        let ms = if reduce_motion { 1.0 } else if want > 0.0 { look.row_lift_ms } else { look.row_lift_ms * 0.7 };
-        self.lift.to(want, ms, if want > 0.0 { look.row_lift_bounce } else { 0.0 }, now);
+        set_tile_lift(&mut self.lift, want, (look.row_lift_ms, look.row_lift_bounce), reduce_motion, false, now);
     }
 
     #[cfg(test)]

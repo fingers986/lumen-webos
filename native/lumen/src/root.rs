@@ -37,8 +37,8 @@ const HOME_ACTIONS: [(&str, &str); 19] = [
     ("overlayDockOn", "overlay dock on"),
     ("overlayDockOff", "overlay dock off"),
     ("retireSide", "retire-side"),
-    ("nativeOn", "native-home on com.fingers986.lumen.native"),
-    ("nativeOff", "native-home off"),
+    ("nativeOn", "home-button on com.fingers986.lumen.native"),
+    ("nativeOff", "home-button off"),
     ("powerOnOn", "power-on on com.fingers986.lumen.native"),
     ("powerOnOff", "power-on off"),
     ("tvInputOn", "tv-input on"),
@@ -304,16 +304,27 @@ fn home_readback_command() -> String {
     let info = luna_command("luna://com.webos.service.applicationmanager/getAppInfo",
         json!({"id":"com.webos.app.home", "properties":["id","vendor","type"]}));
     let overlay = SIDE_APPS[0];
-    let key = r#"const fs = require('fs'); let kind = 'unknown', commands = 'unknown';
+    let key = r#"const fs = require('fs'); let kind = 'unknown', commands = 'unknown', input = 'unknown';
 try {
     const path = '/home/root/.config/lginputhook/keybinds.json';
     const stat = fs.lstatSync(path);
     const map = JSON.parse(fs.readFileSync(path, 'utf8'));
     if (map && typeof map === 'object' && !Array.isArray(map)) {
         const row = map['773'];
+        const inputRow = map['241'];
+        if (inputRow == null || (typeof inputRow === 'object' && !Array.isArray(inputRow)
+            && Object.keys(inputRow).every(k => k.startsWith('hold_')))) input = 'unassigned';
+        else if (inputRow && inputRow.action === 'exec' && inputRow.command === 'sh /var/lib/homehook/input.sh') input = 'lumen';
+        else input = 'assigned';
         if (row == null) kind = 'none';
-        else if (row.action === 'exec' && row.command === 'sh /var/lib/homehook/home.sh') kind = 'dock';
-        else kind = 'remapped';
+        else if (Object.keys(row).length === 2 && row.action === 'exec' && row.command === 'sh /var/lib/homehook/home.sh') kind = 'dock';
+        else {
+            const ids = ['com.fingers986.lumen.native', 'com.samrenfrew.lumen.native', 'com.samrenfrew.lumen',
+                'com.samrenfrew.lumen.dev', 'com.ammar027.lumen', 'com.ammar027.lumen.dev'];
+            kind = Object.keys(row).length === 2 && (row.action === 'launch' && ids.includes(row.id)
+                || row.action === 'exec' && ids.some(id => row.command === 'sh /var/lib/homehook/home.sh direct ' + id))
+                ? 'lumen' : 'remapped';
+        }
         if (map.enable_commands !== true && map.enable_commands !== 1) commands = 'off';
         else if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o022) !== 0) commands = 'untrusted';
         else commands = 'on';
@@ -321,10 +332,12 @@ try {
 } catch (e) {
     if (e.code === 'ENOENT') {
         kind = 'none';
+        input = 'unassigned';
         commands = 'off';
     }
 }
 console.log('home_key=' + kind);
+console.log('input_key=' + input);
 console.log('mahta_commands=' + commands);"#;
     format!(
         "if [ -f {HOMEHOOK}/home-mount ] || [ -f {HOMEHOOK}/home-takeover ]; then echo home_route=override; \
@@ -342,7 +355,10 @@ fn tv_status_command(app_dir: &str, compare_versions: bool) -> Option<String> {
     }
     let scripts = format!("{app_dir}/tv");
     let check_file = |shipped: &str, installed: &str| {
-        if compare_versions {
+        // These scripts share the Input ownership format; do not mark an
+        // installed older implementation ready just because it exists.
+        if compare_versions || ["home-setup.sh", "watch.sh", "remote-keys.py"]
+            .iter().any(|name| shipped.rsplit('/').next() == Some(*name)) {
             format!("if [ ! -f {installed} ]; then m=1; elif ! cmp -s {shipped} {installed}; then d=1; fi")
         } else {
             format!("[ -f {installed} ] || m=1")
@@ -355,7 +371,7 @@ fn tv_status_command(app_dir: &str, compare_versions: bool) -> Option<String> {
     let status = if compare_versions {
         "elif [ $d = 1 ]; then echo scripts=old; else echo scripts=ok;"
     } else {
-        "else echo scripts=installed;"
+        "elif [ $d = 1 ]; then echo scripts=old; else echo scripts=installed;"
     };
     Some(
         [
@@ -401,7 +417,12 @@ fn install_tv_scripts_command(app_dir: &str) -> Option<String> {
 
 fn home_setup_command(action: &str) -> Option<String> {
     let verb = HOME_ACTIONS.iter().find(|(name, _)| *name == action)?.1;
-    Some(format!("sh {HOMEHOOK}/home-setup.sh {verb} 2>&1; true"))
+    let command = format!("sh {HOMEHOOK}/home-setup.sh {verb} 2>&1; true");
+    if matches!(action, "nativeOn" | "nativeOff") {
+        Some(format!("if grep -q '^home_button ()' {HOMEHOOK}/home-setup.sh 2>/dev/null && grep -q '^HOME_BUTTON_LG=' {HOMEHOOK}/watch.sh 2>/dev/null; then {command}; else echo 'Could not change Home: update TV scripts in Settings > System.'; fi"))
+    } else {
+        Some(command)
+    }
 }
 
 fn privacy_command(action: &str) -> Option<String> {
@@ -937,7 +958,7 @@ pub fn install_tv_scripts(app_dir: &str, then: impl FnOnce(Result<bool, String>)
 }
 
 pub fn home_setup(action: &str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
-    run(home_setup_command(action), 20000, then);
+    run(home_setup_command(action), if matches!(action, "nativeOn" | "nativeOff") { 65000 } else { 20000 }, then);
 }
 
 pub fn privacy(action: &str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
@@ -1284,9 +1305,9 @@ mod tests {
         assert_eq!(home_setup_command("powerOnOff").as_deref(), Some("sh /var/lib/homehook/home-setup.sh power-on off 2>&1; true"));
         assert_eq!(home_setup_command("tvInputOn").as_deref(), Some("sh /var/lib/homehook/home-setup.sh tv-input on 2>&1; true"));
         assert_eq!(home_setup_command("tvInputOff").as_deref(), Some("sh /var/lib/homehook/home-setup.sh tv-input off 2>&1; true"));
-        assert_eq!(home_setup_command("nativeOff").as_deref(), Some("sh /var/lib/homehook/home-setup.sh native-home off 2>&1; true"));
+        assert!(home_setup_command("nativeOff").unwrap().contains("home-setup.sh home-button off"));
         assert_eq!(privacy_command("hosts on; reboot"), None);
-        assert_eq!(home_setup_command("nativeOn").as_deref(), Some("sh /var/lib/homehook/home-setup.sh native-home on com.fingers986.lumen.native 2>&1; true"));
+        assert!(home_setup_command("nativeOn").unwrap().contains("home-setup.sh home-button on com.fingers986.lumen.native"));
         assert_eq!(home_setup_command("native-home on com.samrenfrew.lumen"), None);
     }
 

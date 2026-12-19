@@ -30,6 +30,7 @@ jobs:
           python3 tools/test/test_remote_keys.py
           python3 tools/test/test_input_shortcut.py
           python3 tools/test/test_tv_input.py
+          python3 tools/test/test_home_button.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

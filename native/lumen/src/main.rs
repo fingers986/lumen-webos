@@ -120,6 +120,7 @@ pub fn toast(text: String, error: bool) {
 enum PointerClick {
     Home(home::HomePointerTarget),
     HomeMenuBackdrop(u32),
+    ReorderDrop(ConfirmSurface),
     Dock(home::HomePointerTarget),
     Guide(guide::GuidePointerTarget),
     Settings(settings_screen::PointerTarget),
@@ -183,6 +184,18 @@ fn hold_time_left(since: u32, now: u32, threshold: u32) -> Option<u32> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmSurface { Home, Dock, Settings, Panel, Guide, Lab, Saver }
+
+struct PendingTileLaunch {
+    id: String,
+    surface: ConfirmSurface,
+    released_at: u32,
+}
+
+impl PendingTileLaunch {
+    fn wait(&self, now: u32) -> Option<u32> {
+        hold_time_left(self.released_at, now, anim::TILE_RELEASE_MS)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RemoteConfirm {
@@ -381,6 +394,7 @@ pub struct App {
     remote_confirm: Option<RemoteConfirm>,
     hold_context: Option<(bool, String)>,
     pointer_press: Option<PointerPress>,
+    pending_tile_launch: Option<PendingTileLaunch>,
     pending_home_button: Option<(home::HomePointerTarget, u32, KeySource)>,
     notification_probe_at: Option<u32>,
     notification_probe_active: bool,
@@ -389,6 +403,7 @@ pub struct App {
     input_shortcut_request: Option<std::sync::Arc<()>>,
     pending_lab_open: Option<u32>,
     pointer_entry_pending: bool,
+    reorder_arrows: u8,
     home_order_preview: Option<HomeOrderPreview>,
     touched_at: u32,
     home_idle_since: Option<u32>,
@@ -871,9 +886,15 @@ impl App {
             self.finish_home_preview(false);
         }
         match action {
-            Action::Open(id) if id == apps::SETTINGS_TILE => self.open_settings(),
-            Action::Open(id) if id == apps::INPUTS_TILE => self.open_panel(control_center::Kind::Inputs(self.settings.source_ids.clone())),
-            Action::Open(id) => self.open(id),
+            Action::Open(id) if id == apps::SETTINGS_TILE => {
+                self.home.leave_folder_for_launch();
+                self.open_settings();
+            }
+            Action::Open(id) if id == apps::INPUTS_TILE => {
+                self.home.leave_folder_for_launch();
+                self.open_panel(control_center::Kind::Inputs(self.settings.source_ids.clone()));
+            }
+            Action::Open(id) => self.queue_tile_launch(id, ConfirmSurface::Home),
             Action::Guide => self.open_guide(self.settings.guide_full),
             Action::Channel(id) => self.watch(id),
             Action::Top("controls") => self.open_panel(control_center::Kind::Controls),
@@ -1354,8 +1375,55 @@ impl App {
         }
     }
 
-    fn open(&mut self, id: String) {
+    fn queue_tile_launch(&mut self, id: String, surface: ConfirmSurface) {
+        if self.pending_tile_launch.is_some() { return; }
+        if self.settings.reduce_motion {
+            self.dispatch_tile_launch(id, surface);
+        } else {
+            let released_at = ticks();
+            self.home.release_tile_for_launch(&id, released_at);
+            self.pending_tile_launch = Some(PendingTileLaunch { id, surface, released_at });
+            self.redraw = true;
+        }
+    }
+
+    fn cancel_pending_tile_launch(&mut self) {
+        if self.pending_tile_launch.take().is_some() {
+            self.redraw |= self.home.reset_tile_press();
+        }
+    }
+
+    fn tile_launch_wait(&mut self, now: u32) -> Option<u32> {
+        let pending = self.pending_tile_launch.as_ref()?;
+        let selected = match pending.surface {
+            ConfirmSurface::Home => self.home.hold_context_target().is_some_and(|(_, id)| id == pending.id),
+            ConfirmSurface::Dock => self.home.dock_focus().is_some_and(|(_, tile)| tile.id == pending.id),
+            _ => false,
+        };
+        if !selected || self.confirm_surface() != Some(pending.surface) {
+            self.cancel_pending_tile_launch();
+            return None;
+        }
+        let wait = pending.wait(now);
+        self.redraw |= wait.is_none();
+        wait
+    }
+
+    fn launch_after_painted_frame(&mut self, painted_at: u32) {
+        if self.pending_tile_launch.as_ref().is_some_and(|p| p.wait(painted_at).is_none()) {
+            let pending = self.pending_tile_launch.take().expect("ready tile launch");
+            self.dispatch_tile_launch(pending.id, pending.surface);
+        }
+    }
+
+    fn dispatch_tile_launch(&mut self, id: String, surface: ConfirmSurface) {
         self.home.commit_tile_press(&id);
+        self.home.leave_folder_for_launch();
+        self.open(id);
+        if surface == ConfirmSurface::Dock { self.close_side(); }
+    }
+
+    fn open(&mut self, id: String) {
         note!("open {}", id);
         // The boot watcher must not pull Home back over an app or input the
         // user just picked here, even before SAM's launch appears in its log.
@@ -1426,7 +1494,8 @@ impl App {
     }
 
     fn app_order_being_edited(&self) -> bool {
-        self.held_since.is_some() || self.remote_confirm.is_some() || self.pointer_press.is_some() || self.home.reordering()
+        self.held_since.is_some() || self.remote_confirm.is_some() || self.pointer_press.is_some()
+            || self.pending_tile_launch.is_some() || self.home.reordering()
             || self.screen.as_ref().is_some_and(|screen| screen.holding_app())
     }
 
@@ -1643,6 +1712,11 @@ impl App {
                 if let Some(saver) = self.saver.as_mut() { saver.begin_confirmation(key, now); }
             }
             PointerClick::PanelShortcut(target) => self.home.begin_button_press(target, now),
+            PointerClick::ReorderDrop(ConfirmSurface::Home) => { self.home.begin_reorder_confirmation(now); }
+            PointerClick::ReorderDrop(ConfirmSurface::Settings) => {
+                if let Some(screen) = self.screen.as_mut() { screen.begin_confirmation(now); }
+            }
+            PointerClick::ReorderDrop(_) => {}
             PointerClick::Backdrop(_) | PointerClick::HomeMenuBackdrop(_) => {}
         }
         self.redraw = true;
@@ -1663,6 +1737,10 @@ impl App {
 
     fn key_from(&mut self, key: Key, source: KeySource) {
         self.touched_at = ticks();
+        if self.pending_tile_launch.is_some() {
+            if key == Key::Ok { return; }
+            self.cancel_pending_tile_launch();
+        }
         if key != Key::Ok {
             self.pending_home_button = None;
             self.pending_panel_button = None;
@@ -1717,9 +1795,8 @@ impl App {
     }
 
     fn wheel(&mut self, rows: i32) {
-        if self.hidden || self.quit_at.is_some() {
-            return;
-        }
+        if self.hidden || self.quit_at.is_some() { return; }
+        if rows != 0 { self.cancel_pending_tile_launch(); }
         self.pointer_press = None;
         let now = ticks();
         self.release_confirmation_feedback(now);
@@ -1731,6 +1808,12 @@ impl App {
         }
         if self.held_since.is_some() || self.saver.is_some() || self.saver_at.is_some() || self.lab.is_some()
         {
+            return;
+        }
+        if self.side == Some(side_apps::Side::Dock) {
+            // Use the existing Down hand-off verbatim. The receiving Home
+            // decides whether to keep its open grid or reveal it.
+            if rows > 0 { self.dock_key(Key::Down); }
             return;
         }
         if let Some(guide) = self.guide.as_mut() {
@@ -1750,9 +1833,26 @@ impl App {
         (x as f32 * DESIGN_W / self.draw.gfx.screen_w as f32, y as f32 * DESIGN_H / self.draw.gfx.screen_h as f32)
     }
 
+    fn reorder_arrow(&mut self, key: Key, down: bool) {
+        let mask = match key {
+            Key::Up => 1, Key::Down => 2, Key::Left => 4, Key::Right => 8,
+            _ => return,
+        };
+        if down { self.reorder_arrows |= mask; }
+        else { self.reorder_arrows &= !mask; }
+    }
+
+    fn reorder_surface(&self) -> Option<ConfirmSurface> {
+        match self.confirm_surface()? {
+            ConfirmSurface::Home if self.side.is_none() && self.home.reordering() => Some(ConfirmSurface::Home),
+            ConfirmSurface::Settings if self.screen.as_ref().is_some_and(|s| s.carrying_tile()) => Some(ConfirmSurface::Settings),
+            _ => None,
+        }
+    }
+
     fn pointer_moved(&mut self, x: i32, y: i32) {
         self.touched_at = ticks();
-        if self.hidden || self.quit_at.is_some() || self.saver_at.is_some() {
+        if self.hidden || self.quit_at.is_some() || self.saver_at.is_some() || self.pending_tile_launch.is_some() {
             return;
         }
         if self.wake_idle_dock(self.touched_at) {
@@ -1775,6 +1875,26 @@ impl App {
             } else {
                 self.pointer_press = None;
             }
+        }
+        // While carrying, the pointer moves the tile itself, not Home
+        // hover, Settings focus or a neighboring control.
+        if let Some(surface) = self.reorder_surface() {
+            if self.pointer_press.is_none() && self.reorder_arrows == 0 {
+                match surface {
+                    ConfirmSurface::Home => {
+                        let (changed, action) = self.home.drag_reorder([dx, dy], self.touched_at);
+                        self.redraw |= changed;
+                        if let Some(action) = action { self.act(action); }
+                    }
+                    ConfirmSurface::Settings => {
+                        if let Some(screen) = self.screen.as_mut() {
+                            self.redraw |= screen.drag_reorder([dx, dy], self.touched_at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
         }
         if let Some(saver) = self.saver.as_mut() {
             self.redraw |= saver.pointer_move(dx, dy, ticks());
@@ -1821,6 +1941,9 @@ impl App {
         {
             return None;
         }
+        if let Some(surface) = self.reorder_surface() {
+            return Some(PointerClick::ReorderDrop(surface));
+        }
         if let Some(saver) = self.saver.as_ref() {
             return Some(PointerClick::Saver(saver.pointer_key(x, y, now)));
         }
@@ -1855,7 +1978,8 @@ impl App {
     }
 
     fn pointer_down(&mut self, x: i32, y: i32, button: u8) {
-        if !matches!(button, 1 | 3) || self.held_since.is_some() || self.remote_confirm.is_some() {
+        if !matches!(button, 1 | 3) || self.held_since.is_some() || self.remote_confirm.is_some()
+            || self.pending_tile_launch.is_some() {
             return;
         }
         self.touched_at = ticks();
@@ -1870,7 +1994,7 @@ impl App {
         if button == 3 && !matches!(target, PointerClick::Home(_) | PointerClick::HomeMenuBackdrop(_)) {
             return;
         }
-        if !matches!(target, PointerClick::Saver(_)) {
+        if !matches!(target, PointerClick::Saver(_) | PointerClick::ReorderDrop(_)) {
             self.pointer_moved(x, y);
         }
         if button == 1 {
@@ -1936,6 +2060,7 @@ impl App {
         // A tap dispatches now. An actual app launch owns the pressed
         // pose until the window is hidden; no other click can retain it.
         match press.target {
+            PointerClick::ReorderDrop(_) => self.key_from(Key::Ok, KeySource::Dpad),
             PointerClick::Guide(_) => self.guide_pointer_click(dx, dy),
             PointerClick::Saver(key) => self.saver_key(key),
             PointerClick::Home(target) => {
@@ -2006,7 +2131,7 @@ impl App {
     }
 
     fn ok_down(&mut self) {
-        if self.remote_confirm.is_some() || self.held_since.is_some() { return; }
+        if self.remote_confirm.is_some() || self.held_since.is_some() || self.pending_tile_launch.is_some() { return; }
         let now = ticks();
         self.pointer_press = None;
         self.release_confirmation_feedback(now);
@@ -2027,8 +2152,10 @@ impl App {
             ConfirmSurface::Home => {
                 if let Some(target) = self.home.focused_button_target() {
                     self.home.begin_button_press(target, now);
-                } else if let Some(id) = self.home.focused_live_press_id().map(str::to_owned) {
-                    self.redraw |= self.home.press_tile(&id, now);
+                } else if !self.home.begin_reorder_confirmation(now) {
+                    if let Some(id) = self.home.focused_live_press_id().map(str::to_owned) {
+                        self.redraw |= self.home.press_tile(&id, now);
+                    }
                 }
             }
             ConfirmSurface::Settings => {
@@ -2263,8 +2390,8 @@ impl App {
     fn sample_pointer_entry(&mut self, now: u32) {
         if !std::mem::take(&mut self.pointer_entry_pending) || self.hidden
             || self.screen.is_some() || self.guide.is_some() || self.lab.is_some()
-            || self.saver.is_some() || self.saver_at.is_some()
-            || unsafe { SDL_GetMouseFocus() } != self.window
+            || self.saver.is_some() || self.saver_at.is_some() || self.reorder_surface().is_some()
+            || self.pending_tile_launch.is_some() || unsafe { SDL_GetMouseFocus() } != self.window
         {
             return;
         }
@@ -2298,7 +2425,9 @@ impl App {
                 if !self.hidden && self.screen.is_none() && self.panel.is_none() && self.guide.is_none()
                     && self.saver.is_none() && self.lab.is_none() && (self.side.is_none() || self.side == Some(side_apps::Side::Dock))
                 {
-                    self.redraw |= self.home.pointer_left(&self.draw, ticks());
+                    if self.pending_tile_launch.is_none() {
+                        self.redraw |= self.home.pointer_left(&self.draw, ticks());
+                    }
                 } else {
                     self.redraw |= self.home.clear_pointer_tilt();
                 }
@@ -2312,6 +2441,8 @@ impl App {
             },
             SDL_WINDOWEVENT_FOCUS_LOST if self.alone => note!("focus lost: the screensaver stays until a key"),
             SDL_WINDOWEVENT_FOCUS_LOST => {
+                self.cancel_pending_tile_launch();
+                self.reorder_arrows = 0;
                 self.input_shortcut_request = None;
                 self.pending_home_button = None;
                 self.pending_panel_button = None;
@@ -2322,7 +2453,7 @@ impl App {
                 self.release_confirmation_feedback(ticks());
                 self.hold_context = None;
                 self.home.clear_pointer_tilt();
-                if self.home_order_preview.is_some() {
+                if self.home.reordering() || self.home_order_preview.is_some() {
                     self.home.cancel_reorder();
                     self.finish_home_preview(false);
                 }
@@ -2879,6 +3010,7 @@ fn run() -> i32 {
         remote_confirm: None,
         hold_context: None,
         pointer_press: None,
+        pending_tile_launch: None,
         pending_home_button: None,
         notification_probe_at: None,
         notification_probe_active: false,
@@ -2887,6 +3019,7 @@ fn run() -> i32 {
         input_shortcut_request: None,
         pending_lab_open: None,
         pointer_entry_pending: false,
+        reorder_arrows: 0,
         home_order_preview: None,
         touched_at: 0,
         home_idle_since: None,
@@ -2933,19 +3066,23 @@ fn run() -> i32 {
     let mut first_frame_shown = false;
     let mut wait_ms = 0;
     let mut was_moving = false;
+    let mut reorder_cursor = pointer::ReorderCursor::default();
 
     while app.running {
         let mut e = SDL_Event { padding: [0; 7] };
         let mut waited = unsafe { if wait_ms > 0 { SDL_WaitEventTimeout(&mut e, wait_ms as c_int) } else { SDL_PollEvent(&mut e) } };
         while waited != 0 {
+            let carrying = app.reorder_surface().is_some();
             if is_cursor_visibility_event(&e) {
+                reorder_cursor.sync(carrying, app.hidden);
                 waited = unsafe { SDL_PollEvent(&mut e) };
                 continue;
             }
             #[cfg(feature = "webos")]
-            if has_pointer_motion(&e) {
+            if !carrying && has_pointer_motion(&e) {
                 pointer::saver_cursor::restore_after_motion();
             }
+            reorder_cursor.sync(carrying, app.hidden || has_pointer_motion(&e));
             if !app.hidden && (app.saver.is_some() || app.saver_at.is_some()) && is_saver_dismiss_input(&e, app.saver.is_some()) {
                 // Dismissal is consumed here; never scroll or click through.
                 let now = ticks();
@@ -2981,13 +3118,18 @@ fn run() -> i32 {
                     match key_of(sym, scancode) {
                         Some(Key::Ok | Key::Back | Key::Digit(_)) if repeat => {}
                         Some(Key::Ok) => app.ok_down(),
-                        Some(key) => app.key(key),
+                        Some(key) => {
+                            app.reorder_arrow(key, true);
+                            app.key(key);
+                        }
                         None => note!("key {}, scancode {}", sym, scancode),
                     }
                 }
                 SDL_MOUSEMOTION => {
-                    let (x, y) = unsafe { (e.motion.x, e.motion.y) };
-                    app.pointer_moved(x, y);
+                    if !carrying || has_pointer_motion(&e) {
+                        let (x, y) = unsafe { (e.motion.x, e.motion.y) };
+                        app.pointer_moved(x, y);
+                    }
                 }
                 SDL_MOUSEBUTTONDOWN => {
                     let (x, y, button) = unsafe { (e.button.x, e.button.y, e.button.button) };
@@ -3007,7 +3149,10 @@ fn run() -> i32 {
                     let (sym, scancode) = unsafe { (e.key.keysym.sym, e.key.keysym.scancode) };
                     match key_of(sym, scancode) {
                         Some(Key::Ok) => app.ok_up(),
-                        Some(key) if key.is_direction() => app.redraw |= app.home.release_directional_key(key, ticks()),
+                        Some(key) if key.is_direction() => {
+                            app.reorder_arrow(key, false);
+                            app.redraw |= app.home.release_directional_key(key, ticks());
+                        }
                         _ => {}
                     }
                 }
@@ -3037,6 +3182,8 @@ fn run() -> i32 {
             app.redraw |= app.home.clear_tile_press();
         }
         let button_wait = app.finish_home_button(now);
+        let launch_wait = app.tile_launch_wait(now);
+        reorder_cursor.sync(app.reorder_surface().is_some(), app.hidden);
         let panel_button_wait = app.finish_panel_button(now);
         let lab_open_wait = app.finish_lab_open(now);
         let idle_saver_wait = app.idle_wait_ms();
@@ -3051,7 +3198,7 @@ fn run() -> i32 {
         } else {
             app.panel.as_mut().and_then(|panel| panel.open_wait_ms(ticks()))
         };
-        let hold_wait = hold_wait.into_iter().chain(pointer_hold_wait).chain(button_wait).chain(panel_button_wait).chain(lab_open_wait).chain(app.guide_wait_ms()).chain(idle_saver_wait)
+        let hold_wait = hold_wait.into_iter().chain(pointer_hold_wait).chain(button_wait).chain(launch_wait).chain(panel_button_wait).chain(lab_open_wait).chain(app.guide_wait_ms()).chain(idle_saver_wait)
             .chain(idle_dock_wait).chain(app_list_wait).chain(notification_wait).chain(app.preview.wait_ms(ticks())).chain(sound_output_wait).chain(side_wait).chain(cache_wait).chain(panel_open_wait).min();
         if !app.boot_written && first_frame_shown && app.began.elapsed().as_millis() >= BOOT_WINDOW_MS {
             app.write_boot_line();
@@ -3093,6 +3240,7 @@ fn run() -> i32 {
         }
         let draw_ms = (unsafe { SDL_GetPerformanceCounter() } - draw_from) as f64 * per_ms;
         unsafe { SDL_GL_SwapWindow(app.window) }
+        app.launch_after_painted_frame(now);
         app.home.frame_shown(ticks(), draw_ms);
         if app.frames.len() >= 600 {
             app.frames.pop_front();
@@ -3114,6 +3262,7 @@ fn run() -> i32 {
     }
 
     app.close_preview_now();
+    drop(reorder_cursor);
     note!("RSS {} kB, peak {} kB", status_kb("VmRSS"), status_kb("VmHWM"));
     unsafe {
         SDL_GL_DeleteContext(context);
@@ -3126,6 +3275,16 @@ fn run() -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tile_launch_requires_the_timestamp_of_the_settled_frame() {
+        use super::{anim::TILE_RELEASE_MS, ConfirmSurface, PendingTileLaunch};
+        let at = u32::MAX - 10;
+        let launch = PendingTileLaunch { id: "app".into(), surface: ConfirmSurface::Home, released_at: at };
+        assert_eq!(launch.wait(at), Some(TILE_RELEASE_MS));
+        assert_eq!(launch.wait(at.wrapping_add(TILE_RELEASE_MS - 1)), Some(1));
+        assert_eq!(launch.wait(at.wrapping_add(TILE_RELEASE_MS)), None);
+    }
 
     #[test]
     fn static_non_wallpaper_switches_do_not_reload_background_or_rebuild_lists() {

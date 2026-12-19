@@ -10,6 +10,9 @@ use std::ffi::CString;
 
 pub(crate) const DEFAULT_SCROLL_FADE: f32 = 40.0;
 
+const SETTINGS_AMBIENT_GRAY: f32 = 20.0 / 255.0;
+const SETTINGS_AMBIENT_DOWNSAMPLE: [i32; 4] = [2, 2, 2, 3];
+
 const GLASS_SHADOW_SIDE: f32 = 19.0;
 const GLASS_SHADOW_ABOVE: f32 = 11.0;
 const GLASS_SHADOW_BELOW: f32 = 27.0;
@@ -37,6 +40,7 @@ pub struct Programs {
     pub liquid: Program,
     pub ink: Program,
     pub dim: Program,
+    pub menu_dim: Program,
     pub fill: Program,
     pub spin: Program,
 }
@@ -334,6 +338,7 @@ impl Draw {
             liquid: Program::new("liquid", shaders::LIQUID_FRAGMENT),
             ink: Program::fadable("ink", shaders::INK_FRAGMENT),
             dim: Program::new("dim", shaders::DIM_FRAGMENT),
+            menu_dim: Program::new("context menu dim", shaders::MENU_DIM_FRAGMENT),
             fill: Program::fadable("fill", shaders::FILL_FRAGMENT),
             spin: Program::new("spin", shaders::SPIN_FRAGMENT),
         };
@@ -569,13 +574,13 @@ impl Draw {
     }
 
     pub(crate) fn bake_settings_ambient(&self, wallpaper: Tex) -> Tex {
-        // Work at 1/32 scale. A few short separable passes at this scale
-        // remove fine structure without doing wide full-screen blur on scroll.
-        let mut soft = self.blurred(wallpaper, 5, 4, 1.5, 1.0);
+        // Bake just for Settings at 1/24 per axis; the Home and Dock blur paths stay separate.
+        let mut soft = self.blur_texture_steps(wallpaper, SETTINGS_AMBIENT_DOWNSAMPLE, 4, 1.5, 1.0, None);
         let ambient = self.gfx.blank(soft.w, soft.h);
         self.gfx.stretched_over(&ambient);
         let p = &self.p.settings_ambient;
         p.bind(0, c"u_tex", soft.tex);
+        p.set3(c"u_base", [SETTINGS_AMBIENT_GRAY; 3]);
         self.gfx.quad(p, 0.0, 0.0, DESIGN_W, DESIGN_H);
         self.gfx.free(&mut soft);
         ambient
@@ -584,7 +589,7 @@ impl Draw {
     pub(crate) fn cover_settings(&self, opacity: f32) {
         let (ambient, previous) = self.settings_ambient;
         if ambient.tex == 0 {
-            self.fill(0.0, 0.0, DESIGN_W, DESIGN_H, 0.0, [0.035, 0.038, 0.045, opacity]);
+            self.fill(0.0, 0.0, DESIGN_W, DESIGN_H, 0.0, [SETTINGS_AMBIENT_GRAY, SETTINGS_AMBIENT_GRAY, SETTINGS_AMBIENT_GRAY, opacity]);
         } else if let Some((previous, fade)) = previous {
             self.wallpaper_mix_alpha([ambient; 2], [previous; 2], fade, 0.0, opacity);
         } else {
@@ -1009,18 +1014,23 @@ impl Draw {
     }
 
     fn blur_texture(&self, from: Tex, halvings: i32, passes: i32, reach: f32, mul: f32, liquid: Option<LiquidKernel>) -> Tex {
+        let shrink = if halvings > 0 { 2 } else { 1 };
+        let steps = std::iter::repeat(shrink).take(halvings.max(1) as usize);
+        self.blur_texture_steps(from, steps, passes, reach, mul, liquid)
+    }
+
+    fn blur_texture_steps(&self, from: Tex, steps: impl IntoIterator<Item = i32>, passes: i32,
+        reach: f32, mul: f32, liquid: Option<LiquidKernel>) -> Tex
+    {
         let mut current = Tex::default();
         let mut source = from;
-        let mut made = 0;
-        while made < halvings || current.tex == 0 {
-            let shrink = if halvings > 0 { 2 } else { 1 };
-            let next = self.gfx.blank(source.w / shrink, source.h / shrink);
+        for shrink in steps {
+            let next = self.gfx.blank((source.w / shrink).max(1), (source.h / shrink).max(1));
             self.gfx.stretched_over(&next);
             self.copy_whole(source, 1.0, 1.0, 0.0, 0.0);
             self.gfx.free(&mut current);
             current = next;
             source = current;
-            made += 1;
         }
         if liquid.as_ref().is_some_and(|k| k.count == 0) { return current; }
         let mut other = self.gfx.blank(current.w, current.h);

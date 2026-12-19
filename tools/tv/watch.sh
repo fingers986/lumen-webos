@@ -73,6 +73,7 @@ NATIVE_QUICK=com.samrenfrew.lumen.native.quick
 SAVER=com.samrenfrew.lumen.native.saver
 OVERLAY=com.fingers986.lumen.native.overlay   # Lumen Overlay: the Guide, Quick Settings, the screensaver and the Dock in one app (docs/plans/one-overlay.md)
 HOMEKEY=/var/lib/homehook/home.sh
+HOME_BUTTON_LG=/var/lib/homehook/home-button-lg
 OVERLAY_OFF=/var/lib/homehook/overlay   # overlay-<feature>-off switches off one of Lumen Overlay's features (home-setup.sh overlay)
 LGSAVER=com.webos.app.screensaver
 LGSAVER_DIR=/usr/palm/applications/$LGSAVER   # mounted over by home-setup.sh saver-mount on (Lumen Screensaver)
@@ -241,7 +242,7 @@ guide_follow() {
 
 # All three bindings use their own TV scripts through the same hook.
 sync_remote() {
-  python3 "$REMOTE_KEYS" "$KEYBINDS" "$GEAR_BACKUP" "$1" "$2" "$3" 2>>/tmp/homehook.log
+  python3 "$REMOTE_KEYS" "$KEYBINDS" "$GEAR_BACKUP" "$1" "$2" "$3" "$OVERLAY_OFF-inputs-off" 2>>/tmp/homehook.log
 }
 
 # starts Lumen Quick Settings hidden if it is installed and not open, so a gear press shows it at once; $1 names the reason in the log.
@@ -332,11 +333,10 @@ quick_start() {
 # The same key goes to Native while it is foreground, and to the Overlay
 # elsewhere when installed. Its own Off switch releases only the Input key.
 input_bind_state() {
-  if [ -r "$INPUT" ] && [ ! -f "$OVERLAY_OFF-inputs-off" ] &&
-      { [ "$1" = "$PRIMARY" ] || [ -r "$APPS/$OVERLAY/appinfo.json" ]; }; then
+  if [ -r "$INPUT" ] && { [ "$1" = "$PRIMARY" ] || [ -r "$APPS/$OVERLAY/appinfo.json" ]; }; then
     printf 1
   else
-    printf 0
+    printf park
   fi
 }
 
@@ -345,6 +345,8 @@ home_bind_state() {
   [ -r "$HOMEKEY" ] || { printf off; return; }
   if [ -d "$APPS/$OVERLAY" ]; then
     if [ -f "$OVERLAY_OFF-dock-off" ]; then printf off; else printf dock; fi
+  elif [ -f "$HOME_BUTTON_LG" ]; then
+    printf off
   else
     printf '%s' "$target"
   fi
@@ -569,7 +571,9 @@ while true; do
   [ -d "$APPS/$QUICK" ] && [ -r "$GEAR" ] && remote_gear=1
   remote_inputs=$(input_bind_state "$app")
   remote_home=$(home_bind_state)
-  remote_state="$remote_gear:$remote_inputs:$remote_home"
+  remote_input_flag=on
+  [ ! -f "$OVERLAY_OFF-inputs-off" ] || remote_input_flag=off
+  remote_state="$remote_gear:$remote_inputs:$remote_input_flag:$remote_home"
   if [ "$remote_state" != "${last_remote_binds:-}" ] &&
     { [ -r "$KEYBINDS" ] || [ -r "$APPS/$MAHTA_APP/appinfo.json" ]; } &&
     sync_remote "$remote_gear" "$remote_inputs" "$remote_home"; then

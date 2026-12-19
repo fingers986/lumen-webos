@@ -151,9 +151,7 @@ impl AppWatch {
     }
 }
 
-pub const HIDDEN_IDS: [&str; 3] = [
-    crate::APP_ID, crate::LEGACY_APP_ID, "google.assistant.promo",
-];
+pub const HIDDEN_IDS: [&str; 2] = [crate::APP_ID, "google.assistant.promo"];
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Icon {
@@ -458,14 +456,16 @@ mod tests {
     }
 
     #[test]
-    fn lumen_itself_and_entries_with_no_id_or_title_are_left_out() {
+    fn the_running_lumen_is_hidden_but_legacy_lumen_is_available_as_a_separate_app() {
         let apps = listed(&json!({"launchPoints": [
-            {"id": "com.fingers986.lumen.native", "title": "Home"},
+            {"id": crate::APP_ID, "title": "Home"},
+            {"id": crate::LEGACY_APP_ID, "title": "Home"},
+            {"id": "google.assistant.promo", "title": "Google Assistant"},
             {"id": "", "title": "Nameless"},
             {"id": "untitled"},
             {"id": "kept", "title": "Kept"}
         ]}), &known());
-        assert_eq!(apps.iter().map(|a| a.id.as_str()).filter(|id| !matches!(*id, SETTINGS_TILE | INPUTS_TILE | "com.palm.app.settings")).collect::<Vec<_>>(), ["kept"]);
+        assert_eq!(apps.iter().map(|a| a.id.as_str()).filter(|id| !matches!(*id, SETTINGS_TILE | INPUTS_TILE | "com.palm.app.settings")).collect::<Vec<_>>(), [crate::LEGACY_APP_ID, "kept"]);
     }
 
     #[test]
