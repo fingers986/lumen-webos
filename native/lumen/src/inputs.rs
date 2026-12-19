@@ -65,6 +65,20 @@ pub fn chosen(all: &[Input], ids: &[String]) -> Vec<Input> {
     }).collect()
 }
 
+pub(crate) enum Shortcut {
+    Open(String),
+    Menu(Vec<Input>),
+}
+
+pub(crate) fn shortcut(all: &[Input], ids: &[String]) -> Shortcut {
+    let mut list = chosen(all, ids);
+    if list.len() == 1 {
+        Shortcut::Open(list.pop().expect("one source").app_id)
+    } else {
+        Shortcut::Menu(list)
+    }
+}
+
 pub fn last_read() -> Option<Vec<Input>> {
     LAST.lock().ok().and_then(|last| last.clone())
 }
@@ -85,6 +99,17 @@ pub fn read(then: impl FnOnce(Result<Vec<Input>, String>) + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_shortcut_opens_one_filtered_source_and_keeps_the_existing_menu_order() {
+        let source = |id: &str| Input { app_id: id.into(), label: id.into(), icon: HDMI_ICON.into() };
+        let all = [source("hdmi1"), source("hdmi2"), source("hdmi3")];
+        assert!(matches!(shortcut(&all, &["hdmi2".into(), "missing".into()]), Shortcut::Open(id) if id == "hdmi2"));
+        assert!(matches!(shortcut(&all, &["hdmi3".into(), "hdmi1".into()]), Shortcut::Menu(list) if list == [source("hdmi3"), source("hdmi1")]));
+        assert!(matches!(shortcut(&all, &["missing".into()]), Shortcut::Menu(list) if list.is_empty()));
+        assert!(matches!(shortcut(&all[..1], &[]), Shortcut::Open(id) if id == "hdmi1"));
+        assert!(matches!(shortcut(&all, &[]), Shortcut::Menu(list) if list == all));
+    }
 
     #[test]
     fn a_saved_source_order_follows_the_new_lumen_input() {

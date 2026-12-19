@@ -19,17 +19,19 @@ const SCREEN_OFF: &str = "luna://com.webos.service.tvpower/power/turnOffScreen";
 pub const PICTURE_MODES: [&str; 7] = ["vivid", "normal", "eco", "cinema", "sports", "game", "filmMaker"];
 pub const SLEEP_MINUTES: [&str; 9] = ["off", "10", "20", "30", "60", "90", "120", "180", "240"];
 const NATIVE_DIR: &str = "/media/developer/apps/usr/palm/applications/com.fingers986.lumen.native";
-const TV_SCRIPTS: [&str; 8] = ["watch.sh", "stadia.sh", "resume.sh", "home-setup.sh", "privacy.sh", "gear.sh", "home.sh", "mahta-keys.py"];
+const TV_SCRIPTS: [&str; 9] = ["watch.sh", "stadia.sh", "resume.sh", "home-setup.sh", "privacy.sh", "gear.sh", "input.sh", "home.sh", "remote-keys.py"];
 const BOOT_DIR: &str = "/var/lib/webosbrew/init.d";
 const BOOT_HOOK: &str = "/var/lib/webosbrew/init.d/60-homehook";
 const DEV_APPS: &str = "/media/developer/apps/usr/palm/applications";
 const WEB_APPS: [&str; 3] = ["com.samrenfrew.lumen", "com.samrenfrew.lumen.guide", "com.samrenfrew.lumen.quick"];
 pub const SIDE_APPS: [&str; 1] = [crate::side_apps::OVERLAY_APP_ID];
-const HOME_ACTIONS: [(&str, &str); 17] = [
+const HOME_ACTIONS: [(&str, &str); 19] = [
     ("overlayGuideOn", "overlay guide on"),
     ("overlayGuideOff", "overlay guide off"),
     ("overlayQuickOn", "overlay quick on"),
     ("overlayQuickOff", "overlay quick off"),
+    ("overlayInputsOn", "overlay inputs on"),
+    ("overlayInputsOff", "overlay inputs off"),
     ("overlaySaverOn", "overlay saver on"),
     ("overlaySaverOff", "overlay saver off"),
     ("overlayDockOn", "overlay dock on"),
@@ -302,18 +304,28 @@ fn home_readback_command() -> String {
     let info = luna_command("luna://com.webos.service.applicationmanager/getAppInfo",
         json!({"id":"com.webos.app.home", "properties":["id","vendor","type"]}));
     let overlay = SIDE_APPS[0];
-    let key = r#"const fs = require('fs'); let kind = 'unknown';
+    let key = r#"const fs = require('fs'); let kind = 'unknown', commands = 'unknown';
 try {
-    const map = JSON.parse(fs.readFileSync('/home/root/.config/lginputhook/keybinds.json', 'utf8'));
+    const path = '/home/root/.config/lginputhook/keybinds.json';
+    const stat = fs.lstatSync(path);
+    const map = JSON.parse(fs.readFileSync(path, 'utf8'));
     if (map && typeof map === 'object' && !Array.isArray(map)) {
         const row = map['773'];
         if (row == null) kind = 'none';
-        else if ((row.action === 'exec' && row.command === 'sh /var/lib/homehook/home.sh') ||
-            (row.action === 'launch' && row.id === 'com.fingers986.lumen.shortcut.home')) kind = 'dock';
+        else if (row.action === 'exec' && row.command === 'sh /var/lib/homehook/home.sh') kind = 'dock';
         else kind = 'remapped';
+        if (map.enable_commands !== true && map.enable_commands !== 1) commands = 'off';
+        else if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o022) !== 0) commands = 'untrusted';
+        else commands = 'on';
     }
-} catch (e) { if (e.code === 'ENOENT') kind = 'none'; }
-console.log('home_key=' + kind);"#;
+} catch (e) {
+    if (e.code === 'ENOENT') {
+        kind = 'none';
+        commands = 'off';
+    }
+}
+console.log('home_key=' + kind);
+console.log('mahta_commands=' + commands);"#;
     format!(
         "if [ -f {HOMEHOOK}/home-mount ] || [ -f {HOMEHOOK}/home-takeover ]; then echo home_route=override; \
          elif [ -r /proc/mounts ]; then if grep -q ' /usr/palm/applications/com.webos.app.home ' /proc/mounts; then \

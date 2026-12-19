@@ -386,6 +386,7 @@ pub struct App {
     notification_probe_active: bool,
     opening_notifications: bool,
     pending_panel_button: Option<(control_center::HandoffTarget, u32)>,
+    input_shortcut_request: Option<std::sync::Arc<()>>,
     pending_lab_open: Option<u32>,
     pointer_entry_pending: bool,
     home_order_preview: Option<HomeOrderPreview>,
@@ -966,6 +967,52 @@ impl App {
         let mut panel = control_center::ControlCenter::new(kind, clock, &self.draw.look, 0.0, origin_x, now);
         panel.set_reduce_button_motion(self.settings.reduce_motion);
         self.panel = Some(panel);
+        self.redraw = true;
+    }
+
+    fn input_shortcut(&mut self) {
+        self.pointer_press = None;
+        self.touched_at = ticks();
+        if self.input_shortcut_request.take().is_some()
+            || self.panel.as_ref().is_some_and(|p| p.showing_inputs() && !p.closing())
+        {
+            if self.side.is_some() {
+                self.close_side();
+            } else if let Some(panel) = self.panel.as_mut() {
+                panel.close(ticks(), &self.draw.look);
+            }
+            self.redraw = true;
+            return;
+        }
+        self.quit_at = None;
+        self.panel = None;
+        let token = std::sync::Arc::new(());
+        self.input_shortcut_request = Some(token.clone());
+        inputs::read(move |read| post(move |app| {
+            if !app.input_shortcut_request.as_ref().is_some_and(|active| std::sync::Arc::ptr_eq(active, &token)) {
+                return;
+            }
+            app.input_shortcut_request = None;
+            if app.hidden || app.quit_at.is_some() {
+                return;
+            }
+            match read {
+                Ok(all) => match inputs::shortcut(&all, &app.settings.source_ids) {
+                    inputs::Shortcut::Open(id) => {
+                        app.open(id);
+                        if app.side.is_some() { app.close_side(); }
+                    }
+                    inputs::Shortcut::Menu(list) => {
+                        let mut panel = control_center::ControlCenter::inputs_ready(
+                            &app.draw.look, list, app.side.is_some(), ticks());
+                        panel.set_reduce_button_motion(app.settings.reduce_motion);
+                        app.panel = Some(panel);
+                    }
+                },
+                Err(_) => app.home.toast("Could not read the inputs", true, ticks()),
+            }
+            app.redraw = true;
+        }));
         self.redraw = true;
     }
 
@@ -1623,6 +1670,10 @@ impl App {
         if self.quit_at.is_some() {
             return;
         }
+        if key == Key::Back && self.input_shortcut_request.take().is_some() {
+            if self.side.is_some() { self.close_side(); }
+            return;
+        }
         if self.wake_idle_dock(self.touched_at) {
             return;
         }
@@ -2108,6 +2159,9 @@ impl App {
         self.pending_lab_open = None;
         self.touched_at = ticks();
         self.wake_idle_dock(self.touched_at);
+        if self.alone && parameters["mode"].as_str() == Some("inputs") {
+            return self.input_over_saver(&parameters);
+        }
         if self.alone && side_apps::is_home_press(&parameters) {
             note!("relaunch {}: Home pressed over the screensaver, so it closes", parameters);
             return self.close_saver();
@@ -2142,6 +2196,9 @@ impl App {
     }
 
     fn apply_view(&mut self, view: Option<&str>) {
+        if view != Some("inputs") {
+            self.input_shortcut_request = None;
+        }
         if view != Some("guide") && self.guide.is_some() && !self.over_live_tv {
             self.close_guide();
         }
@@ -2165,6 +2222,12 @@ impl App {
                     _ => self.open_panel(control_center::Kind::Controls),
                 }
                 self.redraw = true;
+            }
+            Some("inputs") => {
+                self.close_saver();
+                self.screen = None;
+                self.close_lab();
+                self.input_shortcut();
             }
             Some("ambient") => self.open_saver(),
             Some("guide") if self.settings.live_tv_row && !self.over_live_tv => {
@@ -2249,6 +2312,7 @@ impl App {
             },
             SDL_WINDOWEVENT_FOCUS_LOST if self.alone => note!("focus lost: the screensaver stays until a key"),
             SDL_WINDOWEVENT_FOCUS_LOST => {
+                self.input_shortcut_request = None;
                 self.pending_home_button = None;
                 self.pending_panel_button = None;
                 self.pointer_entry_pending = false;
@@ -2273,6 +2337,9 @@ impl App {
                 self.redraw = true;
                 self.read_open_apps();
                 self.refresh_launch_points();
+                if let Some(screen) = self.screen.as_ref() {
+                    screen.refresh_remote_settings();
+                }
                 note!("shown");
             }
             _ => self.redraw = true,
@@ -2319,8 +2386,8 @@ impl App {
             self.home.draw_dock(&mut self.draw, now);
             return false;
         }
-        if self.side == Some(side_apps::Side::Quick) {
-            self.draw_quick(now);
+        if self.side.is_some_and(side_apps::Side::uses_panel) {
+            self.draw_side_panel(now);
             return false;
         }
         if self.side == Some(side_apps::Side::Guide) && self.guide.is_none() {
@@ -2817,6 +2884,7 @@ fn run() -> i32 {
         notification_probe_active: false,
         opening_notifications: false,
         pending_panel_button: None,
+        input_shortcut_request: None,
         pending_lab_open: None,
         pointer_entry_pending: false,
         home_order_preview: None,
@@ -3148,7 +3216,7 @@ mod tests {
         let settings = Settings::parse(r#"{"appIds":["b","a","temporarily-unavailable"],"folders":[{"name":"Tools","appIds":["already-in-folder"]}]}"#).unwrap();
         let before = apps(&["a", "b", "hidden-by-user"]);
         let after = apps(&["brand-new", "b", "hidden-by-user", "a", "already-in-folder", "brand-new",
-            side_apps::OVERLAY_APP_ID, "com.fingers986.lumen.shortcut.settings", "com.fingers986.lumen.shortcut.home"]);
+            side_apps::OVERLAY_APP_ID]);
         assert!(!after.iter().any(|app| app.id.starts_with("com.fingers986.lumen.shortcut.")));
         assert_eq!(append_installed_apps(&before, &after, &settings).unwrap(), ["b", "a", "temporarily-unavailable", "brand-new"]);
         assert_eq!(append_installed_apps(&after, &after, &settings), None);

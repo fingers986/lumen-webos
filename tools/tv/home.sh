@@ -8,6 +8,13 @@
 HOME_ID=com.fingers986.lumen.native
 OVERLAY=com.fingers986.lumen.native.overlay
 LAUNCH=luna://com.webos.applicationManager/launch
+if [ "${1:-}" = direct ]; then
+  case "${2:-}" in
+    com.fingers986.lumen.native|com.samrenfrew.lumen.native|com.samrenfrew.lumen|com.samrenfrew.lumen.dev|com.ammar027.lumen|com.ammar027.lumen.dev)
+      exec luna-send -n 1 "$LAUNCH" "{\"id\":\"$2\"}" </dev/null >/dev/null 2>&1 ;;
+    *) exit 2 ;;
+  esac
+fi
 up=0
 for f in /tmp/lumen-saver-*/showing; do
   [ -f "$f" ] || continue

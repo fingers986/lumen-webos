@@ -151,9 +151,8 @@ impl AppWatch {
     }
 }
 
-pub const HIDDEN_IDS: [&str; 5] = [
+pub const HIDDEN_IDS: [&str; 3] = [
     crate::APP_ID, crate::LEGACY_APP_ID, "google.assistant.promo",
-    "com.fingers986.lumen.shortcut.settings", "com.fingers986.lumen.shortcut.home",
 ];
 
 #[derive(Clone, PartialEq, Debug)]

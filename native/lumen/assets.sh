@@ -11,7 +11,7 @@ if [ -z "$2" ] || [ "$2" = overlay ]; then
   cp "$HERE/assets/catalog.tsv" "$PKG/assets/"
 fi
 if [ -z "$2" ]; then
-  mkdir -p "$PKG/tv" && for f in watch.sh stadia.sh resume.sh home-setup.sh privacy.sh gear.sh home.sh mahta-keys.py 60-homehook hosts-extra; do cp "$HERE/../../tools/tv/$f" "$PKG/tv/"; done
+  mkdir -p "$PKG/tv" && for f in watch.sh stadia.sh resume.sh home-setup.sh privacy.sh gear.sh input.sh home.sh remote-keys.py 60-homehook hosts-extra; do cp "$HERE/../../tools/tv/$f" "$PKG/tv/"; done
 fi
 [ "$2" = side ] || cp "$HERE/assets/wallpapers.tsv" "$HERE/assets/cities.tsv" "$PKG/assets/"
 mkdir -p "$PKG/licenses" && cp "$APP/LICENSE" "$PKG/licenses/LICENSE.txt"

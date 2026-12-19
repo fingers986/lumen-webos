@@ -892,6 +892,12 @@ impl SettingsScreen {
         tv::read_immich(&self.live);
     }
 
+    pub(crate) fn refresh_remote_settings(&self) {
+        if self.page() == Page::Group(Group::SideApps) {
+            tv::read_tv(&self.tv_jobs, &self.tv_dir());
+        }
+    }
+
     fn tv_dir(&self) -> String {
         if cfg!(feature = "webos") {
             NATIVE_DIR.to_string()
@@ -1551,7 +1557,7 @@ impl SettingsScreen {
                     let behind = side.behind();
                     if behind.is_empty() { return Outcome::Toast("The side apps are up to date".into(), false); }
                     let expected = behind.iter().filter_map(|&app| side.latest(app).map(|r| (app, Some(r.version.clone())))).collect();
-                    tv::run_job(&jobs, id, &dir, Some("Updating side apps…".into()), tv::Verify::Side(expected),
+                    tv::run_job(&jobs, id, &dir, Some("Updating side apps…".into()), tv::Verify::Side { expected, first_install: false },
                         move |done| install_each(side, behind, Vec::new(), done));
                     return Outcome::Stay;
                 }
@@ -1559,7 +1565,7 @@ impl SettingsScreen {
                 let title = tv::side_title(app);
                 if let Some(version) = side.installed(app) {
                     if !self.confirm_side_remove(id, version) { return Outcome::Stay; }
-                    tv::run_job(&jobs, id, &dir, Some(format!("Removing {title}…")), tv::Verify::Side(vec![(app, None)]),
+                    tv::run_job(&jobs, id, &dir, Some(format!("Removing {title}…")), tv::Verify::Side { expected: vec![(app, None)], first_install: false },
                         move |done| root::uninstall_side_app(app, move |gone| done(gone.map(|gone| {
                             if gone { format!("{title} removed") } else { format!("Could not remove {title}") }
                         }))));
@@ -1569,7 +1575,7 @@ impl SettingsScreen {
                         return Outcome::Toast(if side.offline { "Could not reach GitHub for the side apps".into() } else { format!("{title} is not in a release yet") }, false);
                     };
                     let expected = vec![(app, Some(next.version.clone()))];
-                    tv::run_job(&jobs, id, &dir, Some(format!("Installing {title}…")), tv::Verify::Side(expected),
+                    tv::run_job(&jobs, id, &dir, Some(format!("Installing {title}…")), tv::Verify::Side { expected, first_install: true },
                         move |done| root::install_side_app(app, &next.url, &next.sha256, move |out| done(out.map(|r| {
                             if r == "installed" { format!("{title} {} installed", next.version) } else { format!("Could not install {title}: {r}") }
                         }))));
@@ -1599,6 +1605,8 @@ impl SettingsScreen {
             "overlay-guide" => "overlayGuideOn",
             "overlay-quick" if !s.overlay_off.iter().any(|f| f == "quick") => "overlayQuickOff",
             "overlay-quick" => "overlayQuickOn",
+            "overlay-inputs" if !s.overlay_off.iter().any(|f| f == "inputs") => "overlayInputsOff",
+            "overlay-inputs" => "overlayInputsOn",
             "overlay-saver" if !s.overlay_off.iter().any(|f| f == "saver") => "overlaySaverOff",
             "overlay-saver" => "overlaySaverOn",
             "overlay-dock" if !s.overlay_off.iter().any(|f| f == "dock") => "overlayDockOff",
@@ -1631,6 +1639,11 @@ impl SettingsScreen {
             "privacy-updates" => "updatesOn",
             _ => return Outcome::Stay,
         };
+        if matches!(action, "overlayQuickOn" | "overlayDockOn" | "overlayInputsOn") {
+            if let Some(notice) = s.remote_commands.notice() {
+                return Outcome::Toast(notice.into(), false);
+            }
+        }
         let verify = if id == "lg-home" { tv::Verify::None } else { tv::Verify::Tv(action) };
         let progress = tv::progress_text(action);
         if ["tv-home", opts::TV_POWER_ON, opts::TV_INPUT, "lg-home", "retire-web"].contains(&id) || id.starts_with("overlay-") {
@@ -3123,6 +3136,18 @@ mod tests {
     fn focus_row(screen: &mut SettingsScreen, label: &str, now: u32) {
         let index = screen.list_page().unwrap().rows.iter().position(|row| row.label == label).unwrap();
         screen.set_focus(index, now);
+    }
+
+    #[test]
+    fn switching_on_a_remote_button_explains_disabled_mahta_without_writing_to_the_tv() {
+        let mut screen = SettingsScreen::new(json!({}), Vec::new(), 0);
+        let jobs = screen.tv_jobs.clone();
+        let state = tv::parse_tv_state(
+            "scripts=ok\nmahta_commands=off\noverlay_quick=off\noverlay_inputs=off\noverlay_dock=off");
+        for id in ["overlay-quick", "overlay-inputs", "overlay-dock"] {
+            assert!(matches!(screen.tv_action(id, Some(state.clone()), &jobs, ""),
+                Outcome::Toast(text, false) if Some(text.as_str()) == tv::RemoteCommands::Disabled.notice()));
+        }
     }
 
     #[test]

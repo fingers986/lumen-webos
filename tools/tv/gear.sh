@@ -3,6 +3,9 @@
 # It asks the TV which app is in front at the press, so the answer is never stale: with a Lumen build in front it opens Lumen's
 # Control Center, and with any other app it opens Lumen Quick Settings (docs/plans/quick-settings.md), as Lumen Overlay's quick mode when
 # that is installed (docs/plans/one-overlay.md). The query takes about 30 ms.
+if [ "${1:-}" = hold ]; then
+  exec luna-send -n 1 luna://com.webos.applicationManager/launch '{"id":"com.palm.app.settings"}' </dev/null >/dev/null 2>&1
+fi
 ME="com.fingers986.lumen.native com.samrenfrew.lumen com.samrenfrew.lumen.dev com.ammar027.lumen com.ammar027.lumen.dev"
 APPS=/media/developer/apps/usr/palm/applications
 QUICK=com.samrenfrew.lumen.quick

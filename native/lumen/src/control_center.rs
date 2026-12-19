@@ -650,7 +650,7 @@ impl ControlCenter {
         });
     }
 
-    fn showing_inputs(&self) -> bool {
+    pub(crate) fn showing_inputs(&self) -> bool {
         matches!(self.kind, Kind::Inputs(_))
     }
 
@@ -692,6 +692,20 @@ impl ControlCenter {
         if let Some(menu) = self.menu.as_mut() {
             menu.input_icons = inputs.into_iter().map(|input| input.icon).collect();
         }
+    }
+
+    // A hardware Input press already read the list to decide whether to
+    // launch directly. Use that exact snapshot; don't start a second read.
+    pub(crate) fn inputs_ready(look: &Look, list: Vec<Input>, quick: bool, now: u32) -> Self {
+        let mut panel = Self::fresh(Kind::Inputs(Vec::new()), "auto", look);
+        panel.inputs = Arc::new(Mutex::new(Some(list)));
+        if quick {
+            panel.corner = (QUICK_RIGHT_EDGE, QUICK_TOP);
+            panel.origin = (DESIGN_W - QUICK_RIGHT_EDGE - BUTTON / 2.0, QUICK_TOP);
+            panel.quick_backdrop = Some(QuickBackdrop::default());
+        }
+        panel.pour(0.0, now);
+        panel
     }
 
     pub fn quick(look: &Look, now: u32) -> ControlCenter {
@@ -1903,20 +1917,23 @@ impl ControlCenter {
             }
             return;
         }
-        let step = OPT_H + OPT_GAP;
+        let count = shown.as_ref().map_or(0, Vec::len);
+        let row_scale = ((DESIGN_H - top - 28.0) / (count as f32 * (OPT_H + OPT_GAP) * FOCUS_LIFT)).min(1.0);
+        let row_h = OPT_H * row_scale;
+        let step = (OPT_H + OPT_GAP) * row_scale;
         for (i, input) in shown.iter().flatten().enumerate() {
             let bead = self.input_beads.get(i).copied().unwrap_or(Bead::still(if !self.pointer_outside && i == self.input_index { 1.0 } else { 0.0 }));
             let f = bead.lift.at(now);
             let p = bead.press.at(now).max(self.physical_depth((2, i), now));
             let (rx, ry, rk) = self.row_place(i, left, top, INPUTS_W, step, now);
-            let (cx, cy) = (left + INPUTS_W / 2.0, top + i as f32 * step + OPT_H / 2.0);
+            let (cx, cy) = (left + INPUTS_W / 2.0, top + i as f32 * step + row_h / 2.0);
             let (cx, cy) = place.at(rx + (cx - rx) * rk, ry + (cy - (top + i as f32 * step)) * rk);
             let lift = 1.0 + (OPTION_LIFT - 1.0) * f;
             let (px, py) = PressShape::Bar.axes(p);
-            let [bw, bh] = [INPUTS_W * rk * place.sx, OPT_H * rk * place.sy];
+            let [bw, bh] = [INPUTS_W * rk * place.sx, row_h * rk * place.sy];
             let (hit_w, hit_h) = focused_extent(bw, bh, lift, PressShape::Bar);
             let (w, h) = (hit_w * px, hit_h * py);
-            let scale = focused_content_scale(rk * place.ink(), bw, hit_w);
+            let scale = focused_content_scale(rk * place.ink() * row_scale, bw, hit_w);
             if seen > 0.05 {
                 let rect = [cx - w / 2.0, cy - h / 2.0, w, h];
                 self.pointer_bounds.add(rect);
@@ -2079,6 +2096,24 @@ fn backlight_fill_pixels(pw: usize, ph: usize, part: f32, px: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_input_shortcut_draws_the_same_source_list_on_home_and_overlay() {
+        let sources = vec![
+            Input { app_id: "hdmi2".into(), label: "HDMI 2".into(), icon: "hdmigeneric.png".into() },
+            Input { app_id: "hdmi1".into(), label: "HDMI 1".into(), icon: "hdmigeneric.png".into() },
+        ];
+        for quick in [false, true] {
+            let mut p = ControlCenter::inputs_ready(&Look::defaults(), sources.clone(), quick, 1_000);
+            assert!(p.showing_inputs());
+            assert_eq!(p.quick_backdrop.is_some(), quick);
+            assert!(p.controls_generation.is_none());
+            assert_eq!(p.inputs.lock().unwrap().as_ref(), Some(&sources));
+            assert!(matches!(p.react(Key::Down, 2_000), Outcome::Stay));
+            assert!(matches!(p.react(Key::Ok, 2_100), Outcome::Open(id) if id == "hdmi1"));
+            assert!(matches!(p.react(Key::Back, 2_200), Outcome::Close));
+        }
+    }
 
     #[test]
     fn control_tiles_shorten_labels_without_renaming_menu_choices() {

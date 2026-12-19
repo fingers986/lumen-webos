@@ -27,7 +27,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain)"
           python3 tools/test/test_wake_follow.py
-          python3 tools/test/test_mahta_keys.py
+          python3 tools/test/test_remote_keys.py
+          python3 tools/test/test_input_shortcut.py
           python3 tools/test/test_tv_input.py
       - uses: actions/setup-node@v4
         with:
@@ -61,7 +62,6 @@ jobs:
       - name: ARM build and packaging
         id: pack
         run: |
-          node tools/mahta-shortcuts/relay.test.mjs
           sh tools/build_native.sh
       - name: Check package IDs, architecture and assets
         run: |

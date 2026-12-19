@@ -14,12 +14,34 @@ const SIDE_LISTING: Option<&str> = Some("https://raw.githubusercontent.com/finge
 const AUTO_COMPARE_TV_SCRIPTS: bool = false;
 const VERIFY_FAILED: &str = "Couldn’t verify the change on the TV";
 
+const MAHTA_COMMANDS_NOTICE: &str = "In Mahta > Remote, turn on Enable Run command shortcuts.";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum RemoteCommands {
+    Enabled,
+    Disabled,
+    Untrusted,
+    #[default]
+    Unknown,
+}
+
+impl RemoteCommands {
+    pub(crate) fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled => Some(MAHTA_COMMANDS_NOTICE),
+            Self::Untrusted => Some("Mahta cannot run commands with its current remote configuration."),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct TvState {
     pub scripts: String,
     pub home: String,
     pub(crate) home_dock: bool,
     pub(crate) home_key: String,
+    pub(crate) remote_commands: RemoteCommands,
     pub(crate) stock_home: bool,
     pub native: String,
     pub power_on: String,
@@ -40,7 +62,7 @@ pub struct TvState {
     pub overlay_off: Vec<String>,
 }
 
-pub const OVERLAY_FEATURES: [&str; 4] = ["guide", "quick", "saver", "dock"];
+pub const OVERLAY_FEATURES: [&str; 5] = ["guide", "quick", "inputs", "saver", "dock"];
 
 pub fn parse_tv_state(text: &str) -> TvState {
     let field = |name: &str| text.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| key.trim() == name).map_or(String::new(), |(_, value)| value.trim().to_string());
@@ -58,6 +80,12 @@ pub fn parse_tv_state(text: &str) -> TvState {
         home: field("home"),
         home_dock: field("home_dock") == "on",
         home_key: field("home_key"),
+        remote_commands: match field("mahta_commands").as_str() {
+            "on" => RemoteCommands::Enabled,
+            "off" => RemoteCommands::Disabled,
+            "untrusted" => RemoteCommands::Untrusted,
+            _ => RemoteCommands::Unknown,
+        },
         stock_home,
         native: field("native"),
         power_on: field("poweron"),
@@ -431,10 +459,14 @@ fn complete(live: &mut Live, epoch: u64, result: Option<Readback>) -> Option<boo
             live.tv = state;
             live.tv_failed = live.tv.is_none();
         }
-        Some(Readback::Side(versions)) => {
+        Some(Readback::Side { versions, fresh_tv }) => {
             live.side_failed = versions.is_none();
             if let Some(versions) = versions {
                 live.side.get_or_insert_with(SideApps::default).installed = versions;
+            }
+            if let Some(state) = fresh_tv {
+                live.tv = Some(state);
+                live.tv_failed = false;
             }
         }
         None => {}
@@ -458,14 +490,17 @@ fn finish(shared: &Shared, epoch: u64, result: Option<Readback>, text: String, e
     }
 }
 
-enum Readback { Tv(Option<TvState>), Side(Option<Vec<(String, String)>>) }
+enum Readback {
+    Tv(Option<TvState>),
+    Side { versions: Option<Vec<(String, String)>>, fresh_tv: Option<TvState> },
+}
 
 pub(crate) enum Verify {
     None,
     Scripts,
     Tv(&'static str),
     // None as the version means the app must not be installed.
-    Side(Vec<(&'static str, Option<String>)>),
+    Side { expected: Vec<(&'static str, Option<String>)>, first_install: bool },
 }
 
 fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -499,6 +534,8 @@ fn tv_matches(action: &str, raw: &str, state: &TvState) -> bool {
         "overlayGuideOff" => see("overlay_guide", "off"),
         "overlayQuickOn" => see("overlay_quick", "on"),
         "overlayQuickOff" => see("overlay_quick", "off"),
+        "overlayInputsOn" => see("overlay_inputs", "on"),
+        "overlayInputsOff" => see("overlay_inputs", "off"),
         "overlaySaverOn" => see("overlay_saver", "on"),
         "overlaySaverOff" => see("overlay_saver", "off"),
         "overlayDockOn" => see("overlay_dock", "on"),
@@ -519,6 +556,7 @@ fn job_notice_text(line: &str) -> String {
         "liveplus" => "Live Plus",
         "overlay guide" => "Guide",
         "overlay quick" => "Quick Settings",
+        "overlay inputs" => "Input shortcut",
         "overlay saver" => "Screensaver",
         "overlay dock" => "Dock",
         _ => "",
@@ -593,6 +631,11 @@ fn scripts_result(acknowledged: bool, state: Option<&TvState>) -> (String, bool)
     (text.into(), error)
 }
 
+fn post_install_notice(text: String, state: Option<&TvState>) -> String {
+    let Some(notice) = state.and_then(|tv| tv.remote_commands.notice()) else { return text };
+    format!("{text}. {notice}")
+}
+
 fn verify_job(shared: Shared, epoch: u64, dir: String, verify: Verify, command: (String, bool), retry: bool) {
     match verify {
         Verify::None => finish_job(&shared, epoch, command.0, command.1),
@@ -632,7 +675,7 @@ fn verify_job(shared: Shared, epoch: u64, dir: String, verify: Verify, command: 
                 finish(&shared, epoch, Some(Readback::Tv(state)), text, error);
             });
         }
-        Verify::Side(expected) => {
+        Verify::Side { expected, first_install } => {
             root::side_app_versions(move |out| {
                 let installed = out.ok();
                 let matches = installed.as_ref().is_some_and(|apps| expected.iter().all(|(id, want)| {
@@ -640,10 +683,18 @@ fn verify_job(shared: Shared, epoch: u64, dir: String, verify: Verify, command: 
                     have == want.as_ref()
                 }));
                 if retry && !matches && !command.1 {
-                    return delay_verification(shared, epoch, dir, Verify::Side(expected), command);
+                    return delay_verification(shared, epoch, dir, Verify::Side { expected, first_install }, command);
                 }
                 let (text, error) = verified_result(command, matches);
-                finish(&shared, epoch, Some(Readback::Side(installed)), text, error);
+                if first_install && matches && !error {
+                    root::tv_status(&dir, AUTO_COMPARE_TV_SCRIPTS, move |out| {
+                        let fresh_tv = out.ok().and_then(|raw| read_tv_state(&raw));
+                        let text = post_install_notice(text, fresh_tv.as_ref());
+                        finish(&shared, epoch, Some(Readback::Side { versions: installed, fresh_tv }), text, false);
+                    });
+                } else {
+                    finish(&shared, epoch, Some(Readback::Side { versions: installed, fresh_tv: None }), text, error);
+                }
             });
         }
     }
@@ -689,6 +740,8 @@ pub(crate) fn progress_text(action: &str) -> Option<String> {
         "overlayGuideOff" => "Turning Guide off…",
         "overlayQuickOn" => "Turning Quick Settings on…",
         "overlayQuickOff" => "Turning Quick Settings off…",
+        "overlayInputsOn" => "Turning Input shortcut on…",
+        "overlayInputsOff" => "Turning Input shortcut off…",
         "overlaySaverOn" => "Turning Screensaver on…",
         "overlaySaverOff" => "Turning Screensaver off…",
         "overlayDockOn" => "Turning Dock on…",
@@ -862,6 +915,28 @@ tv_input=on")))), Some(true));
         let behind = |have: &str| SideApps { installed: vec![("com.fingers986.lumen.native.overlay".into(), have.into())], latest: Some(releases_in(&listing)), offline: false }.behind();
         assert_eq!(behind("1.9.3"), ["com.fingers986.lumen.native.overlay"]);
         assert!(behind("1.10.0").is_empty());
+    }
+
+    #[test]
+    fn mahta_command_permission_is_not_inferred_from_tv_scripts() {
+        for (field, state) in [
+            ("on", RemoteCommands::Enabled), ("off", RemoteCommands::Disabled),
+            ("untrusted", RemoteCommands::Untrusted), ("unknown", RemoteCommands::Unknown),
+        ] {
+            assert_eq!(parse_tv_state(&format!("scripts=ok\nmahta_commands={field}")).remote_commands, state);
+        }
+        assert_eq!(parse_tv_state("scripts=ok").remote_commands, RemoteCommands::Unknown);
+    }
+
+    #[test]
+    fn verified_overlay_install_notice_recognizes_actual_command_permission() {
+        let installed = "Lumen Overlay 3.2.0 installed";
+        let off = parse_tv_state("scripts=ok\nmahta_commands=off");
+        assert_eq!(post_install_notice(installed.into(), Some(&off)),
+            format!("{installed}. {MAHTA_COMMANDS_NOTICE}"));
+        let enabled = parse_tv_state("scripts=ok\nmahta_commands=on");
+        assert_eq!(post_install_notice(installed.into(), Some(&enabled)), installed);
+        assert_eq!(post_install_notice(installed.into(), None), installed);
     }
 
     #[test]

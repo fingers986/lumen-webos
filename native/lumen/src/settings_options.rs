@@ -24,13 +24,14 @@ const SCRIPTS_INSTALLED: &str = "Installed";
 const NEEDS_SCRIPTS: &str = "Install the TV scripts first, in Settings > System > TV scripts. ";
 const IMMICH_SOURCES: [(&str, &str); 5] = [("immich:recent", "Recent"), ("immich:recent-people", "Recent, with people"), ("immich:memories", "On this day"), ("immich:favorites", "Favourites"), ("immich:all", "All photos")];
 const SIDE_DESCRIPTIONS: [&str; 1] = [
-    "One app for the Guide over Live TV, Quick Settings on the gear, your screensaver photos over the app you are in, and the Dock on Home. Switch each feature on or off below. Select this row to install or uninstall the app.",
+    "One app for the Guide over Live TV, Quick Settings on the gear, Inputs on the Input button, your screensaver photos over the app you are in, and the Dock on Home. Switch each feature on or off below. Select this row to install or uninstall the app.",
 ];
-const OVERLAY_ROWS: [(&str, &str, &str); 4] = [
-    ("overlay-guide", "Guide over Live TV", "LIST opens Now and Next over Live TV, GUIDE the full guide. Off leaves LIST to the TV, and GUIDE opens Lumen's Guide."),
-    ("overlay-quick", "Quick Settings on the gear", "Sound, picture and backlight over any app, on the gear button. In Lumen the gear opens Control Center. Off gives the gear back to LG."),
+const OVERLAY_ROWS: [(&str, &str, &str); 5] = [
     ("overlay-saver", "Screensaver over apps", "Your screensaver photos over the app you are watching, so after a key the app is where you left it. Off opens Lumen's own screensaver instead."),
     ("overlay-dock", "Dock over apps", "Home over an app brings up Lumen's dock over it: OK opens an app, Down or a second Home opens Lumen. Off makes Home open Lumen at once."),
+    ("overlay-guide", "Guide over Live TV", "LIST opens Now and Next over Live TV, GUIDE the full guide. Off leaves LIST to the TV, and GUIDE opens Lumen's Guide."),
+    ("overlay-quick", "Control Center on the gear button", "Sound, picture and backlight over any app, on the gear button. In Lumen a short press opens Control Center. Hold the gear to open LG All Settings. Off releases the gear button."),
+    ("overlay-inputs", "Lumen Inputs on the input button", "Open Lumen's Inputs list with the remote's Input button. With Overlay installed, this also works over other apps. If there is only one source, switch to it immediately. Off releases the button. Existing custom bindings are kept."),
 ];
 pub const SIDE_OPTIONS: [&str; 1] = ["side-overlay"];
 
@@ -439,18 +440,20 @@ fn side_rows(r: &mut Rows, facts: &Facts) {
         };
         r.action(option, Group::SideApps, side_title(id), SIDE_DESCRIPTIONS[at].into(), value);
     }
-    if side.is_some_and(|s| s.installed(crate::root::SIDE_APPS[0]).is_some()) {
-        for (option, title, description) in OVERLAY_ROWS {
-            let feature = &option["overlay-".len()..];
-            let value = match facts.tv {
-                _ if facts.busy == option => WORKING.to_string(),
-                None => "Checking".into(),
-                Some(tv) if !tv.scripts_ready() => "Needs TV scripts".into(),
-                Some(tv) => on_off(!tv.overlay_off.iter().any(|f| f == feature)),
-            };
-            r.action(option, Group::SideApps, title, description.into(), value);
+    let overlay_installed = side.is_some_and(|s| s.installed(crate::root::SIDE_APPS[0]).is_some());
+    for (option, title, description) in OVERLAY_ROWS {
+        if !overlay_installed && option != "overlay-inputs" { continue; }
+        let feature = &option["overlay-".len()..];
+        let value = match facts.tv {
+            _ if facts.busy == option => WORKING.to_string(),
+            None => "Checking".into(),
+            Some(tv) if !tv.scripts_ready() => "Needs TV scripts".into(),
+            Some(tv) => on_off(!tv.overlay_off.iter().any(|f| f == feature)),
+        };
+        r.action(option, Group::SideApps, title, description.into(), value);
+        if option == "overlay-dock" {
+            r.counted("dock-hide", Group::SideApps, "Dock hides after", "How long the Dock stays over an app with no key pressed. Back always hides it at once.", words(&["Never", "10 seconds", "30 seconds", "1 minute"]), &[0.0, 10.0, 30.0, 60.0], "dockHideSeconds", 30.0);
         }
-        r.counted("dock-hide", Group::SideApps, "Dock hides after", "How long the Dock stays over an app with no key pressed. Back always hides it at once.", words(&["Never", "10 seconds", "30 seconds", "1 minute"]), &[0.0, 10.0, 30.0, 60.0], "dockHideSeconds", 30.0);
     }
     if let Some(side) = side.filter(|s| crate::root::SIDE_APPS.iter().any(|id| s.installed(id).is_some())) {
         let n = side.behind().len();
@@ -717,6 +720,42 @@ mod tests {
         assert_eq!(scripts.value, "Installed");
         assert!(scripts.disabled());
         assert_eq!(find(&all, TV_INPUT).value, "Off");
+    }
+
+    #[test]
+    fn the_mahta_notice_does_not_add_a_side_apps_row() {
+        let immich = Immich::default();
+        let list_for = |remote_commands| {
+            let tv = TvState { scripts: "ok".into(), remote_commands, ..Default::default() };
+            options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) })
+                .into_iter().filter(|option| option.group == Group::SideApps)
+                .map(|option| option.id).collect::<Vec<_>>()
+        };
+        assert_eq!(list_for(crate::settings_tv::RemoteCommands::Disabled),
+                   list_for(crate::settings_tv::RemoteCommands::Enabled));
+    }
+
+    #[test]
+    fn side_apps_groups_screensaver_and_dock_before_the_other_controls() {
+        let immich = Immich::default();
+        let side = SideApps { installed: vec![(crate::root::SIDE_APPS[0].into(), "3.2.0".into())], ..SideApps::default() };
+        let all = options(&json!({}), &Facts { side: Some(&side), ..facts(&immich, &[]) });
+        let ids: Vec<_> = all.iter().filter(|o| o.group == Group::SideApps).map(|o| o.id).collect();
+        assert_eq!(ids, ["side-overlay", "overlay-saver", "overlay-dock", "dock-hide",
+            "overlay-guide", "overlay-quick", "overlay-inputs", "side-update"]);
+    }
+
+    #[test]
+    fn the_remote_input_toggle_is_separate_from_tv_input_and_visible_without_overlay() {
+        let immich = Immich::default();
+        for (overlay_off, expected) in [(vec!["quick".to_string()], "On"), (vec!["inputs".to_string()], "Off")] {
+            let tv = TvState { scripts: "ok".into(), overlay_off, tv_input: Some(true), ..Default::default() };
+            let all = options(&json!({}), &Facts { tv: Some(&tv), ..facts(&immich, &[]) });
+            let toggle = find(&all, "overlay-inputs");
+            assert_eq!(toggle.group, Group::SideApps);
+            assert_eq!(toggle.value, expected);
+            assert_eq!(find(&all, TV_INPUT).value, "On");
+        }
     }
 
     #[test]

@@ -20,14 +20,20 @@ const SHADE_RGB: [f32; 3] = [8.0 / 255.0, 10.0 / 255.0, 18.0 / 255.0];
 pub enum Side {
     Guide,
     Quick,
+    Inputs,
     Dock,
 }
 
 impl Side {
+    pub(crate) fn uses_panel(self) -> bool {
+        matches!(self, Self::Quick | Self::Inputs)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Side::Guide => "overlay guide",
             Side::Quick => "overlay quick",
+            Side::Inputs => "overlay inputs",
             Side::Dock => "overlay dock",
         }
     }
@@ -38,6 +44,7 @@ impl Side {
 pub enum Mode {
     Guide,
     Quick,
+    Inputs,
     Saver,
     Dock,
 }
@@ -53,6 +60,7 @@ pub fn mode_of(args: &[String]) -> Option<Mode> {
     let asked = match launch["parameters"]["mode"].as_str() {
         Some("guide") => Some(Mode::Guide),
         Some("quick") => Some(Mode::Quick),
+        Some("inputs") => Some(Mode::Inputs),
         Some("saver") => Some(Mode::Saver),
         Some("dock") => Some(Mode::Dock),
         _ => None,
@@ -79,6 +87,7 @@ pub fn side_of(args: &[String]) -> Option<Side> {
     match mode_of(args)? {
         Mode::Guide => Some(Side::Guide),
         Mode::Quick => Some(Side::Quick),
+        Mode::Inputs => Some(Side::Inputs),
         Mode::Dock => Some(Side::Dock),
         Mode::Saver => None,
     }
@@ -88,6 +97,7 @@ pub fn switches_to(now: Side, parameters: &Value) -> Option<Side> {
     let asked = match parameters["mode"].as_str()? {
         "guide" => Side::Guide,
         "quick" => Side::Quick,
+        "inputs" => Side::Inputs,
         "dock" => Side::Dock,
         _ => return None,
     };
@@ -150,15 +160,19 @@ impl App {
     fn open_side(&mut self, side: Side, parameters: &Value) {
         self.side = Some(side);
         self.over_live_tv = side == Side::Guide;
-        self.draw.see_through = side == Side::Quick;
+        self.draw.see_through = side.uses_panel();
         match side {
             Side::Guide => {
                 self.live.load_kept();
                 self.open_guide(parameters["view"].as_str() == Some("full"));
             }
-            Side::Quick => {
+            Side::Quick | Side::Inputs => {
                 let glass = QUICK_GLASS_RGB.iter().chain(&[255]).copied().cycle().take(4 * 4 * 4).collect::<Vec<u8>>();
                 self.draw.glass_backdrop = self.draw.gfx.upload_rgba(&glass, 4, 4);
+                if side == Side::Inputs {
+                    self.input_shortcut();
+                    return;
+                }
                 let mut panel = ControlCenter::quick(&self.draw.look, ticks());
                 panel.set_reduce_button_motion(self.settings.reduce_motion);
                 self.panel = Some(panel);
@@ -174,6 +188,7 @@ impl App {
             self.live.guide_opened(false, &self.settings, crate::clock::unix_now());
         }
         self.panel = None;
+        self.input_shortcut_request = None;
         self.quit_at = None;
         self.open_side(to, parameters);
     }
@@ -184,6 +199,7 @@ impl App {
             self.live.guide_opened(false, &self.settings, crate::clock::unix_now());
         }
         self.panel = None;
+        self.input_shortcut_request = None;
         self.quit_at = None;
         self.side = None;
         self.over_live_tv = false;
@@ -193,6 +209,7 @@ impl App {
     }
 
     pub(crate) fn close_side(&mut self) {
+        self.input_shortcut_request = None;
         if self.quit_at.is_some() {
             return;
         }
@@ -208,12 +225,21 @@ impl App {
         self.redraw = true;
     }
 
+    pub(crate) fn input_over_saver(&mut self, parameters: &Value) {
+        self.alone = false;
+        self.close_saver();
+        self.switch_side(Side::Inputs, parameters);
+    }
+
     pub(crate) fn side_relaunched(&mut self, parameters: &Value) {
         if asked_to_stay_hidden(parameters) {
             return note!("relaunch {}: hidden start while up, left as it is", parameters);
         }
         if parameters["mode"].as_str() == Some("saver") {
             return self.become_saver(parameters);
+        }
+        if self.side == Some(Side::Inputs) && parameters["mode"].as_str() == Some("inputs") {
+            return self.input_shortcut();
         }
         if let Some(to) = self.side.and_then(|now| switches_to(now, parameters)) {
             return self.switch_side(to, parameters);
@@ -232,7 +258,7 @@ impl App {
         if let Some(at) = self.quit_at {
             let left = at.wrapping_sub(now) as i32;
             if left <= 0 {
-                if !self.hidden && self.side == Some(Side::Quick)
+                if !self.hidden && self.side.is_some_and(Side::uses_panel)
                     && self.panel.as_ref().is_some_and(ControlCenter::quick_backdrop_waiting_for_clear_frame)
                 {
                     self.redraw = true;
@@ -257,7 +283,7 @@ impl App {
         Some(idle_close_ms - idle)
     }
 
-    pub(crate) fn draw_quick(&mut self, now: u32) {
+    pub(crate) fn draw_side_panel(&mut self, now: u32) {
         self.draw.pictures.next_frame();
         self.draw.gfx.into_screen();
         unsafe {
@@ -280,6 +306,17 @@ mod tests {
 
     fn args(program: &str, launch: &str) -> Vec<String> {
         vec![program.to_string(), launch.to_string()]
+    }
+
+    #[test]
+    fn inputs_is_an_independent_overlay_mode() {
+        let args = args("lumen-overlay", r#"{"parameters":{"mode":"inputs"}}"#);
+        assert_eq!(mode_of(&args), Some(Mode::Inputs));
+        assert_eq!(side_of(&args), Some(Side::Inputs));
+        assert!(Side::Inputs.uses_panel());
+        assert_eq!(switches_to(Side::Quick, &serde_json::json!({"mode":"inputs"})), Some(Side::Inputs));
+        assert_eq!(switches_to(Side::Inputs, &serde_json::json!({"mode":"quick"})), Some(Side::Quick));
+        assert_eq!(switches_to(Side::Inputs, &serde_json::json!({"mode":"inputs"})), None);
     }
 
     #[test]
