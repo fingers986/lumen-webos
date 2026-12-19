@@ -242,7 +242,7 @@ impl SettingsRefresh {
         let source = before.wallpaper_type != after.wallpaper_type;
         let city = before.weather_city != after.weather_city;
         Self {
-            apps: before.app_ids != after.app_ids || before.folders != after.folders || before.first_row != after.first_row,
+            apps: before.app_ids != after.app_ids || before.app_ids_explicit_empty != after.app_ids_explicit_empty || before.folders != after.folders || before.first_row != after.first_row,
             live: before.live_tv_row != after.live_tv_row || before.live_channels != after.live_channels,
             clock: before.clock_format != after.clock_format || before.show_am_pm != after.show_am_pm,
             wallpaper: source || before.wallpaper_dim != after.wallpaper_dim
@@ -339,11 +339,7 @@ fn append_installed_apps(before: &[apps::App], after: &[apps::App], settings: &S
         return None;
     }
     let previous: HashSet<&str> = before.iter().map(|app| app.id.as_str()).collect();
-    let mut order = if settings.app_ids.is_empty() {
-        before.iter().take(APPS_WITHOUT_SETTINGS).map(|app| app.id.clone()).collect()
-    } else {
-        settings.app_ids.clone()
-    };
+    let mut order = effective_home_order(settings, before);
     let mut placed: HashSet<String> = order.iter().cloned()
         .chain(settings.folders.iter().flat_map(|folder| folder.app_ids.iter().cloned())).collect();
     let len = order.len();
@@ -472,6 +468,64 @@ fn glyph_of(icon: &apps::Icon) -> Option<&'static str> {
     }
 }
 
+fn effective_home_order(settings: &Settings, listed: &[apps::App]) -> Vec<String> {
+    if settings.uses_default_home_order() {
+        listed.iter().take(APPS_WITHOUT_SETTINGS).map(|app| app.id.clone()).collect()
+    } else {
+        settings.app_ids.clone()
+    }
+}
+
+fn set_home_order(config: &mut serde_json::Map<String, Value>, order: Vec<String>) {
+    // Older settings use a missing or empty appIds list for automatic selection.
+    // Mark only deliberately empty lists so existing layouts keep their meaning.
+    store_home_order(config, json!(order));
+}
+
+fn store_home_order(config: &mut serde_json::Map<String, Value>, ids: Value) {
+    if ids.as_array().is_some_and(Vec::is_empty) {
+        config.insert("appIdsExplicitEmpty".into(), json!(true));
+    } else {
+        config.remove("appIdsExplicitEmpty");
+    }
+    config.insert("appIds".into(), ids);
+}
+
+fn prune_folder_membership(config: &mut serde_json::Map<String, Value>, id: &str, order: Vec<String>) {
+    config.insert("appIds".into(), json!(order));
+    strip_from_folders(config, id);
+    // Count the remaining slots after removing any final folder token.
+    let ids = config.remove("appIds").expect("home order was just stored");
+    store_home_order(config, ids);
+}
+
+fn remove_from_home(config: &mut serde_json::Map<String, Value>, id: &str, mut order: Vec<String>) {
+    order.retain(|slot| slot.as_str() != id);
+    prune_folder_membership(config, id, order);
+}
+
+fn take_out_of_folder(config: &mut serde_json::Map<String, Value>, id: &str, mut order: Vec<String>) -> bool {
+    let Some(folders) = config.get("folders").and_then(Value::as_array) else { return false; };
+    let Some(parent) = folders.iter().find(|folder| folder["appIds"].as_array()
+        .is_some_and(|ids| ids.iter().any(|item| item.as_str() == Some(id))))
+        .and_then(|folder| folder["name"].as_str()) else { return false; };
+    if !order.iter().any(|item| item.as_str() == id) {
+        // Home appends folders that have never had a stored root slot.
+        // Preserve that visible ordering before placing the extracted tile.
+        for folder in folders.iter().filter_map(|f| f["name"].as_str()) {
+            let slot = format!("folder:{folder}");
+            if !order.contains(&slot) { order.push(slot); }
+        }
+        let slot = format!("folder:{parent}");
+        let after = order.iter().position(|item| item == &slot).map_or(order.len(), |i| i + 1);
+        order.insert(after, id.to_owned());
+    }
+    // If this was the last member, removing the folder token leaves the
+    // app in its old place, or exactly where the folder was if it had no slot.
+    prune_folder_membership(config, id, order);
+    true
+}
+
 fn strip_from_folders(config: &mut serde_json::Map<String, Value>, id: &str) {
     let Some(folders) = config.get_mut("folders").and_then(Value::as_array_mut) else { return };
     for folder in folders.iter_mut() {
@@ -529,6 +583,22 @@ fn move_app_to_folder(config: &mut serde_json::Map<String, Value>, id: &str, nam
         .and_then(|f| f["appIds"].as_array_mut())
     {
         ids.push(json!(id));
+    }
+    true
+}
+
+fn move_into_folder(
+    config: &mut serde_json::Map<String, Value>,
+    id: &str,
+    name: &str,
+    create: bool,
+    automatic: Option<Vec<String>>,
+) -> bool {
+    if !move_app_to_folder(config, id, name, create) {
+        return false;
+    }
+    if let Some(order) = automatic {
+        set_home_order(config, order);
     }
     true
 }
@@ -642,7 +712,11 @@ impl App {
         }
         let listed = apps::listed(&self.launch_points, &self.known);
         let ids = self.home_order_preview.as_ref().map_or(self.settings.app_ids.as_slice(), |draft| &draft.proposed);
-        let chosen = if ids.is_empty() { listed.iter().take(APPS_WITHOUT_SETTINGS).cloned().collect() } else { apps::in_order(&listed, ids) };
+        let chosen = if self.home_order_preview.is_none() && self.settings.uses_default_home_order() {
+            listed.iter().take(APPS_WITHOUT_SETTINGS).cloned().collect()
+        } else {
+            apps::in_order(&listed, ids)
+        };
         let places: HashMap<String, usize> = ids.iter().cloned().enumerate().rev().map(|(i, id)| (id, i)).collect();
         let mut to_copy = Vec::new();
         let in_folder: Vec<String> = self.settings.folders.iter().flat_map(|f| f.app_ids.iter().cloned()).collect();
@@ -814,7 +888,7 @@ impl App {
             return true;
         }
         let city_changed = copied.weather_city != self.settings.weather_city;
-        if copied.app_ids != self.settings.app_ids || copied.folders != self.settings.folders {
+        if copied.app_ids != self.settings.app_ids || copied.app_ids_explicit_empty != self.settings.app_ids_explicit_empty || copied.folders != self.settings.folders {
             self.home_order_preview = None;
             self.home.cancel_reorder();
         }
@@ -845,7 +919,7 @@ impl App {
         let text = serde_json::to_string_pretty(&whole).unwrap_or_default();
         let parsed = Settings::parse(&text)?;
         if self.home_order_preview.is_some()
-            && (parsed.app_ids != self.settings.app_ids || parsed.folders != self.settings.folders)
+            && (parsed.app_ids != self.settings.app_ids || parsed.app_ids_explicit_empty != self.settings.app_ids_explicit_empty || parsed.folders != self.settings.folders)
         {
             self.home_order_preview = None;
             self.home.cancel_reorder();
@@ -868,11 +942,7 @@ impl App {
         let listed = apps::listed(&self.launch_points, &self.known);
         let visible: HashSet<String> = self.home.visible_tile_ids().map(str::to_owned).collect();
         let original = self.home_order_preview.as_ref().map_or_else(|| {
-            let mut order = if self.settings.app_ids.is_empty() {
-                listed.iter().take(APPS_WITHOUT_SETTINGS).map(|app| app.id.clone()).collect()
-            } else {
-                self.settings.app_ids.clone()
-            };
+            let mut order = effective_home_order(&self.settings, &listed);
             // A folder first created under the old logic was only appended
             // visually; add those missing tokens before taking the reorder preview.
             for shown in self.home.visible_tile_ids().filter(|id| id.starts_with("folder:")) {
@@ -891,13 +961,20 @@ impl App {
     fn finish_home_preview(&mut self, commit: bool) {
         let Some(draft) = self.home_order_preview.take() else { return };
         if let Some(order) = draft.confirmed(commit) {
-            self.edit_settings(|c| {
-                c.insert("appIds".into(), json!(order));
-            });
+            self.edit_settings(|c| set_home_order(c, order));
         } else {
             // No mutation of settings, on disk or through the Homebrew API.
             self.show_apps_ordering(true);
         }
+    }
+
+    fn current_home_order(&self) -> Vec<String> {
+        effective_home_order(&self.settings, &apps::listed(&self.launch_points, &self.known))
+    }
+
+    fn move_home_app_to_folder(&mut self, id: &str, name: &str, create: bool) {
+        let automatic = self.settings.uses_default_home_order().then(|| self.current_home_order());
+        self.edit_settings(|c| { move_into_folder(c, id, name, create, automatic); });
     }
 
     fn act(&mut self, action: Action) {
@@ -925,13 +1002,15 @@ impl App {
             }
             Action::Move(id, by) => self.move_home_preview(id, by),
             Action::FinishMove(commit) => self.finish_home_preview(commit),
-            Action::Remove(id) => self.edit_settings(|c| {
-                let ids: Vec<Value> = c.get("appIds").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter(|x| x.as_str() != Some(&id)).collect();
-                c.insert("appIds".into(), Value::Array(ids));
-                strip_from_folders(c, &id);
-            }),
-            Action::FolderAdd(id, name) => self.edit_settings(|c| { move_app_to_folder(c, &id, &name, false); }),
-            Action::FolderOut(id) => self.edit_settings(|c| strip_from_folders(c, &id)),
+            Action::Remove(id) => {
+                let order = self.current_home_order();
+                self.edit_settings(|c| remove_from_home(c, &id, order));
+            }
+            Action::FolderAdd(id, name) => self.move_home_app_to_folder(&id, &name, false),
+            Action::FolderOut(id) => {
+                let order = self.current_home_order();
+                self.edit_settings(|c| { take_out_of_folder(c, &id, order); });
+            }
             Action::FolderOrder(name, order) => self.edit_settings(|c| { set_folder_order(c, &name, &order); }),
             Action::RenameFolder(name) => self.open_folder_name_editor(name, false),
             Action::NewFolder(id) => self.open_folder_name_editor(id, true),
@@ -942,11 +1021,8 @@ impl App {
                         match gone {
                             Ok(true) => {
                                 app.home.toast("Uninstalled", false, ticks());
-                                app.edit_settings(|c| {
-                                    let ids: Vec<Value> = c.get("appIds").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter(|x| x.as_str() != Some(&id)).collect();
-                                    c.insert("appIds".into(), Value::Array(ids));
-                                    strip_from_folders(c, &id);
-                                });
+                                let order = app.current_home_order();
+                                app.edit_settings(|c| remove_from_home(c, &id, order));
                                 app.refresh_launch_points();
                             }
                             _ => app.home.toast("The TV kept the app", true, ticks()),
@@ -1149,7 +1225,7 @@ impl App {
             settings_screen::Outcome::Stay => {}
             settings_screen::Outcome::Close => self.close_settings(),
             settings_screen::Outcome::CreatedFolder(id, name) => {
-                self.edit_settings(|c| { move_app_to_folder(c, &id, &name, true); });
+                self.move_home_app_to_folder(&id, &name, true);
                 self.close_settings();
             }
             settings_screen::Outcome::RenamedFolder(old, new) => {
@@ -1277,7 +1353,11 @@ impl App {
     fn settings_changed(&mut self, changes: Vec<(String, Value)>) {
         let Some(before) = self.save_settings_edit(|c| {
             for (name, value) in changes {
-                c.insert(name, value);
+                if name == "appIds" {
+                    store_home_order(c, value);
+                } else {
+                    c.insert(name, value);
+                }
             }
         }) else { return; };
         let refresh = SettingsRefresh::between(&before, &self.settings);
@@ -1576,9 +1656,7 @@ impl App {
         let order = (!self.on_its_own()).then(|| append_installed_apps(&previous, &listed, &self.settings)).flatten();
         self.launch_points = points;
         if let Some(order) = order {
-            self.edit_settings(|config| {
-                config.insert("appIds".into(), json!(order));
-            });
+            self.edit_settings(|config| set_home_order(config, order));
         } else {
             self.show_apps();
         }
@@ -3369,6 +3447,88 @@ mod tests {
         strip_from_folders(saved.as_object_mut().unwrap(), "x");
         assert_eq!(saved["folders"], json!([]));
         assert_eq!(saved["appIds"], json!(["a","b","c"]));
+    }
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|&value| value.to_owned()).collect()
+    }
+
+    fn installed(values: &[&str]) -> Vec<apps::App> {
+        let launch_points: Vec<_> = values.iter().map(|&id| json!({"id": id, "title": id})).collect();
+        apps::listed(&json!({"launchPoints": launch_points}), &[])
+    }
+
+    #[test]
+    fn remove_from_home_preserves_the_other_automatic_app_slots() {
+        let mut config = json!({"appIds": [], "folders":[{"name":"Tools","appIds":["b"]}]});
+        let defaults = Settings::parse(&config.to_string()).unwrap();
+        let roster = installed(&["a", "b", "c"]);
+        let before = effective_home_order(&defaults, &roster);
+        assert!(before.iter().any(|id| id.as_str() == "b"));
+        remove_from_home(config.as_object_mut().unwrap(), "b", before.clone());
+        let after = Settings::parse(&config.to_string()).unwrap();
+        assert_eq!(after.app_ids, before.into_iter().filter(|id| id.as_str() != "b").collect::<Vec<_>>());
+        assert!(!after.uses_default_home_order());
+        assert!(after.folders.is_empty());
+        assert!(roster.iter().any(|app| app.id == "b"), "hiding is not uninstalling");
+    }
+
+    #[test]
+    fn removing_the_last_root_slot_or_folder_does_not_reenable_automatic_apps() {
+        for (doc, order) in [
+            (json!({"appIds":["a"]}), ids(&["a"])),
+            (json!({"appIds":["a","folder:Tools"],"folders":[{"name":"Tools","appIds":["a"]}]}), ids(&["a", "folder:Tools"])),
+        ] {
+            let mut config = doc;
+            remove_from_home(config.as_object_mut().unwrap(), "a", order);
+            assert_eq!(config["appIds"], json!([]));
+            assert_eq!(config["appIdsExplicitEmpty"], json!(true));
+            let parsed = Settings::parse(&config.to_string()).unwrap();
+            assert!(effective_home_order(&parsed, &installed(&["a", "b"])).is_empty());
+        }
+        assert!(Settings::parse(r#"{"appIds":[]}"#).unwrap().uses_default_home_order());
+    }
+
+    #[test]
+    fn entering_a_folder_from_automatic_home_keeps_the_original_root_slot() {
+        let mut config = json!({});
+        let order = ids(&["a","b","c"]);
+        assert!(!move_into_folder(config.as_object_mut().unwrap(), "b", "", true, Some(order.clone())));
+        assert_eq!(config, json!({}));
+        assert!(move_into_folder(config.as_object_mut().unwrap(), "b", "Tools", true, Some(order.clone())));
+        assert_eq!(config["appIds"], json!(["a","b","c"]));
+        assert_eq!(config["folders"][0]["appIds"], json!(["b"]));
+        assert!(take_out_of_folder(config.as_object_mut().unwrap(), "b", order));
+        assert_eq!(config["appIds"], json!(["a","b","c"]));
+        assert_eq!(config["folders"], json!([]));
+    }
+
+    #[test]
+    fn taking_out_an_app_keeps_existing_home_slots() {
+        let mut config = json!({"folders":[{"name":"Tools","appIds":["a","b"]}]});
+        assert!(take_out_of_folder(config.as_object_mut().unwrap(), "a", ids(&["c","a","folder:Tools","d"])));
+        assert_eq!(config["appIds"], json!(["c","a","folder:Tools","d"]));
+        assert_eq!(config["folders"][0]["appIds"], json!(["b"]));
+        let untouched = config.clone();
+        assert!(!take_out_of_folder(config.as_object_mut().unwrap(), "a", ids(&["a"])));
+        assert_eq!(config, untouched);
+    }
+
+    #[test]
+    fn taking_out_without_a_slot_inserts_next_to_or_replaces_its_folder() {
+        let mut config = json!({"folders":[{"name":"Tools","appIds":["a","b"]}]});
+        assert!(take_out_of_folder(config.as_object_mut().unwrap(), "a", ids(&["c","folder:Tools","d"])));
+        assert_eq!(config["appIds"], json!(["c","folder:Tools","a","d"]));
+        assert!(take_out_of_folder(config.as_object_mut().unwrap(), "b", ids(&["c","folder:Tools","a","d"])));
+        assert_eq!(config["appIds"], json!(["c","b","a","d"]));
+        assert_eq!(config["folders"], json!([]));
+    }
+
+    #[test]
+    fn taking_out_from_an_unanchored_folder_respects_the_existing_folder_order() {
+        let mut config = json!({"folders":[{"name":"Tools","appIds":["a","b"]},{"name":"Media","appIds":["e"]}]});
+        assert!(take_out_of_folder(config.as_object_mut().unwrap(), "a", ids(&["c","d"])));
+        assert_eq!(config["appIds"], json!(["c","d","folder:Tools","a","folder:Media"]));
     }
 
     #[test]

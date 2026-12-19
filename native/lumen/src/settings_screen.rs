@@ -1,6 +1,6 @@
 use crate::anim::{Anim, ButtonPress, InkFades, INK_FADE_MS, Spring, TileTap, TileWobble, EASE_OUT, EASE_SCROLL};
 use crate::apps::{background_of, kept_icon_name, tile_backdrop, App, Icon};
-use crate::draw::{DEFAULT_SCROLL_FADE, decoded, Decoded, Draw, Plate, Style};
+use crate::draw::{DEFAULT_SCROLL_FADE, FOCUS_FACE_GRAY, decoded, Decoded, Draw, Plate, Style};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::home::{Key, KeySource};
@@ -45,7 +45,6 @@ const DESCRIPTION_W: f32 = 540.0;
 const DESCRIPTION_LINE: f32 = 26.0 * 1.45;
 const DESCRIPTION_TOP: f32 = CARD_TOP + CARD + 40.0;
 const DESCRIPTION_BOTTOM: f32 = VIEW_TOP + VIEW_H;
-const SETTINGS_FOCUS_GRAY: f32 = 240.0 / 255.0;
 const SETTINGS_REST_FILL: f32 = 0.09 * 0.50;
 const SETTINGS_DONE_FILL: f32 = 0.12;
 const FOCUS_SHADOW: [f32; 3] = [8.0, 36.0, 0.18];
@@ -2387,7 +2386,7 @@ impl SettingsScreen {
 
     fn flat_plate(d: &Draw, rect: [f32; 4], base: [f32; 2], rest: f32, lift: f32, alpha: f32) {
         let lift = lift.clamp(0.0, 1.0);
-        let tone = 1.0 + (SETTINGS_FOCUS_GRAY - 1.0) * lift;
+        let tone = 1.0 + (FOCUS_FACE_GRAY - 1.0) * lift;
         let fill = [tone, tone, tone, rest + (1.0 - rest) * lift];
         Self::control_plate(d, rect, base, base[1] / 2.0, fill, 0.0, settings_focus_shadow(lift), alpha);
     }
@@ -2794,7 +2793,7 @@ impl SettingsScreen {
         let (px, py) = self.button_axes(SettingButton::Keyboard(id, r, c), shape, d.look.row_press_depth, now);
         let (sx, sy) = (fx * px, fy * py);
         let scale = PressShape::focus_ink_scale(fx, fy);
-        let (fill, rim, shadow) = if focused { ([1.0; 4], 0.0, KEY_SHADOW) }
+        let (fill, rim, shadow) = if focused { ([FOCUS_FACE_GRAY, FOCUS_FACE_GRAY, FOCUS_FACE_GRAY, 1.0], 0.0, KEY_SHADOW) }
             else { ([1.0, 1.0, 1.0, 0.09], 1.0, [0.0; 3]) };
         let (sw, sh) = (kw * sx, KEY_H * sy);
         Self::control_plate(d, [kx + (kw - sw) / 2.0, ky + (KEY_H - sh) / 2.0, sw, sh],
@@ -3117,7 +3116,7 @@ impl SettingsScreen {
             let (sx, sy) = categories.get(self.wp_cat).and_then(|name| category_button(name)).map_or((1.0, 1.0), |button| self.button_axes(button, PressShape::Bar, d.look.row_press_depth, now));
             let (w, h) = (pw * sx, chips_h * sy);
             let lift = lift.clamp(0.0, 1.0);
-            let tone = 1.0 + (SETTINGS_FOCUS_GRAY - 1.0) * lift;
+            let tone = 1.0 + (FOCUS_FACE_GRAY - 1.0) * lift;
             Self::control_plate(d, [px + dx + (pw - w) / 2.0, chips_y + (chips_h - h) / 2.0, w, h],
                 [pw, chips_h], chips_h / 2.0, [tone, tone, tone, 1.0], 0.0, [0.0; 3], alpha * (0.22 + 0.78 * lift));
         }

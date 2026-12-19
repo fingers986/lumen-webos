@@ -3,7 +3,7 @@ use crate::anim::{tile_release_scale, Anim, ButtonPress, InkFade, InkFades, INK_
 use crate::tile_motion::{set_tile_lift, Axis, TileMotion, APP_TILE_FOCUS_SCALE as LIFT_APP};
 use crate::apps::{background_of, tile_backdrop, vertical_icon_gradient, VerticalGradient};
 use crate::folder::{Box2, FolderMotion};
-use crate::draw::{decoded, Decoded, Draw, Glass, GlassScene, Plate, Shape, Style};
+use crate::draw::{decoded, Decoded, Draw, Glass, GlassScene, Plate, Shape, Style, FOCUS_FACE_GRAY};
 use crate::ffi::*;
 use crate::gfx::{Tex, DESIGN_H, DESIGN_W};
 use crate::livetv::{self, Programme};
@@ -4561,7 +4561,7 @@ impl Home {
                 }
             }
             if focus > 0.0 {
-                d.fill(x, y, w, h, h / 2.0, [0.98, 0.98, 0.99, alpha * focus]);
+                d.fill(x, y, w, h, h / 2.0, [FOCUS_FACE_GRAY, FOCUS_FACE_GRAY, FOCUS_FACE_GRAY, alpha * focus]);
             }
             let destructive = *item == MenuItem::Uninstall;
             let style = match (focus >= 0.5, destructive) {
@@ -4707,7 +4707,7 @@ impl Home {
             });
             let [cx, cy] = self.reorder_drag.centre(ink_key(id), [bx + dx + w * 0.5, by + dy + h * 0.5], picked, now);
             let pose = self.reorder_pose(id, now);
-            let (bx, by, w, h) = pose.place((cx - w * 0.5, cy - h * 0.5, w, h));
+            let (bx, by) = pose.place((cx - w * 0.5, cy - h * 0.5, w, h));
             let tile = &mut inside[i];
             if self.zone == Zone::Folder && page == live_page && !sliding && self.folder_edit.is_none() {
                 self.pointer_areas.push(PointerArea { region: PointerRegion::Folder(i),

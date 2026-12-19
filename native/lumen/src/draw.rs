@@ -9,6 +9,8 @@ use std::ffi::CString;
 
 
 pub(crate) const DEFAULT_SCROLL_FADE: f32 = 40.0;
+// Neutral face shared by Settings controls and Home context-menu focus.
+pub(crate) const FOCUS_FACE_GRAY: f32 = 230.0 / 255.0;
 
 const SETTINGS_AMBIENT_GRAY: f32 = 20.0 / 255.0;
 const SETTINGS_AMBIENT_DOWNSAMPLE: [i32; 4] = [2, 2, 2, 3];

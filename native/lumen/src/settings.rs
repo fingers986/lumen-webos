@@ -42,6 +42,7 @@ impl PrintLook {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub app_ids: Vec<String>,
+    pub app_ids_explicit_empty: bool,
     pub source_ids: Vec<String>,
     pub first_row: usize,
     pub clock_format: ClockFormat,
@@ -134,9 +135,14 @@ fn strings(value: &Value) -> Option<Vec<String>> {
 }
 
 impl Settings {
+    pub fn uses_default_home_order(&self) -> bool {
+        self.app_ids.is_empty() && !self.app_ids_explicit_empty
+    }
+
     pub fn defaults() -> Settings {
         Settings {
             app_ids: Vec::new(),
+            app_ids_explicit_empty: false,
             source_ids: Vec::new(),
             first_row: 6,
             clock_format: ClockFormat::FollowTv,
@@ -184,6 +190,8 @@ impl Settings {
         let defaults = Settings::defaults();
         Some(Settings {
             app_ids: strings(&saved["appIds"]).unwrap_or(defaults.app_ids),
+            app_ids_explicit_empty: saved["appIdsExplicitEmpty"].as_bool() == Some(true)
+                && saved["appIds"].as_array().is_some_and(Vec::is_empty),
             source_ids: strings(&saved["sourceIds"]).unwrap_or(defaults.source_ids),
             first_row: match saved["firstRow"].as_u64() {
                 Some(5) => 5,
