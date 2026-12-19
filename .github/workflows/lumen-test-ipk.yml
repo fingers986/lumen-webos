@@ -14,7 +14,7 @@ jobs:
       SDK_RELEASE: 2026.08-webos
       WEBOS_SDK: /home/runner/toolchains/arm-webos-linux-gnueabi_sdk-buildroot
       LUMEN_PRIVATE: '0'
-      LUMEN_DEV: '0'
+      LUMEN_DEV: ${{ github.event.head_commit.message == 'Build diagnostic Lumen dev IPKs' && '1' || '0' }}
       LUMEN_BUILD_DIR: ${{ github.workspace }}/test-ipks
     steps:
       - uses: actions/checkout@v4
@@ -98,7 +98,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: lumen-3.2.0-${{ github.sha }}-arm
+          name: lumen-3.2.0-${{ github.sha }}-arm${{ env.LUMEN_DEV == '1' && '-diagnostic-dev' || '' }}
           path: test-ipks/
           if-no-files-found: error
           retention-days: 14
